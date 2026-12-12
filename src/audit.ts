@@ -1,36 +1,75 @@
 import { Buffer } from 'node:buffer'
 import type { HostResult } from 'orca/host'
-import type { DispatchConfig, SessionRow, Summary, TaskCategory } from './protocol'
+import {
+  depthTiers,
+  limits,
+  occupancyCategories,
+  taskCategories,
+  type DepthTier,
+  type DispatchConfig,
+  type OccupancyCategory,
+  type OccupancyItem,
+  type SessionRow,
+  type Summary,
+  type TaskCategory,
+  type TopConsumer
+} from './protocol'
 
 export type SourceAgent = 'claude' | 'codex' | 'antigravity'
 export type HistorySession = HostResult<'agent.listSessions'>['sessions'][number]
 export type Workspace = HostResult<'workspace.list'>['workspaces'][number]
 
+export type LiveAgentInfo = {
+  orcaSessionId: string
+  kind: 'chat' | 'terminal'
+  agent: string
+  state: 'working' | 'blocked' | 'waiting' | 'done'
+  worktreeId: string | null
+  workspace: string | null
+  paneKey: string | null
+  terminalId: string | null
+  title: string | null
+  updatedAt: number
+}
+
+export type ConsumerRecord = {
+  id: string
+  category: OccupancyCategory
+  label: string
+  bytes: number
+  tokens: number
+  turn: number
+}
+
 export type Measurement = {
   agent: SourceAgent
   id: string
+  title?: string
   model?: string
   cwd?: string
   workspaceId?: string
   workspaceLabel?: string
   updatedAt: number
   turns?: number
+  totalInputTokens?: number
   totalTokens?: number
-  subscriptionTokens?: number
   currentContext?: number
   peakContext?: number
   toolOutputBytes: number
   toolCalls: number
   readCalls: number
   writeCalls: number
+  occupancyBytes: Record<OccupancyCategory, number>
+  occupancyTokens: Record<OccupancyCategory, number>
+  topConsumers: TopConsumer[]
+  firstUserPrompt?: string
+  touchedPaths: string[]
   task?: TaskCategory
 }
 
 export type LedgerSession = SessionRow & {
-  sessionId: string
   workspaceId: string | null
-  running: boolean
-  subscriptionTokens: number
+  paneKey: string | null
 }
 
 type Entry = Record<string, unknown>
@@ -43,7 +82,7 @@ function records(value: unknown): Entry[] {
   return Array.isArray(value) ? value.map(object) : []
 }
 
-function string(value: unknown): string {
+function str(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
@@ -52,155 +91,622 @@ function count(value: unknown): number {
 }
 
 function timestamp(value: unknown): number {
-  return count(value) || Date.parse(string(value)) || 0
+  return count(value) || Date.parse(str(value)) || 0
 }
 
-function textBytes(value: unknown): number {
-  if (typeof value === 'string') return Buffer.byteLength(value)
-  if (Array.isArray(value)) return value.reduce((bytes: number, part) => bytes + textBytes(object(part).text ?? part), 0)
-  return value && typeof value === 'object' ? Buffer.byteLength(JSON.stringify(value)) : 0
+function emptyCategoryMap(): Record<OccupancyCategory, number> {
+  return {
+    file_read: 0,
+    search_grep: 0,
+    shell_logs: 0,
+    large_payload: 0,
+    code_edit: 0,
+    reasoning_reply: 0,
+    prompt_system: 0
+  }
 }
 
-function classifyTask(value: string): TaskCategory | undefined {
-  if (/主脑|总控|调度|编排|orchestrat|coordinat|\.orca[\\/]bots/i.test(value)) return '主脑调度'
-  if (/前端|界面|样式|\bui\b|frontend|react|vue|tsx|css/i.test(value)) return '前端/UI'
-  if (/后端|协议|接口|数据库|backend|graphql|\bapi\b|schema|postgres|server/i.test(value)) return '后端/协议'
-  if (/运维|杂活|部署|日志|deploy|docker|nginx|\bci\b|日志轮转/i.test(value)) return '运维/杂活'
-  if (/调研|探路|定位|审计|核查|排查|research|investigat|audit|look around/i.test(value)) return '调研探路'
+function estimateTokens(bytes: number, sample = ''): number {
+  if (bytes <= 0) return 0
+  let nonAscii = 0
+  const inspectLen = Math.min(sample.length, 256)
+  for (let i = 0; i < inspectLen; i++) {
+    if (sample.charCodeAt(i) > 127) nonAscii++
+  }
+  const cjkRatio = inspectLen > 0 ? nonAscii / inspectLen : 0
+  const bytesPerToken = cjkRatio > 0.2 ? 2.8 : 3.8
+  return Math.max(1, Math.round(bytes / bytesPerToken))
 }
 
-export function billing(model?: string | null): SessionRow['billing'] {
-  if (/deepseek|hy4flash-free/i.test(model ?? '')) return 'free'
-  if (/gpt-[56]|\bastra\b|\bpro\b|claude|opus|sonnet|ergo|gemini|antigravity/i.test(model ?? '')) return 'subscription'
-  return 'unknown'
+function textInfo(value: unknown): { bytes: number; sample: string } {
+  if (typeof value === 'string') {
+    return { bytes: Buffer.byteLength(value), sample: value.slice(0, 512) }
+  }
+  if (Array.isArray(value)) {
+    let bytes = 0
+    let sample = ''
+    for (const part of value) {
+      const partObj = object(part)
+      const info = textInfo(partObj.text ?? partObj.content ?? part)
+      bytes += info.bytes
+      if (sample.length < 512 && info.sample) sample += info.sample.slice(0, 512 - sample.length)
+    }
+    return { bytes, sample }
+  }
+  if (value && typeof value === 'object') {
+    const serialized = JSON.stringify(value)
+    return { bytes: Buffer.byteLength(serialized), sample: serialized.slice(0, 512) }
+  }
+  return { bytes: 0, sample: '' }
+}
+
+function shortPath(raw: string): string {
+  const cleaned = raw.trim().replaceAll('\\', '/').replace(/\/+$/, '')
+  if (!cleaned) return ''
+  const parts = cleaned.split('/').filter(Boolean)
+  if (parts.length <= 2) return parts.join('/')
+  return parts.slice(-2).join('/')
+}
+
+function compactText(raw: string, maxLen = 54): string {
+  const flat = raw.replace(/\s+/g, ' ').trim()
+  return flat.length > maxLen ? `${flat.slice(0, maxLen - 1)}…` : flat
+}
+
+const LARGE_PAYLOAD_BYTES = 32 * 1024
+
+function looksStructuredPayload(sample: string): boolean {
+  const trimmed = sample.trimStart()
+  if (!trimmed) return false
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return true
+  if (/^<!doctype\s+html|^<html\b|^<div\b|^<svg\b|^<\?xml\b/i.test(trimmed)) return true
+  if (/(?:\bSELECT\b.+\bFROM\b|\bINSERT\s+INTO\b|\bCREATE\s+TABLE\b)/i.test(trimmed)) return true
+  if (/"[a-zA-Z0-9_-]+"\s*:\s*(?:["{[\d]|true|false|null)/.test(trimmed)) return true
+  return false
+}
+
+function extractCommandString(input: unknown): string {
+  const args = object(input)
+  const raw = args.cmd ?? args.command ?? args.CommandLine ?? (typeof input === 'string' ? input : '')
+  if (Array.isArray(raw)) return raw.filter(p => typeof p === 'string').join(' ')
+  return str(raw)
+}
+
+function extractPathFromInput(input: unknown): string {
+  const args = object(input)
+  const candidate = args.file_path ?? args.path ?? args.Path ?? args.TargetFile ?? args.AbsolutePath ??
+    args.SearchPath ?? args.DirectoryPath ?? args.SearchDirectory ?? args.uri ?? args.url ?? ''
+  return str(candidate)
+}
+
+function classifyTool(name: string, input: unknown): {
+  category: OccupancyCategory
+  label: string
+  path?: string
+  readLike: boolean
+  writeLike: boolean
+} {
+  const rawTool = name.trim()
+  const tool = rawTool.toLowerCase().split('__').at(-1) ?? ''
+  const args = object(input)
+  const filePath = extractPathFromInput(input)
+  const cmd = extractCommandString(input)
+
+  if (/^(?:edit|write|multiedit|notebookedit|apply_patch|replace_file_content|multi_replace_file_content|create_file|patch|write_to_file|edit_file|write_file)(?:$|[_-])/.test(tool)) {
+    let target = shortPath(filePath)
+    if (!target && typeof input === 'string') {
+      const m = /\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+([^\r\n]+)/.exec(input)
+      if (m) target = shortPath(m[1])
+    }
+    return {
+      category: 'code_edit',
+      label: target ? `编辑 ${target}` : rawTool,
+      path: filePath || target,
+      readLike: false,
+      writeLike: true
+    }
+  }
+
+  if (/^(?:webfetch|web_fetch|fetch|read_url_content|browser|playwright|snapshot|http|curl|sql|query|db_query)/.test(tool) ||
+    /(?:snapshot|dom|screenshot|fetch|crawl)/.test(tool)) {
+    const url = str(args.url ?? args.Url ?? args.uri ?? args.query ?? '')
+    return {
+      category: 'large_payload',
+      label: url ? compactText(url, 48) : `${rawTool} 载荷`,
+      path: url || undefined,
+      readLike: true,
+      writeLike: false
+    }
+  }
+
+  if (/^(?:grep|glob|find|list|search|rg|ls|find_by_name|grep_search|list_dir|list_resources|search_files|listfiles|listdir)(?:$|[_-])/.test(tool)) {
+    const pattern = str(args.pattern ?? args.Query ?? args.query ?? args.Pattern ?? '')
+    const scope = shortPath(filePath)
+    const detail = [pattern ? `"${compactText(pattern, 24)}"` : '', scope].filter(Boolean).join(' ')
+    return {
+      category: 'search_grep',
+      label: detail ? `${rawTool} ${detail}` : rawTool,
+      path: filePath || undefined,
+      readLike: true,
+      writeLike: false
+    }
+  }
+
+  if (/^(?:read|view|cat|open_file|read_file|view_file|view_file_outline|view_code_item|read_resource|fileread|readfile)(?:$|[_-])/.test(tool)) {
+    const target = shortPath(filePath)
+    return {
+      category: 'file_read',
+      label: target || rawTool,
+      path: filePath || undefined,
+      readLike: true,
+      writeLike: false
+    }
+  }
+
+  if (/^(?:bash|powershell|run_command|shell|exec_command|execute|terminal|cmd|command)/.test(tool) || cmd) {
+    const trimmed = cmd.trim()
+    const simpleCmd = !/[;&|><\r\n]/.test(trimmed)
+    if (simpleCmd && /^\s*(?:cat|head|tail|Get-Content)\b/i.test(trimmed)) {
+      return { category: 'file_read', label: compactText(trimmed, 48), readLike: true, writeLike: false }
+    }
+    if (simpleCmd && /^\s*(?:rg|grep|find|ls|tree|Get-ChildItem|Select-String)\b/i.test(trimmed)) {
+      return { category: 'search_grep', label: compactText(trimmed, 48), readLike: true, writeLike: false }
+    }
+    if (/^\s*(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|psql|mysql|sqlite3)\b/i.test(trimmed)) {
+      return { category: 'large_payload', label: compactText(trimmed, 48), readLike: true, writeLike: false }
+    }
+    const writeLike = /^\s*(?:mkdir|touch|cp|mv|rm|git\s+(?:add|commit|apply|checkout|merge)|Set-Content|Out-File)\b/i.test(trimmed)
+    return {
+      category: 'shell_logs',
+      label: trimmed ? compactText(trimmed, 48) : rawTool,
+      readLike: simpleCmd && /^\s*git\s+(?:status|log|diff|show|ls-files)\b/i.test(trimmed),
+      writeLike
+    }
+  }
+
+  if (/read|get|view|list/.test(tool)) {
+    return { category: 'file_read', label: shortPath(filePath) || rawTool, path: filePath || undefined, readLike: true, writeLike: false }
+  }
+  return { category: 'shell_logs', label: shortPath(filePath) || rawTool, path: filePath || undefined, readLike: false, writeLike: false }
 }
 
 function modelName(value: unknown): string | undefined {
-  const name = string(value).trim().replace(/:(?:max|high|medium|low|minimal)$/i, '')
+  const name = str(value).trim().replace(/:(?:max|high|medium|low|minimal)$/i, '')
   return /^[a-z\d][a-z\d_.:/-]{0,127}$/i.test(name) ? name : undefined
 }
 
+export function extractRealUserPrompt(raw: string): string {
+  let text = raw.trim()
+  if (!text) return ''
+  // Strip Orca dispatched worker preamble if present so we classify the actual task.
+  const taskMarker = text.indexOf('=== TASK ===')
+  if (taskMarker >= 0) {
+    text = text.slice(taskMarker + '=== TASK ==='.length).trim()
+  }
+  // Strip AGENTS.md / system wrappers at the start.
+  text = text
+    .replace(/^<USER_REQUEST>\s*/i, '')
+    .replace(/<\/USER_REQUEST>\s*$/i, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+    .replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, '')
+    .replace(/<user_instructions>[\s\S]*?<\/user_instructions>/gi, '')
+    .replace(/<permissions[^>]*>[\s\S]*?<\/permissions>/gi, '')
+    .trim()
+  if (!text || /^(?:#\s*AGENTS\.md|#\s*Orca:|<INSTRUCTIONS\b)/i.test(text)) return ''
+  return text.slice(0, 600)
+}
+
+const taskPatterns: Record<TaskCategory, RegExp> = {
+  planning_coord: /主脑|总控|调度|编排|拆解|需求|规划|路线图|分片|并行|orchestrat|coordinat|roadmap|dispatch|sub-task|plan\b/gi,
+  plugin_infra: /插件|脚手架|工程基建|构建配置|工具链|orca-plugin|plugin|tsconfig|eslint|vite|webpack|monorepo|harness|sdk|cli\b/gi,
+  protocol_crawl: /协议|逆向|抓包|爬虫|采集|加密|签名|反编译|模拟|frida|mitm|har\b|crawl|scrape|reverse|proto|websocket|handshake|deobfuscat|hook/gi,
+  database_sql: /数据库|迁移|建表|索引|慢查询|分库|分表|postgres|mysql|sqlite|redis|prisma|alembic|migration|schema|\bsql\b|orm\b/gi,
+  devops_deploy: /部署|运维|容器|发版|流水线|服务器|网关|证书|systemd|docker|k8s|kubernetes|nginx|caddy|pm2|ci\/cd|deploy|release|ssh|vps|cron|backup/gi,
+  testing_bench: /测试|压测|基准|单测|回归|验收|覆盖率|pytest|jest|vitest|playwright|benchmark|stress|e2e|unit\s*test|mock|fixture/gi,
+  bug_log_diag: /排障|报错|崩溃|异常|日志|修复|诊断|根因|定位|排查|bug|fix|error|crash|stack|trace|debug|hotfix|incident|diagnos|timeout|50[0234]/gi,
+  frontend_ui: /前端|界面|样式|组件|动画|布局|弹窗|页面|侧边栏|主题|视觉|交互|html|css|ui\b|ux\b|frontend|react|vue|svelte|tailwind|panel|canvas|dom\b/gi,
+  backend_api: /后端|接口|服务|路由|鉴权|中间件|队列|业务|状态机|api\b|backend|endpoint|controller|service|grpc|graphql|rest|auth|server/gi,
+  code_research: /调研|探路|检索|架构|分析|梳理|审计|核查|阅读|研究|总结|research|investigat|audit|explore|survey|review|understand|docs/gi
+}
+
+function matchHits(rx: RegExp, text: string): number {
+  if (!text) return 0
+  const matches = text.match(rx)
+  return matches ? Math.min(4, matches.length) : 0
+}
+
+const extPatterns: Partial<Record<TaskCategory, RegExp>> = {
+  frontend_ui: /\.(?:tsx|jsx|css|scss|less|html|vue|svelte)$/i,
+  database_sql: /\.(?:sql|prisma)$|migrations?[\\/]/i,
+  devops_deploy: /(?:dockerfile|docker-compose|nginx|caddy|systemd|\.github\/workflows|\.ya?ml$|\.sh$)/i,
+  testing_bench: /(?:\.(?:test|spec)\.[a-z]+$|__tests__|pytest|bench)/i,
+  plugin_infra: /(?:orca-plugin\.json|tsconfig\.json|package\.json|eslint|vite\.config)/i,
+  protocol_crawl: /(?:proto|crawl|spider|har|mitm|frida|reverse|packet|decrypt)/i,
+  backend_api: /\.(?:go|rs|py|java|kt|cs|php|rb|ts)$/i
+}
+
+export function classifyTaskCategory(input: {
+  prompt?: string
+  title?: string
+  workspace?: string
+  paths?: string[]
+  readCalls?: number
+  writeCalls?: number
+  toolCalls?: number
+  dominantOccupancy?: OccupancyCategory
+}): TaskCategory {
+  const scores = new Map<TaskCategory, number>()
+  for (const cat of taskCategories) scores.set(cat, 0)
+
+  const addScore = (cat: TaskCategory, weight: number) => {
+    scores.set(cat, (scores.get(cat) ?? 0) + weight)
+  }
+
+  const promptText = input.prompt ?? ''
+  const titleText = input.title ?? ''
+  const wsText = input.workspace ?? ''
+
+  for (const cat of taskCategories) {
+    const rx = taskPatterns[cat]
+    const pHits = matchHits(rx, promptText)
+    const tHits = matchHits(rx, titleText)
+    const wHits = matchHits(rx, wsText)
+    if (pHits) addScore(cat, 4 + pHits)
+    if (tHits) addScore(cat, 3 + tHits)
+    if (wHits) addScore(cat, 1.5 + wHits * 0.5)
+  }
+
+  const paths = input.paths ?? []
+  if (paths.length) {
+    for (const [cat, rx] of Object.entries(extPatterns) as [TaskCategory, RegExp][]) {
+      let hits = 0
+      for (const p of paths) {
+        if (rx.test(p)) hits++
+      }
+      if (hits > 0) {
+        // Generic backend file extensions get lighter weight than specialized ones
+        const unit = cat === 'backend_api' ? 1 : 2.5
+        addScore(cat, Math.min(4, hits * unit))
+      }
+    }
+  }
+
+  if (input.dominantOccupancy === 'large_payload') addScore('protocol_crawl', 1.5)
+  if (input.dominantOccupancy === 'shell_logs' && (input.writeCalls ?? 0) === 0) addScore('bug_log_diag', 1)
+
+  let best: TaskCategory = 'code_research'
+  let bestScore = 0
+  for (const cat of taskCategories) {
+    const s = scores.get(cat) ?? 0
+    if (s > bestScore) {
+      bestScore = s
+      best = cat
+    }
+  }
+
+  if (bestScore > 0) return best
+  if ((input.writeCalls ?? 0) > 0) return 'backend_api'
+  return 'code_research'
+}
+
+export function buildOccupancyBreakdown(
+  bytesMap: Record<OccupancyCategory, number>,
+  tokensMap: Record<OccupancyCategory, number>
+): { items: OccupancyItem[]; dominant: OccupancyCategory } {
+  let totalTokens = 0
+  let dominant: OccupancyCategory = 'prompt_system'
+  let maxTokens = -1
+
+  for (const cat of occupancyCategories) {
+    const t = Math.max(0, Math.round(tokensMap[cat] ?? 0))
+    totalTokens += t
+    if (t > maxTokens) {
+      maxTokens = t
+      dominant = cat
+    }
+  }
+
+  if (totalTokens <= 0) {
+    return {
+      items: occupancyCategories.map(category => ({ category, tokens: 0, bytes: 0, share: 0 })),
+      dominant: 'prompt_system'
+    }
+  }
+
+  // Largest-remainder normalization to integer percentage summing to 100
+  const raw = occupancyCategories.map(category => {
+    const tokens = Math.max(0, Math.round(tokensMap[category] ?? 0))
+    const bytes = Math.max(0, Math.round(bytesMap[category] ?? 0))
+    const exact = (tokens / totalTokens) * 100
+    const floor = Math.floor(exact)
+    return { category, tokens, bytes, floor, frac: exact - floor }
+  })
+
+  let remainder = 100 - raw.reduce((acc, item) => acc + item.floor, 0)
+  const byFrac = [...raw].sort((a, b) => b.frac - a.frac)
+  for (let i = 0; i < byFrac.length && remainder > 0; i++) {
+    if (byFrac[i].tokens > 0) {
+      byFrac[i].floor += 1
+      remainder -= 1
+    }
+  }
+
+  const items: OccupancyItem[] = raw.map(item => ({
+    category: item.category,
+    tokens: item.tokens,
+    bytes: item.bytes,
+    share: item.floor
+  }))
+
+  return { items, dominant }
+}
+
+export function evaluateCompactNeed(
+  turns: number,
+  estimatedTurns: boolean,
+  currentContext: number | null,
+  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'>
+): { needsCompact: boolean; reason: string | null; waterlineRatio: number } {
+  const ctxRatio = currentContext !== null && config.maxContextTokens > 0
+    ? currentContext / config.maxContextTokens
+    : 0
+  const turnEligible = !estimatedTurns && (currentContext ?? 0) >= limits.minTurnsContextFloor
+  const turnRatio = turnEligible && config.maxTurnsInterval > 0
+    ? turns / config.maxTurnsInterval
+    : 0
+  const displayTurnRatio = config.maxTurnsInterval > 0 ? (turns / config.maxTurnsInterval) * ((currentContext ?? 0) >= limits.minTurnsContextFloor ? 1 : 0.65) : 0
+  const waterlineRatio = Number(Math.max(ctxRatio, displayTurnRatio).toFixed(3))
+
+  if (currentContext !== null && currentContext >= config.maxContextTokens) {
+    return {
+      needsCompact: true,
+      reason: `单轮上下文 ${Math.round(currentContext / 1000)}k ≥ ${Math.round(config.maxContextTokens / 1000)}k`,
+      waterlineRatio: Math.max(1, waterlineRatio)
+    }
+  }
+  if (turnEligible && turns >= config.maxTurnsInterval) {
+    return {
+      needsCompact: true,
+      reason: `已连续 ${turns} 轮（且上下文 ${Math.round((currentContext ?? 0) / 1000)}k ≥ 50k）`,
+      waterlineRatio: Math.max(1, waterlineRatio)
+    }
+  }
+  return { needsCompact: false, reason: null, waterlineRatio }
+}
+
+export function classifyDepthTier(
+  turns: number,
+  currentContext: number | null,
+  peakContext: number | null,
+  needsCompact: boolean
+): DepthTier {
+  const peak = Math.max(peakContext ?? 0, currentContext ?? 0)
+  if (turns > 80 || peak >= 250_000) return 'mega_snowball'
+  if (turns <= 15 && peak >= 150_000) return 'burst_heavy'
+  if (needsCompact) return 'over_threshold'
+  if (turns >= 26 || peak >= 100_000) return 'deep_long'
+  if (turns >= 11 || peak >= 40_000) return 'medium_normal'
+  return 'short_light'
+}
+
 function emptyMeasurement(agent: SourceAgent, id: string): Measurement {
-  return { agent, id, updatedAt: 0, toolOutputBytes: 0, toolCalls: 0, readCalls: 0, writeCalls: 0 }
+  return {
+    agent,
+    id,
+    updatedAt: 0,
+    toolOutputBytes: 0,
+    toolCalls: 0,
+    readCalls: 0,
+    writeCalls: 0,
+    occupancyBytes: emptyCategoryMap(),
+    occupancyTokens: emptyCategoryMap(),
+    topConsumers: [],
+    touchedPaths: []
+  }
 }
 
-type Usage = { input: number; total: number; paid: number | undefined }
-
-function usage(input: number, total: number, model?: string): Usage {
-  const pool = billing(model)
-  return { input, total, paid: pool === 'unknown' ? undefined : pool === 'subscription' ? total : 0 }
-}
-
-function applyUsage(result: Measurement, sample: Usage): void {
-  result.totalTokens = (result.totalTokens ?? 0) + sample.total
-  result.currentContext = sample.input
-  result.peakContext = Math.max(result.peakContext ?? 0, sample.input)
-  if (sample.paid !== undefined) result.subscriptionTokens = (result.subscriptionTokens ?? 0) + sample.paid
-}
-
-function toolType(name: string, input: unknown): 'read' | 'write' | 'other' {
-  const tool = name.toLowerCase().split('__').at(-1) ?? ''
-  if (/^(?:read|glob|grep|list|find|search|rg|view|fetch|websearch|webfetch)(?:$|[_-])/.test(tool) ||
-    /^(?:readfile|listdir|fileread|listfiles|searchfiles)$/.test(tool)) return 'read'
-  if (/^(?:apply_patch|edit|write|replace|create|delete|move|multiedit)(?:$|[_-])/.test(tool)) return 'write'
-
-  const args = object(input)
-  const raw = args.cmd ?? args.command ?? args.CommandLine ?? input
-  const cmd = Array.isArray(raw) ? raw.filter(part => typeof part === 'string').slice(0, 4).join(' ') : string(raw)
-  // Chained shell commands and redirects can change files even when the first program only reads.
-  if (/[;&|><\r\n]/.test(cmd)) return 'other'
-  if (/^\s*(?:rg|ls|cat|head|tail|pwd|grep|wc|Get-Content|Get-ChildItem|Select-String)\b|^\s*git\s+(?:status|log|diff|show|ls-files)\b/i.test(cmd)) return 'read'
-  if (/^\s*(?:mkdir|touch|cp|mv|rm|Copy-Item|Move-Item|Remove-Item|Set-Content)\b|^\s*git\s+(?:add|commit|apply)\b/i.test(cmd)) return 'write'
-  return 'other'
-}
+type TokenSample = { input: number; total: number }
 
 export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   const result = emptyMeasurement(agent, fallbackId)
   const calls = new Set<string>()
+  const toolMeta = new Map<string, { category: OccupancyCategory; label: string; turn: number }>()
+  const pendingAgyTools: { id: string; category: OccupancyCategory; label: string; turn: number }[] = []
   const outputs = new Map<string, number>()
+  const consumers = new Map<string, ConsumerRecord>()
   const steps = new Set<number>()
   const turns = new Set<string>()
-  const claudeUsage = new Map<string, Usage>()
-  let claudeLatest: Usage | undefined
+  const claudeUsage = new Map<string, TokenSample>()
+  const touchedPathSet = new Set<string>()
+  let claudeLatest: TokenSample | undefined
   let codexTotal: number | undefined
+  let codexTotalInput: number | undefined
   let codexTotalsKey = ''
   let userTurns = 0
   let firstUserSeen = false
   let event = 0
 
-  function noteUser(text: string): void {
-    const excerpt = text.trimStart().slice(0, 500)
-    if (firstUserSeen || !excerpt ||
-      /^(?:# AGENTS\.md|# Orca:|<(?:system-reminder|environment_context|user_instructions|permissions|INSTRUCTIONS)\b)/i.test(excerpt)) return
-    firstUserSeen = true
-    result.task = classifyTask(excerpt)
+  function currentTurnNumber(): number {
+    return Math.max(1, turns.size || userTurns)
   }
 
-  function recordTool(id: string, name: string, input: unknown): void {
+  function notePath(p?: string): void {
+    if (!p || touchedPathSet.size >= 40) return
+    touchedPathSet.add(p.slice(0, 180))
+  }
+
+  function upsertConsumer(id: string, category: OccupancyCategory, label: string, bytes: number, sample = '', turn = currentTurnNumber()): void {
+    if (bytes <= 0) return
+    const tokens = estimateTokens(bytes, sample)
+    const prev = consumers.get(id)
+    if (prev) {
+      if (bytes <= prev.bytes) return
+      result.occupancyBytes[prev.category] -= prev.bytes
+      result.occupancyTokens[prev.category] -= prev.tokens
+    }
+    const next: ConsumerRecord = { id, category, label: compactText(label || category, 56), bytes, tokens, turn }
+    consumers.set(id, next)
+    result.occupancyBytes[category] += bytes
+    result.occupancyTokens[category] += tokens
+    // Keep memory bounded while retaining top consumers accurately
+    if (consumers.size > 400) {
+      let smallestKey = ''
+      let smallestBytes = Infinity
+      for (const [k, item] of consumers) {
+        if (item.bytes < smallestBytes) {
+          smallestBytes = item.bytes
+          smallestKey = k
+        }
+      }
+      if (smallestKey && smallestKey !== id) {
+        consumers.delete(smallestKey)
+      }
+    }
+  }
+
+  function noteUser(text: string, id: string): void {
+    const info = textInfo(text)
+    const isSystemLike = /^(?:#\s*AGENTS\.md|#\s*Orca:|<(?:system-reminder|environment_context|user_instructions|permissions|INSTRUCTIONS)\b)/i.test(text.trimStart())
+    upsertConsumer(
+      `prompt:${id}`,
+      'prompt_system',
+      isSystemLike ? '系统基座 / AGENTS.md' : `用户输入 (第${currentTurnNumber()}轮)`,
+      info.bytes,
+      info.sample
+    )
+    if (firstUserSeen) return
+    const realPrompt = extractRealUserPrompt(text)
+    if (!realPrompt) return
+    firstUserSeen = true
+    result.firstUserPrompt = realPrompt
+    if (!result.title) result.title = compactText(realPrompt.split(/\r?\n/)[0] ?? realPrompt, 72)
+  }
+
+  function recordToolCall(id: string, name: string, input: unknown): void {
     if (!name || calls.has(id)) return
     calls.add(id)
     result.toolCalls++
-    const type = toolType(name, input)
-    if (type === 'read') result.readCalls++
-    if (type === 'write') result.writeCalls++
+    const meta = classifyTool(name, input)
+    if (meta.readLike) result.readCalls++
+    if (meta.writeLike) result.writeCalls++
+    if (meta.path) notePath(meta.path)
+    const turn = currentTurnNumber()
+    toolMeta.set(id, { category: meta.category, label: meta.label, turn })
+    if (agent === 'antigravity') {
+      pendingAgyTools.push({ id, category: meta.category, label: meta.label, turn })
+    }
+    const inputInfo = textInfo(input)
+    if (inputInfo.bytes > 0) {
+      // Especially important for code_edit (Write/Edit/apply_patch) whose payload lives in tool input
+      upsertConsumer(`in:${id}`, meta.category, meta.label, inputInfo.bytes, inputInfo.sample, turn)
+    }
   }
 
-  function recordOutput(id: string, bytes: number): void {
+  function recordToolOutput(id: string, info: { bytes: number; sample: string }, fallbackCategory: OccupancyCategory = 'shell_logs', fallbackLabel?: string): void {
+    if (info.bytes <= 0) return
     const previous = outputs.get(id) ?? 0
-    if (bytes <= previous) return
-    outputs.set(id, bytes)
-    result.toolOutputBytes += bytes - previous
+    if (info.bytes <= previous) return
+    outputs.set(id, info.bytes)
+    result.toolOutputBytes += info.bytes - previous
+
+    const meta = toolMeta.get(id)
+    let category: OccupancyCategory = meta?.category ?? fallbackCategory
+    let label = meta?.label ?? fallbackLabel ?? '工具输出'
+    const turn = meta?.turn ?? currentTurnNumber()
+
+    if (info.bytes >= LARGE_PAYLOAD_BYTES && (category === 'large_payload' || looksStructuredPayload(info.sample))) {
+      category = 'large_payload'
+      if (!label.includes('大载荷')) label = `${compactText(label, 42)} (大载荷)`
+    }
+
+    upsertConsumer(`out:${id}`, category, label, info.bytes, info.sample, turn)
+  }
+
+  function applySample(target: Measurement, sample: TokenSample): void {
+    target.totalInputTokens = (target.totalInputTokens ?? 0) + sample.input
+    target.totalTokens = (target.totalTokens ?? 0) + sample.total
+    target.currentContext = sample.input
+    target.peakContext = Math.max(target.peakContext ?? 0, sample.input)
   }
 
   function claude(row: Entry): void {
     if (row.type !== 'user' && row.type !== 'assistant') return
-    result.id = string(row.sessionId) || result.id
-    result.cwd = string(row.cwd) || result.cwd
+    result.id = str(row.sessionId) || result.id
+    result.cwd = str(row.cwd) || result.cwd
     const message = object(row.message)
     const blocks = records(message.content)
-    const rowId = string(row.uuid) || String(event)
+    const rowId = str(row.uuid) || String(event)
+
     if (row.type === 'user') {
-      const text = string(message.content) || blocks.filter(block => block.type === 'text').map(block => string(block.text)).join('\n')
+      const text = str(message.content) || blocks.filter(block => block.type === 'text').map(block => str(block.text)).join('\n')
       if (!row.isMeta && !row.isCompactSummary && (text.trim() || blocks.some(block => block.type === 'image')) &&
         !blocks.some(block => block.type === 'tool_result') && !/^\s*<system-reminder>/i.test(text)) {
         turns.add(rowId)
-        noteUser(text)
+      }
+      if (text.trim()) {
+        noteUser(text, rowId)
       }
       blocks.forEach((block, i) => {
-        if (block.type === 'tool_result') recordOutput(string(block.tool_use_id) || `${rowId}:${i}`, textBytes(block.content))
+        if (block.type === 'tool_result') {
+          const callId = str(block.tool_use_id) || `${rowId}:${i}`
+          recordToolOutput(callId, textInfo(block.content))
+        }
       })
       return
     }
+
     const model = modelName(message.model)
     if (model && !model.startsWith('synthetic')) result.model = model
-    const id = string(message.id) || rowId
+    const id = str(message.id) || rowId
     const tokens = object(message.usage)
     if (Object.keys(tokens).length) {
       const input = count(tokens.input_tokens) + count(tokens.cache_read_input_tokens) + count(tokens.cache_creation_input_tokens)
-      claudeLatest = usage(input, input + count(tokens.output_tokens), result.model)
+      claudeLatest = { input, total: input + count(tokens.output_tokens) }
       claudeUsage.set(id, claudeLatest)
     }
+
+    let replyBytes = 0
+    let replySample = ''
+    let thinkBytes = 0
+    let thinkSample = ''
     blocks.forEach((block, i) => {
-      if (block.type === 'tool_use') recordTool(string(block.id) || `${id}:${i}`, string(block.name), block.input)
+      if (block.type === 'tool_use') {
+        recordToolCall(str(block.id) || `${id}:${i}`, str(block.name), block.input)
+      } else if (block.type === 'thinking') {
+        const info = textInfo(block.thinking ?? block.text)
+        thinkBytes += info.bytes
+        if (!thinkSample) thinkSample = info.sample
+      } else if (block.type === 'text') {
+        const info = textInfo(block.text)
+        replyBytes += info.bytes
+        if (!replySample) replySample = info.sample
+      }
     })
+    if (thinkBytes > 0) upsertConsumer(`think:${id}`, 'reasoning_reply', `模型思考 (第${currentTurnNumber()}轮)`, thinkBytes, thinkSample)
+    if (replyBytes > 0) upsertConsumer(`reply:${id}`, 'reasoning_reply', `助手回复 (第${currentTurnNumber()}轮)`, replyBytes, replySample)
   }
 
   function codex(row: Entry): void {
     const payload = object(row.payload)
     const type = payload.type
     if (row.type === 'session_meta') {
-      result.id = string(payload.id) || string(payload.session_id) || result.id
-      result.cwd = string(payload.cwd) || result.cwd
+      result.id = str(payload.id) || str(payload.session_id) || result.id
+      result.cwd = str(payload.cwd) || result.cwd
       result.model = modelName(object(object(payload.base_instructions).provenance).model) ?? result.model
+      const baseText = str(object(payload.base_instructions).text ?? payload.base_instructions)
+      if (baseText) {
+        const info = textInfo(baseText)
+        upsertConsumer('codex:base', 'prompt_system', '系统基座指令', info.bytes, info.sample, 1)
+      }
     } else if (row.type === 'turn_context') {
       result.model = modelName(payload.model) ?? result.model
-      result.cwd = string(payload.cwd) || result.cwd
+      result.cwd = str(payload.cwd) || result.cwd
     } else if (row.type === 'event_msg') {
       if (type === 'thread_settings_applied') result.model = modelName(object(payload.thread_settings).model) ?? result.model
-      if (type === 'task_started' && payload.turn_id) turns.add(string(payload.turn_id))
+      if (type === 'task_started' && payload.turn_id) turns.add(str(payload.turn_id))
       if (type === 'user_message') {
         userTurns++
-        noteUser(string(payload.message))
+        noteUser(str(payload.message), `u:${event}`)
       }
       if (type !== 'token_count') return
       const info = object(payload.info)
@@ -209,30 +715,44 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       const hasTotal = Object.keys(total).length > 0
       const totalKey = JSON.stringify(total)
       if (Object.keys(last).length) {
-        // Codex input includes cached input, and output includes reasoning.
         const input = count(last.input_tokens)
         if (!hasTotal || totalKey !== codexTotalsKey) {
-          applyUsage(result, usage(input, input + count(last.output_tokens), result.model))
+          applySample(result, { input, total: input + count(last.output_tokens) })
         } else {
           result.currentContext = input
           result.peakContext = Math.max(result.peakContext ?? 0, input)
         }
       }
       if (hasTotal) {
+        codexTotalInput = count(total.input_tokens)
         codexTotal = count(total.input_tokens) + count(total.output_tokens) || count(total.total_tokens)
         codexTotalsKey = totalKey
       }
     } else if (row.type === 'response_item') {
-      const id = string(payload.call_id) || String(event)
+      const id = str(payload.call_id) || String(event)
       if (type === 'function_call' || type === 'custom_tool_call') {
-        const input = string(payload.arguments).slice(0, 4096)
-        let parsed: unknown = payload.input
-        try { parsed = JSON.parse(input) } catch { /* plain custom-tool input */ }
-        recordTool(id, string(payload.name), parsed)
-      }
-      if (type === 'function_call_output' || type === 'custom_tool_call_output') recordOutput(id, textBytes(payload.output))
-      if (type === 'message' && payload.role === 'user' && !firstUserSeen) {
-        noteUser(records(payload.content).map(block => string(block.text)).join('\n'))
+        const rawArgs = str(payload.arguments)
+        let parsed: unknown = payload.input ?? rawArgs
+        if (rawArgs) {
+          try { parsed = JSON.parse(rawArgs) } catch { parsed = rawArgs }
+        }
+        recordToolCall(id, str(payload.name), parsed)
+      } else if (type === 'function_call_output' || type === 'custom_tool_call_output') {
+        recordToolOutput(id, textInfo(payload.output))
+      } else if (type === 'reasoning') {
+        const info = textInfo(payload.summary ?? payload.content ?? payload.text)
+        if (info.bytes > 0) upsertConsumer(`reason:${event}`, 'reasoning_reply', `模型思考 (第${currentTurnNumber()}轮)`, info.bytes, info.sample)
+      } else if (type === 'message') {
+        const contentText = records(payload.content).map(block => str(block.text)).join('\n') || str(payload.content)
+        if (payload.role === 'user') {
+          noteUser(contentText, `msg:${event}`)
+        } else if (payload.role === 'assistant') {
+          const info = textInfo(contentText)
+          if (info.bytes > 0) upsertConsumer(`asst:${event}`, 'reasoning_reply', `助手回复 (第${currentTurnNumber()}轮)`, info.bytes, info.sample)
+        } else if (payload.role === 'system' || payload.role === 'developer') {
+          const info = textInfo(contentText)
+          if (info.bytes > 0) upsertConsumer(`sys:${event}`, 'prompt_system', '系统基座与规则', info.bytes, info.sample)
+        }
       }
     }
   }
@@ -242,26 +762,56 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       if (steps.has(row.step_index)) return
       steps.add(row.step_index)
     }
-    result.id = string(row.session_id) || result.id
-    result.cwd = string(row.cwd) || result.cwd
-    result.workspaceId = string(row.workspace_id) || result.workspaceId
-    if (row.type === 'USER_INPUT' && (row.source === 'USER_EXPLICIT' || !row.source)) {
+    result.id = str(row.session_id) || result.id
+    result.cwd = str(row.cwd) || result.cwd
+    result.workspaceId = str(row.workspace_id) || result.workspaceId
+
+    const rowType = str(row.type)
+    if (rowType === 'USER_INPUT' && (row.source === 'USER_EXPLICIT' || !row.source)) {
       userTurns++
-      noteUser(string(row.content))
+      noteUser(str(row.content), `agy-u:${row.step_index ?? event}`)
+    } else if (rowType === 'USER_INPUT') {
+      const info = textInfo(row.content)
+      if (info.bytes > 0) upsertConsumer(`agy-sys:${row.step_index ?? event}`, 'prompt_system', '系统/工具回调输入', info.bytes, info.sample)
     }
+
     const model = modelName(row.model)
     if (model) result.model = model
     if (typeof row.input_tokens === 'number' || typeof row.output_tokens === 'number') {
       const input = count(row.input_tokens) + count(row.cache_read_tokens)
-      applyUsage(result, usage(input, input + count(row.output_tokens), result.model))
+      applySample(result, { input, total: input + count(row.output_tokens) })
     }
+
+    if (rowType === 'PLANNER_RESPONSE' || row.thinking || row.response) {
+      const thinkInfo = textInfo(row.thinking)
+      if (thinkInfo.bytes > 0) {
+        upsertConsumer(`agy-think:${row.step_index ?? event}`, 'reasoning_reply', `模型思考 (第${currentTurnNumber()}轮)`, thinkInfo.bytes, thinkInfo.sample)
+      }
+      const replyInfo = textInfo(row.response ?? (rowType === 'PLANNER_RESPONSE' ? row.content : ''))
+      if (replyInfo.bytes > 0) {
+        upsertConsumer(`agy-reply:${row.step_index ?? event}`, 'reasoning_reply', `助手回复 (第${currentTurnNumber()}轮)`, replyInfo.bytes, replyInfo.sample)
+      }
+    }
+
     records(row.tool_calls).forEach((tool, i) => {
       const fn = object(tool.function)
-      recordTool(string(tool.id) || `${event}:${i}`, string(tool.name || fn.name), tool.input ?? tool.args)
-      recordOutput(string(tool.id) || `${event}:${i}`, textBytes(tool.result ?? tool.output))
+      const callId = str(tool.id) || `${event}:${i}`
+      recordToolCall(callId, str(tool.name || fn.name), tool.input ?? tool.args ?? fn.arguments)
+      const inlineOutput = textInfo(tool.result ?? tool.output)
+      if (inlineOutput.bytes > 0) recordToolOutput(callId, inlineOutput)
     })
-    if (/TOOL.*(?:RESULT|OUTPUT)/.test(string(row.type))) {
-      recordOutput(string(row.call_id) || String(event), textBytes(row.content ?? row.output))
+
+    if (/TOOL.*(?:RESULT|OUTPUT)/.test(rowType)) {
+      const callId = str(row.call_id) || String(event)
+      recordToolOutput(callId, textInfo(row.content ?? row.output))
+    } else if (rowType === 'GENERIC') {
+      const info = textInfo(row.content ?? row.output)
+      if (info.bytes > 0) {
+        const queued = pendingAgyTools.shift()
+        const callId = queued?.id ?? `agy-gen:${row.step_index ?? event}`
+        const fallbackCat: OccupancyCategory = typeof row.exit_code === 'number' ? 'shell_logs' : 'file_read'
+        recordToolOutput(callId, info, queued?.category ?? fallbackCat, queued?.label ?? (typeof row.exit_code === 'number' ? '终端命令输出' : '工具返回内容'))
+      }
     }
   }
 
@@ -276,27 +826,41 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       if (agent === 'antigravity') antigravity(row)
     },
     addOversizedOutput(prefix: string, bytes: number) {
-      // Avoid parsing a multi-megabyte tool result on the hook worker's event loop.
-      if (/"type"\s*:\s*"(?:tool_result|function_call_output|custom_tool_call_output|TOOL_RESULT|TOOL_OUTPUT)"/.test(prefix)) {
-        const id = /"(?:tool_use_id|call_id)"\s*:\s*"([^"]+)"/.exec(prefix)?.[1]
-        recordOutput(id || `large:${++event}`, bytes)
+      const id = /"(?:tool_use_id|call_id)"\s*:\s*"([^"]+)"/.exec(prefix)?.[1] || `large:${++event}`
+      const sample = prefix.slice(0, 1024)
+      if (/"type"\s*:\s*"(?:tool_result|function_call_output|custom_tool_call_output|TOOL_RESULT|TOOL_OUTPUT|GENERIC)"/.test(prefix)) {
+        const fallbackCat: OccupancyCategory = looksStructuredPayload(sample) ? 'large_payload' : 'shell_logs'
+        recordToolOutput(id, { bytes, sample }, fallbackCat, fallbackCat === 'large_payload' ? '超大结构化载荷' : '超大终端/工具输出')
+      } else {
+        upsertConsumer(`oversized:${id}`, looksStructuredPayload(sample) ? 'large_payload' : 'prompt_system', '超长单条载荷', bytes, sample)
       }
     },
     finish(): Measurement | undefined {
       if (!event) return
-      const snapshot = { ...result, turns: turns.size || userTurns }
+      const snapshot: Measurement = {
+        ...result,
+        occupancyBytes: { ...result.occupancyBytes },
+        occupancyTokens: { ...result.occupancyTokens },
+        turns: turns.size || userTurns,
+        touchedPaths: [...touchedPathSet],
+        topConsumers: [...consumers.values()]
+          .sort((a, b) => b.bytes - a.bytes)
+          .slice(0, 5)
+          .map(item => ({
+            category: item.category,
+            label: item.label,
+            kb: Number((item.bytes / 1024).toFixed(1)),
+            tokens: item.tokens,
+            turn: item.turn
+          }))
+      }
       if (agent === 'claude') {
-        for (const sample of claudeUsage.values()) applyUsage(snapshot, sample)
+        for (const sample of claudeUsage.values()) applySample(snapshot, sample)
         snapshot.currentContext = claudeLatest?.input
       }
       if (agent === 'codex' && codexTotal !== undefined) {
-        const measuredTotal = snapshot.totalTokens ?? 0
-        const measuredPaid = snapshot.subscriptionTokens
         snapshot.totalTokens = codexTotal
-        if (measuredPaid !== undefined) {
-          const remainder = Math.max(0, codexTotal - measuredTotal)
-          snapshot.subscriptionTokens = Math.min(codexTotal, measuredPaid + (billing(snapshot.model) === 'subscription' ? remainder : 0))
-        }
+        if (codexTotalInput !== undefined) snapshot.totalInputTokens = codexTotalInput
       }
       return snapshot
     }
@@ -305,27 +869,22 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
 
 export function readUsageIndex(agent: 'claude' | 'codex', json: unknown): Measurement[] {
   return records(object(json).sessions).flatMap(row => {
-    const id = string(row.sessionId)
+    const id = str(row.sessionId)
     if (!id) return []
     const result = emptyMeasurement(agent, id)
     const locations = records(row.locationBreakdown).sort((a, b) =>
       count(b.inputTokens) + count(b.outputTokens) - count(a.inputTokens) - count(a.outputTokens))
     const location = locations[0] ?? {}
-    result.workspaceId = string(row.primaryWorktreeId || location.worktreeId) || undefined
-    result.workspaceLabel = string(row.primaryProjectLabel || location.projectLabel) || undefined
+    result.workspaceId = str(row.primaryWorktreeId || location.worktreeId) || undefined
+    result.workspaceLabel = str(row.primaryProjectLabel || location.projectLabel) || undefined
     result.updatedAt = timestamp(row.lastTimestamp)
     result.model = modelName(row.model ?? row.primaryModel)
-    result.cwd = string(row.lastCwd) || undefined
+    result.cwd = str(row.lastCwd) || undefined
     if (typeof row.turnCount === 'number') result.turns = count(row.turnCount)
-    const io = count(row.totalInputTokens) + count(row.totalOutputTokens)
-    result.totalTokens = agent === 'claude'
-      ? io + count(row.totalCacheReadTokens) + count(row.totalCacheWriteTokens)
-      : io || count(row.totalTokens)
-    const modelBreakdown = records(row.modelBreakdown)
-    if (modelBreakdown.length) {
-      result.subscriptionTokens = modelBreakdown.reduce((total, item) => billing(modelName(item.modelKey)) === 'subscription'
-        ? total + (count(item.inputTokens) + count(item.outputTokens) || count(item.totalTokens)) : total, 0)
-    }
+    const input = count(row.totalInputTokens) + (agent === 'claude' ? count(row.totalCacheReadTokens) + count(row.totalCacheWriteTokens) : 0)
+    const output = count(row.totalOutputTokens)
+    result.totalInputTokens = input
+    result.totalTokens = input + output || count(row.totalTokens)
     return [result]
   })
 }
@@ -346,19 +905,41 @@ export function workspacePath(path: string): string {
   return /^[a-z]:/i.test(normalized) ? normalized.toLowerCase() : normalized
 }
 
-export function waterline(turns: number, context: number | null, config: DispatchConfig): number {
-  return Math.max(turns / config.maxTurnsThreshold, (context ?? 0) / config.maxContextTokensThreshold)
+export function extractOrcaSessionIdFromPaneKey(paneKey?: string | null): string | null {
+  if (!paneKey) return null
+  const match = /structured-agent-session-([0-9a-f-]{8,})/i.exec(paneKey)
+  return match?.[1] ?? null
 }
 
 export function assembleLedger(
-  history: HistorySession[], workspaces: Workspace[], measured: Iterable<Measurement>, indexes: Iterable<Measurement>,
-  config: DispatchConfig
+  history: HistorySession[],
+  workspaces: Workspace[],
+  measured: Iterable<Measurement>,
+  indexes: Iterable<Measurement>,
+  liveAgents: LiveAgentInfo[],
+  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'>
 ): LedgerSession[] {
   const byId = new Map(workspaces.map(workspace => [workspace.id, workspace]))
   const byPath = new Map(workspaces.filter(localWorkspace).map(workspace => [workspacePath(workspace.path), workspace]))
-  type Identity = { history?: HistorySession; raw?: Measurement; index?: Measurement }
+  const liveBySessionId = new Map<string, LiveAgentInfo>()
+  const liveByAgentWs = new Map<string, LiveAgentInfo[]>()
+
+  for (const live of liveAgents) {
+    liveBySessionId.set(live.orcaSessionId.toLowerCase(), live)
+    if (live.worktreeId) {
+      const k = `${live.agent}:${live.worktreeId}`
+      const bucket = liveByAgentWs.get(k) ?? []
+      bucket.push(live)
+      liveByAgentWs.set(k, bucket)
+    }
+  }
+
+  type Identity = { history?: HistorySession; raw?: Measurement; index?: Measurement; live?: LiveAgentInfo }
   const sessions = new Map<string, Identity>()
-  for (const row of history) sessions.set(sessionKey(row.agent, row.sessionId), { history: row })
+
+  for (const row of history) {
+    sessions.set(sessionKey(row.agent, row.sessionId), { history: row })
+  }
   for (const [field, rows] of [['raw', measured], ['index', indexes]] as const) {
     for (const row of rows) {
       const key = sessionKey(row.agent, row.id)
@@ -368,68 +949,169 @@ export function assembleLedger(
       sessions.set(key, match)
     }
   }
+
+  // Attach live agents to existing entries or add standalone live chat sessions
+  const matchedLive = new Set<string>()
+  for (const [, entry] of sessions) {
+    const sid = (entry.history?.sessionId ?? entry.raw?.id ?? entry.index?.id ?? '').toLowerCase()
+    const direct = liveBySessionId.get(sid)
+    if (direct) {
+      entry.live = direct
+      matchedLive.add(direct.orcaSessionId.toLowerCase())
+    }
+  }
+
+  for (const live of liveAgents) {
+    const idLower = live.orcaSessionId.toLowerCase()
+    if (matchedLive.has(idLower)) continue
+    const key = sessionKey(live.agent, live.orcaSessionId)
+    const existing = sessions.get(key)
+    if (existing) {
+      existing.live = live
+      matchedLive.add(idLower)
+    } else {
+      sessions.set(key, { live })
+      matchedLive.add(idLower)
+    }
+  }
+
   const ledger: LedgerSession[] = []
-  for (const [key, { history, raw, index }] of sessions) {
-    const agent = (history?.agent ?? raw?.agent ?? index?.agent)!
-    const sessionId = (history?.sessionId ?? raw?.id ?? index?.id)!
-    // History can include WSL. Only associate native filesystem paths and usage indexes with local history.
-    const nativeHistory = !history || history.hostId === 'local'
+  for (const [key, { history: hist, raw, index, live }] of sessions) {
+    const agent = (hist?.agent ?? raw?.agent ?? index?.agent ?? live?.agent) ?? 'unknown'
+    const sessionId = (hist?.sessionId ?? raw?.id ?? index?.id ?? live?.orcaSessionId) ?? key
+    const nativeHistory = !hist || hist.hostId === 'local'
     const measurement = nativeHistory ? raw : undefined
     const aggregate = nativeHistory ? index : undefined
     const cwd = measurement?.cwd ?? aggregate?.cwd
-    const workspaceId = history?.workspaceId ?? measurement?.workspaceId ?? aggregate?.workspaceId ??
+    const workspaceId = hist?.workspaceId ?? live?.worktreeId ?? measurement?.workspaceId ?? aggregate?.workspaceId ??
       (cwd ? byPath.get(workspacePath(cwd))?.id : undefined) ?? null
-    const workspace = workspaceId ? byId.get(workspaceId) : undefined
+    const workspaceObj = workspaceId ? byId.get(workspaceId) : undefined
+    const workspace = (workspaceObj?.name ?? live?.workspace ?? aggregate?.workspaceLabel ?? cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? '未关联工作区').slice(0, 120)
+
     const model = measurement?.model ?? aggregate?.model ?? null
-    const pool = billing(model)
     const knownTurns = measurement?.turns ?? aggregate?.turns
-    // History gives a message count, so estimate complete user/assistant pairs. Never use that estimate to block a hook.
-    const turns = knownTurns ?? Math.ceil((history?.messageCount ?? 0) / 2)
+    const turns = knownTurns ?? Math.ceil((hist?.messageCount ?? 0) / 2)
+    const estimatedTurns = knownTurns === undefined
     const currentContext = measurement?.currentContext ?? null
-    const ratio = waterline(turns, currentContext, config)
-    const totalTokens = measurement?.totalTokens ?? aggregate?.totalTokens ?? history?.totalTokens ?? 0
-    const paid = measurement?.totalTokens === undefined
-      ? aggregate?.subscriptionTokens
-      : measurement.subscriptionTokens
-    const subscriptionTokens = Math.min(totalTokens, paid ?? (pool === 'subscription' ? totalTokens : 0))
+    const peakContext = measurement?.peakContext ?? currentContext
+    const totalTokens = measurement?.totalTokens ?? aggregate?.totalTokens ?? hist?.totalTokens ?? 0
+    const totalInputTokens = measurement?.totalInputTokens ?? aggregate?.totalInputTokens ?? Math.round(totalTokens * 0.85)
+    const peakBase = Math.max(1, peakContext ?? currentContext ?? 0)
+    const refetchMultiplier = totalInputTokens > 0 && peakContext && peakContext > 0
+      ? Math.max(1, Number((totalInputTokens / peakBase).toFixed(1)))
+      : 0
+
     const toolOutputBytes = measurement?.toolOutputBytes ?? 0
-    const calls = measurement?.toolCalls || 1
-    const taskCategory = measurement?.task ?? classifyTask((history?.title ?? '').slice(0, 500)) ??
-      classifyTask(cwd ?? workspace?.path ?? '') ??
-      ((measurement?.writeCalls ?? 0) > 0 ? '后端/协议' : '调研探路')
-    let wasteCategory: SessionRow['wasteCategory'] = null
-    if (ratio >= 1) wasteCategory = 'C_SNOWBALL'
-    else if (toolOutputBytes >= 2 * 1024 * 1024) wasteCategory = 'B_LARGE_IO'
-    else if (pool === 'free') wasteCategory = 'FREE_POOL'
-    else if (pool === 'subscription') {
-      wasteCategory = (measurement?.readCalls ?? 0) / calls >= 0.75 && (measurement?.writeCalls ?? 0) / calls < 0.15
-        ? 'A_PAID_SCOUT' : 'E_EFFICIENT'
-    }
+    const { items: occupancyBreakdown, dominant: dominantOccupancy } = measurement
+      ? buildOccupancyBreakdown(measurement.occupancyBytes, measurement.occupancyTokens)
+      : buildOccupancyBreakdown(emptyCategoryMap(), emptyCategoryMap())
+
+    const topConsumers = measurement?.topConsumers ?? []
+
+    const rawTitle = (live?.title || hist?.title || measurement?.title || '').trim()
+    const title = compactText(rawTitle || `${workspace} · ${agent}`, 80)
+
+    const taskCategory = measurement?.task ?? classifyTaskCategory({
+      prompt: measurement?.firstUserPrompt,
+      title: rawTitle,
+      workspace: `${workspace} ${cwd ?? ''}`,
+      paths: measurement?.touchedPaths,
+      readCalls: measurement?.readCalls,
+      writeCalls: measurement?.writeCalls,
+      toolCalls: measurement?.toolCalls,
+      dominantOccupancy
+    })
+
+    const compactEval = evaluateCompactNeed(turns, estimatedTurns, currentContext, config)
+    const depthTier = classifyDepthTier(turns, currentContext, peakContext, compactEval.needsCompact)
+
+    const orcaSessionId = live?.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live?.paneKey) ?? null
+    const liveKind = live?.kind ?? (hist?.running ? 'terminal' : null)
+    const liveState = live?.state ?? (hist?.running ? 'done' : null)
+    const running = Boolean(live || hist?.running)
+
     ledger.push({
-      key, agent, sessionId, workspaceId, running: history?.running ?? false,
-      workspace: (workspace?.name ?? aggregate?.workspaceLabel ?? cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? '未关联工作区').slice(0, 160),
-      model, turns, estimatedTurns: knownTurns === undefined, currentContext, peakContext: measurement?.peakContext ?? null,
-      totalTokens, subscriptionTokens, toolOutputBytes, billing: pool, taskCategory, wasteCategory,
-      waterline: ratio >= 1 ? 'over' : ratio >= 0.75 ? 'near' : 'healthy',
-      updatedAt: Math.max(history?.updatedAt ?? 0, measurement?.updatedAt ?? 0, aggregate?.updatedAt ?? 0)
+      key,
+      sessionId,
+      orcaSessionId,
+      terminalId: live?.terminalId ?? null,
+      liveKind,
+      liveState,
+      running,
+      workspaceId,
+      paneKey: live?.paneKey ?? null,
+      title,
+      agent,
+      workspace,
+      model,
+      turns,
+      estimatedTurns,
+      currentContext,
+      peakContext,
+      totalInputTokens,
+      totalTokens,
+      refetchMultiplier,
+      toolOutputBytes,
+      depthTier,
+      taskCategory,
+      dominantOccupancy,
+      occupancyBreakdown,
+      topConsumers,
+      needsCompact: compactEval.needsCompact,
+      compactReason: compactEval.reason,
+      waterlineRatio: compactEval.waterlineRatio,
+      updatedAt: Math.max(hist?.updatedAt ?? 0, measurement?.updatedAt ?? 0, aggregate?.updatedAt ?? 0, live?.updatedAt ?? 0)
     })
   }
+
   return ledger.sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
 export function summarize(sessions: LedgerSession[]): Summary {
-  const summary: Summary = {
-    sessionCount: sessions.length, totalTokens: 0, subscriptionTokens: 0, subscriptionShare: 0,
-    conservativeSavingsTokens: 0, nearCount: 0, overCount: 0
+  const depthCounts: Record<DepthTier, number> = {
+    short_light: 0,
+    medium_normal: 0,
+    deep_long: 0,
+    over_threshold: 0,
+    mega_snowball: 0,
+    burst_heavy: 0
   }
+  const globalBytes = emptyCategoryMap()
+  const globalTokens = emptyCategoryMap()
+
+  let onlineCount = 0
+  let overThresholdCount = 0
+  let megaSnowballCount = 0
+  let burstHeavyCount = 0
+  let totalTokens = 0
+
   for (const row of sessions) {
-    summary.totalTokens += row.totalTokens
-    summary.subscriptionTokens += row.subscriptionTokens
-    // Use only the observed read-heavy subscription work that could be moved to a free model.
-    if (row.wasteCategory === 'A_PAID_SCOUT') summary.conservativeSavingsTokens += Math.floor(row.subscriptionTokens * 0.25)
-    if (row.waterline === 'near') summary.nearCount++
-    if (row.waterline === 'over') summary.overCount++
+    depthCounts[row.depthTier]++
+    totalTokens += row.totalTokens
+    if (row.running) onlineCount++
+    if (row.needsCompact) overThresholdCount++
+    if (row.depthTier === 'mega_snowball') megaSnowballCount++
+    if (row.depthTier === 'burst_heavy') burstHeavyCount++
+
+    for (const item of row.occupancyBreakdown) {
+      globalBytes[item.category] += item.bytes
+      globalTokens[item.category] += item.tokens
+    }
   }
-  summary.subscriptionShare = summary.totalTokens ? summary.subscriptionTokens / summary.totalTokens : 0
-  return summary
+
+  const { items: globalOccupancy } = buildOccupancyBreakdown(globalBytes, globalTokens)
+
+  // Keep depthTiers referenced so order stays guaranteed
+  void depthTiers
+
+  return {
+    sessionCount: sessions.length,
+    onlineCount,
+    overThresholdCount,
+    megaSnowballCount,
+    burstHeavyCount,
+    totalTokens,
+    globalOccupancy,
+    depthCounts
+  }
 }

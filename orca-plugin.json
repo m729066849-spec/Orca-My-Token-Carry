@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "token-dispatch-console",
   "name": "Token & Dispatch Console",
-  "version": "0.1.0",
-  "description": "会话 Token 分类账单、切分守卫和编排提示词热注入",
+  "version": "0.2.0",
+  "description": "会话内容占用深度解剖、超限自动 /compact 守卫与 Orca 内核模型联动编排路由",
   "engines": {
-    "orca": ">=1.4.259"
+    "orca": ">=1.4.291"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -16,81 +16,77 @@
         "id": "console",
         "title": "Token & 调度台",
         "icon": "gauge",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
       }
     ],
     "statusBarItems": [
       {
-        "id": "quota-guard",
-        "text": "调度守卫: 就绪",
+        "id": "dispatch-guard",
+        "text": "⚡ 调度台 · 自动压缩开启",
         "icon": "gauge",
         "tone": "neutral",
-        "tooltip": "查看会话 Token 账单与 40轮/150k 切分水位",
+        "tooltip": "查看会话内容占用解剖、编排模型路由与自动 /compact 水位",
         "command": "dispatch.refresh"
       }
     ],
     "commands": [
-      { "id": "dispatch.refresh", "title": "刷新会话 Token 账单与切分水位" }
+      {
+        "id": "dispatch.refresh",
+        "title": "刷新会话内容占用剖析与自动压缩水位"
+      }
     ],
     "events": [
       { "on": "agent.status.changed" },
       { "on": "workspace.changed" }
     ],
     "hooks": [
-      { "event": "agent.prompt.before", "onError": "pass" },
-      { "event": "agent.launch.before", "onError": "pass" }
+      { "event": "agent.prompt.before", "onError": "pass" }
     ],
     "settings": [
       {
         "key": "enablePromptInjection",
         "type": "boolean",
         "default": true,
-        "title": "启用编排提示词运行时热注入"
+        "title": "启用编排模型路由运行时注入"
       },
       {
-        "key": "injectOnLaunch",
+        "key": "autoCompactEnabled",
         "type": "boolean",
-        "default": false,
-        "title": "对新建启动 (launch) 也注入调度提示词"
+        "default": true,
+        "title": "启用超限自动发送 /compact 守卫"
       },
       {
-        "key": "defaultCodexModel",
-        "type": "string",
-        "enum": ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.3-astra", "kk-gpt/hy4flash-free", "keep"],
-        "default": "gpt-6.2-sol",
-        "title": "本地 Codex 默认兜底模型"
-      },
-      {
-        "key": "maxTurnsThreshold",
-        "type": "integer",
-        "default": 40,
-        "minimum": 5,
-        "maximum": 500,
-        "title": "会话强制切分轮数红线"
-      },
-      {
-        "key": "maxContextTokensThreshold",
+        "key": "maxContextTokens",
         "type": "integer",
         "default": 150000,
         "minimum": 20000,
         "maximum": 1000000,
-        "title": "单轮上下文 Token 强制切分红线"
+        "title": "单轮上下文自动压缩红线 (Tokens)"
       },
       {
-        "key": "circuitBreakerMode",
+        "key": "maxTurnsInterval",
+        "type": "integer",
+        "default": 40,
+        "minimum": 5,
+        "maximum": 500,
+        "title": "连续未压缩轮次触发红线（且上下文 ≥50k）"
+      },
+      {
+        "key": "compactCommand",
         "type": "string",
-        "enum": ["soft-handoff", "hard-deny", "warn-only"],
-        "default": "soft-handoff",
-        "title": "超限切分拦截策略"
+        "maxLength": 120,
+        "default": "/compact",
+        "title": "自动压缩触发指令"
       },
       {
-        "key": "orchestrationPromptRule",
+        "key": "extraOrchestrationNotes",
         "type": "string",
         "multiline": true,
-        "maxLength": 8000,
-        "default": "探路、日志排查和杂活走免费池 Claude kk-gpt/deepseek-v4.1-flash-1017 或 Codex kk-gpt/hy4flash-free，先给出具体修改清单。\n后端与协议走 Codex gpt-6.2-sol，前端与 UI 走 Antigravity gemini-4-neon。\n只有连续卡壳至少两轮才升级到 gpt-6.3-astra 或 gemini-4-carbon。\n超过 100 KB 的工具输出先落到任务指定工作目录，只回传过滤后的摘要。\n单会话触达 40 轮或 150k 单轮上下文时收尾交接，强制切到干净的新会话。",
-        "title": "编排注入提示词"
+        "maxLength": 4000,
+        "default": "大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。",
+        "title": "附加编排铁律补充说明"
       }
     ]
   },
@@ -98,6 +94,7 @@
     { "kind": "history:read" },
     { "kind": "workspace:read" },
     { "kind": "agent:read" },
+    { "kind": "terminal:send" },
     { "kind": "storage:own" },
     { "kind": "settings:own" },
     { "kind": "notifications:show" }

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Token & 调度台</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar">
+        <div class="topbar-row">
+          <div class="brand">
+            <span class="brand-dot" id="scan-dot"></span>
+            <span class="brand-title">Token &amp; 调度台</span>
+            <span class="brand-ver">v0.2</span>
+          </div>
+          <div class="topbar-actions">
+            <span class="pill pill-muted" id="top-summary-badge">载入中…</span>
+            <button type="button" class="icon-btn" id="btn-refresh" title="增量刷新会话与水位">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <nav class="tabbar" role="tablist" aria-label="调度台视图">
+          <button type="button" class="tab-btn active" role="tab" data-tab="anatomy" aria-selected="true">
+            <span>📊 内容占用剖析</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" data-tab="routing" aria-selected="false">
+            <span>🧭 编排模型路由</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" data-tab="guard" aria-selected="false">
+            <span>⚡ 自动压缩守卫</span>
+            <span class="tab-badge hidden" id="guard-alert-count">0</span>
+          </button>
+        </nav>
+      </header>
+
+      <main class="main-scroll">
+        <!-- Tab 1: 内容占用剖析 -->
+        <section id="tab-anatomy" class="tab-panel active">
+          <div id="global-overview" class="card overview-card"></div>
+
+          <div class="filter-bar">
+            <div class="search-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <input id="filter-search" class="input search-input" type="search" placeholder="搜索标题、工作区、模型或高占用文件名…" />
+            </div>
+            <div class="filter-selects">
+              <select id="filter-depth" class="select" aria-label="按深度档位筛选"></select>
+              <select id="filter-task" class="select" aria-label="按任务场景筛选"></select>
+              <select id="filter-occupancy" class="select" aria-label="按头号占用元凶筛选"></select>
+            </div>
+          </div>
+
+          <div id="session-list" class="session-list"></div>
+          <div id="pagination-bar" class="pagination hidden"></div>
+        </section>
+
+        <!-- Tab 2: 编排模型路由 -->
+        <section id="tab-routing" class="tab-panel">
+          <div class="card control-card">
+            <div class="switch-row">
+              <div class="switch-text">
+                <div class="card-title">编排 Hook 运行时注入</div>
+                <div class="muted-text">命中 orchestration 分派时，纯内存同步注入路由矩阵（&lt;1ms）</div>
+              </div>
+              <label class="toggle">
+                <input type="checkbox" id="cfg-enable-injection" />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+            <div class="divider"></div>
+            <div class="kernel-sync-row">
+              <div class="kernel-sync-info">
+                <span class="sync-status" id="kernel-sync-label">正在同步 Orca 内核模型…</span>
+                <span class="sync-sub muted-text" id="kernel-sync-meta"></span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-sync-kernel">
+                <span class="btn-spin-icon">🔄</span>
+                <span>同步内核模型</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="section-header">
+            <span class="section-title">任务类型 → 客户端 / 模型 / 思考强度矩阵</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-add-rule">➕ 新增路由</button>
+          </div>
+
+          <div id="routing-list" class="routing-list"></div>
+
+          <details class="card collapsible-card">
+            <summary class="collapsible-summary">
+              <span>📝 附加编排铁律微调</span>
+              <span class="chevron">▾</span>
+            </summary>
+            <div class="collapsible-body">
+              <textarea id="cfg-extra-notes" class="textarea" rows="4" placeholder="补充给主脑编排器的额外约束…"></textarea>
+            </div>
+          </details>
+
+          <details class="card collapsible-card">
+            <summary class="collapsible-summary">
+              <span>👁️ 实时预览生成的编排注入文本</span>
+              <span class="chevron">▾</span>
+            </summary>
+            <div class="collapsible-body">
+              <pre id="routing-preview" class="code-preview"></pre>
+            </div>
+          </details>
+
+          <div class="action-footer">
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-rules">恢复默认路由</button>
+            <button type="button" class="btn btn-primary" id="btn-save-routing">
+              <span class="dirty-dot hidden" id="routing-dirty-dot"></span>
+              <span>保存并内存热生效</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Tab 3: 自动压缩守卫 -->
+        <section id="tab-guard" class="tab-panel">
+          <div class="card control-card">
+            <div class="switch-row">
+              <div class="switch-text">
+                <div class="card-title">超限自动发送 /compact 守卫</div>
+                <div class="muted-text">仅在活跃会话 working → done/waiting 空闲安全点触发，含 ≥8 轮 &amp; ≥180 秒冷却锁</div>
+              </div>
+              <label class="toggle">
+                <input type="checkbox" id="cfg-auto-compact" />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label class="field-label" for="cfg-max-context">单轮上下文红线 (Tokens)</label>
+                <input id="cfg-max-context" class="input mono" type="number" min="20000" max="1000000" step="10000" />
+                <div class="preset-chips">
+                  <button type="button" class="chip-btn" data-ctx="100000">100k</button>
+                  <button type="button" class="chip-btn" data-ctx="150000">150k</button>
+                  <button type="button" class="chip-btn" data-ctx="200000">200k</button>
+                  <button type="button" class="chip-btn" data-ctx="250000">250k</button>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label" for="cfg-max-turns">连续轮次红线</label>
+                <input id="cfg-max-turns" class="input mono" type="number" min="5" max="500" step="1" />
+                <div class="field-hint">同时要求当前上下文 ≥ 50k</div>
+              </div>
+              <div class="field field-span-2">
+                <label class="field-label" for="cfg-compact-cmd">自动压缩指令</label>
+                <input id="cfg-compact-cmd" class="input mono" type="text" maxlength="120" placeholder="/compact" />
+              </div>
+            </div>
+
+            <div class="action-footer compact-footer">
+              <span class="muted-text" id="guard-save-hint">修改后点击保存立即生效</span>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-save-guard">保存守卫阈值</button>
+            </div>
+          </div>
+
+          <div class="section-header">
+            <span class="section-title">当前在线会话实时上下文水位榜</span>
+            <span class="pill pill-muted" id="online-count-badge">0 在线</span>
+          </div>
+          <div id="online-waterline-list" class="waterline-list"></div>
+
+          <div class="section-header">
+            <span class="section-title">最近自动 / 手动 /compact 触发记录</span>
+            <span class="pill pill-muted" id="log-count-badge">0 条</span>
+          </div>
+          <div id="compact-log-list" class="log-list"></div>
+        </section>
+      </main>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    </div>
+    <script type="module" src="./panel-ui.js"></script>
+  </body>
+</html>

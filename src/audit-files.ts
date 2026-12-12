@@ -38,7 +38,6 @@ async function discover(root: string, agent: SourceAgent, signal: AbortSignal): 
       const paths = await readdir(folder, { withFileTypes: true })
       for (const entry of paths) {
         const path = join(folder, entry.name)
-        // Nested Claude subagents have their own billing work and should not replace their parent session's waterline.
         if (entry.isDirectory() && entry.name !== 'subagents') pending.push(path)
         if (!entry.isFile() || !(agent === 'antigravity' ? entry.name === 'transcript.jsonl' : entry.name.endsWith('.jsonl'))) continue
         const signature = await fingerprint(path)

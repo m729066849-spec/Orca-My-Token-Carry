@@ -40,6 +40,24 @@ const TASK_META = {
   planning_coord: { icon: '🧭', label: '需求拆解与编排调度' }
 }
 
+const RULE_MARKER = '【Orca 编排模型路由矩阵】'
+
+const DEFAULT_STAGE_FENCE = {
+  playbookEnabled: true,
+  workerFenceEnabled: true,
+  selfCheckBoundary: 'static_only',
+  banHeavyTests: true,
+  banDeploy: true,
+  banUnaskedPush: true,
+  customRule: ''
+}
+
+const SELF_CHECK_DESC = {
+  static_only: '只许跑 tsc --noEmit、node --check、git diff --check 等秒级静态检查。严禁运行测试套件、压测、启动常驻服务或打包。',
+  unit_15s: '除秒级静态检查外，只许跑总时长不超过 15 秒的目标单测。严禁运行测试套件、压测、启动常驻服务或打包。',
+  code_only: '只提交本棒代码改动，所有检查交给验证阶段。严禁自行运行检查、测试、启动服务或打包。'
+}
+
 const DEFAULT_RULES = [
   { id: 'code-research', icon: '🔍', taskName: '检索调研', taskDesc: '代码检索、架构探路与文件定位', primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }, fallbacks: [{ agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }], enabled: true },
   { id: 'log-diag', icon: '🐛', taskName: '日志排障', taskDesc: '线上排障、日志分析与根因定位', primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }, fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }], enabled: true },
@@ -77,6 +95,7 @@ const state = {
 let toastTimer = null
 let searchTimer = null
 let reloadTimer = null
+let customRuleSaveTimer = null
 
 const $ = (sel) => document.querySelector(sel)
 
@@ -126,7 +145,8 @@ function showToast(msg, tone = 'ok') {
   el.textContent = msg
   el.className = `toast ${tone}`
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 3000)
+  const duration = String(msg ?? '').length > 28 ? 4200 : 3000
+  toastTimer = setTimeout(() => el.classList.add('hidden'), duration)
 }
 
 async function copyTextToClipboard(text) {
@@ -203,33 +223,77 @@ function countUnmatchedTargets(rules) {
   return count
 }
 
-function compilePreview(cfg) {
-  if (!cfg) return ''
+function normalizeStageFence(raw) {
+  const cfg = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const boolOrDefault = (key) => typeof cfg[key] === 'boolean' ? cfg[key] : DEFAULT_STAGE_FENCE[key]
+  const boundary = cfg.selfCheckBoundary
+  return {
+    playbookEnabled: boolOrDefault('playbookEnabled'),
+    workerFenceEnabled: boolOrDefault('workerFenceEnabled'),
+    selfCheckBoundary: boundary === 'code_only' || boundary === 'unit_15s' ? boundary : 'static_only',
+    banHeavyTests: boolOrDefault('banHeavyTests'),
+    banDeploy: boolOrDefault('banDeploy'),
+    banUnaskedPush: boolOrDefault('banUnaskedPush'),
+    customRule: typeof cfg.customRule === 'string' ? cfg.customRule.trim().slice(0, 4000) : ''
+  }
+}
+
+function compileRoutingMatrix(rules) {
   const valid = (target) => target && target.agent.trim() && target.model.trim()
+  const active = (rules || []).filter(r => r.enabled === true && r.taskName.trim() && valid(r.primary))
+  if (!active.length) return ''
+  const lines = [RULE_MARKER, '按任务类型分派 Worker，主路由不可用时按次级路由顺序尝试。']
   const args = (target) =>
     '--agent ' + target.agent.trim() + ' --model ' + target.model.trim() +
     (target.effort && target.effort.trim() ? ' --effort ' + target.effort.trim() : '')
-  const active = (cfg.routingRules || []).filter(r => r.enabled === true && r.taskName.trim() && valid(r.primary))
-  const notes = (cfg.extraOrchestrationNotes || '').trim()
-  if (!active.length && !notes) return '（未启用任何有效路由规则，将跳过编排注入）'
-  const lines = ['【Orca 编排模型路由矩阵】']
-  if (active.length) {
-    lines.push('请严格按以下任务类型路由分派子 Worker，主路由不可用时按次级路由顺序尝试：')
-    for (const r of active) {
-      const desc = r.taskDesc && r.taskDesc.trim() ? '（' + r.taskDesc.trim() + '）' : ''
-      const icon = r.icon?.trim() ? r.icon.trim() + ' ' : ''
-      lines.push('- ' + icon + r.taskName.trim() + desc)
-      lines.push('  主路由: ' + args(r.primary))
-      ;(r.fallbacks || []).filter(valid).forEach((target, index) => {
-        lines.push('  次级路由（备选' + (index + 1) + '）: ' + args(target))
-      })
-    }
-  }
-  if (notes) {
-    lines.push('补充约定：')
-    lines.push(notes)
+  for (const r of active) {
+    const desc = r.taskDesc && r.taskDesc.trim() ? '（' + r.taskDesc.trim() + '）' : ''
+    const icon = r.icon?.trim() ? r.icon.trim() + ' ' : ''
+    lines.push('- ' + icon + r.taskName.trim() + desc)
+    lines.push('  主路由: ' + args(r.primary))
+    ;(r.fallbacks || []).filter(valid).forEach((target, index) => {
+      lines.push('  次级路由（备选' + (index + 1) + '）: ' + args(target))
+    })
   }
   return lines.join('\n')
+}
+
+function compileStagePlaybook(fence) {
+  if (!fence.playbookEnabled) return ''
+  return [
+    '【协调层 · 长程四棒拆单铁律】',
+    '① 免费层只读探路，核对事实、边界与行号，交付可执行的手术单。',
+    '② 主力按手术单纯编码，完成获准的自检后停手，交付改动和验证入口。',
+    '③ 免费层独立运行测试或压测，过滤和汇总日志，报告失败与复现入口。',
+    '④ 构建、发布和上线由独立阶段承接，取得明确授权后执行。'
+  ].join('\n')
+}
+
+function compileWorkerFence(fence) {
+  if (!fence.workerFenceEnabled) return ''
+  return [
+    '【执行层 · Worker 单棒职责围栏】',
+    '只执行明确分派的阶段和文件范围，完成本棒即停手，报告改动、证据与接棒点。',
+    '编码棒自检（' + fence.selfCheckBoundary + '）' + SELF_CHECK_DESC[fence.selfCheckBoundary],
+    fence.banHeavyTests && '重型测试、全量测试套件和压测由独立验证棒承接。',
+    fence.banDeploy && '严禁自行发布、部署或 SSH 上线。',
+    fence.banUnaskedPush && '未经用户明确要求，严禁推送分支或提交。',
+    fence.customRule
+  ].filter(Boolean).join('\n')
+}
+
+function compileOrchestrationPrompt(rules, stageFenceConfig, notes = '') {
+  const fence = normalizeStageFence(stageFenceConfig)
+  const matrix = compileRoutingMatrix(rules)
+  const sections = [matrix, compileStagePlaybook(fence), compileWorkerFence(fence), String(notes ?? '').trim()].filter(Boolean)
+  if (sections.length && !matrix) sections.unshift(RULE_MARKER)
+  return sections.join('\n\n')
+}
+
+function compilePreview(cfg) {
+  if (!cfg) return ''
+  const compiled = compileOrchestrationPrompt(cfg.routingRules || [], cfg.stageFenceConfig, cfg.extraOrchestrationNotes || '')
+  return compiled || '（未启用任何路由或拆单防越界规则，将跳过编排注入）'
 }
 
 function initFilterOptions() {
@@ -246,11 +310,79 @@ function initFilterOptions() {
     .map(k => `<option value="${k}">${OCC_META[k].icon} ${esc(OCC_META[k].short)}</option>`).join('')
 }
 
+function renderSessionMorphBadges(row, opts = {}) {
+  if (!row) return ''
+  const cls = opts.compact ? 'pill-compact' : ''
+  if (row.botName) {
+    const archived = row.botChatClosed
+      ? `<span class="pill pill-archived ${cls}" title="该 Bot 对话已归档">已归档</span>`
+      : ''
+    return `
+      <span class="morph-badges">
+        <span class="pill pill-purple ${cls}" title="Bot 对话：${esc(row.botName)}">🤖 ${esc(row.botName)}</span>
+        ${archived}
+      </span>
+    `
+  }
+  if (row.liveKind === 'chat') {
+    return `<span class="morph-badges"><span class="pill pill-info ${cls}" title="结构化 Chat 对话">💬 Chat</span></span>`
+  }
+  if (row.liveKind === 'terminal') {
+    return `<span class="morph-badges"><span class="pill pill-neutral ${cls}" title="TUI 终端 CLI 会话">⌨️ CLI</span></span>`
+  }
+  return `<span class="morph-badges"><span class="pill pill-muted ${cls}" title="CLI 历史会话">⌨️ CLI</span></span>`
+}
+
+function getOpenSessionLabel(row) {
+  if (row?.botName && !row.botChatClosed) return '↗ 打开 Bot 对话'
+  if (!row?.botName && row?.liveKind === 'terminal' && row?.running && row?.terminalId) return '↗ 聚焦终端'
+  return '↗ 打开所属窗口'
+}
+
+function canCompactSession(row) {
+  if (!row || row.botChatClosed) return false
+  return Boolean(row.terminalId || row.orcaSessionId || row.botName)
+}
+
+function getCompactActionMeta(row) {
+  if (!canCompactSession(row)) return null
+  const isTerminal = Boolean(row.terminalId && !row.botName && row.liveKind !== 'chat')
+  const isClaudeChat = Boolean(!isTerminal && row.agent === 'claude' && row.orcaSessionId)
+  if (isTerminal || isClaudeChat) {
+    return {
+      mode: 'direct',
+      label: '🗜️ 立即压缩',
+      busyLabel: '提交中…',
+      title: '运行中自动排队在本轮结束后压缩，手动无视冷却锁',
+      btnClass: 'btn-danger-soft'
+    }
+  }
+  return {
+    mode: 'assist',
+    label: '📋 复制 /compact 并开窗',
+    busyLabel: '处理中…',
+    title: 'Orca 未开放该客户端后台压缩 RPC，点击将自动复制 /compact 并打开所属窗口',
+    btnClass: 'btn-warn-soft'
+  }
+}
+
+function renderCompactBtnHtml(row) {
+  const meta = getCompactActionMeta(row)
+  if (!meta) return ''
+  const isSending = state.sendingCompactKey === row.key
+  return `
+    <button type="button" class="btn ${meta.btnClass} btn-xs" data-send-compact="${esc(row.key)}" title="${esc(meta.title)}" ${isSending ? 'disabled' : ''}>
+      ${isSending ? meta.busyLabel : meta.label}
+    </button>
+  `
+}
+
 function renderSessionLinkHtml(key, title, opts = {}) {
   const smCls = opts.sm ? 'sm' : ''
   const label = title || key || '未命名会话'
+  const tip = opts.title || '点击在 Orca 打开此会话'
   return `
-    <button type="button" class="session-link ${smCls}" data-open-session="${esc(key)}" title="点击在 Orca 打开此会话">
+    <button type="button" class="session-link ${smCls}" data-open-session="${esc(key)}" title="${esc(tip)}">
       <span class="session-link-text">${esc(label)}</span>
       <span class="session-link-icon" aria-hidden="true">↗</span>
     </button>
@@ -375,7 +507,8 @@ function renderOverview() {
             <div class="overview-top-row">
               <div class="overview-top-left">
                 <span class="live-dot ${liveCls}" title="${row.running ? '在线会话' : '历史会话'}"></span>
-                ${renderSessionLinkHtml(row.key, row.title, { sm: true })}
+                ${renderSessionMorphBadges(row, { compact: true })}
+                ${renderSessionLinkHtml(row.key, row.title, { sm: true, title: getOpenSessionLabel(row) })}
               </div>
               <div class="overview-top-metrics">
                 <span title="${esc(domMeta.label)}">${domMeta.icon}</span>
@@ -463,14 +596,10 @@ function renderSessionDrawer(row) {
       }).join('')
     : `<div class="muted-text">暂无原始日志分块明细（仅含历史索引汇总）</div>`
 
-  const canCompact = !row.botChatClosed && Boolean(row.terminalId || row.orcaSessionId || row.botName)
-  const isSending = state.sendingCompactKey === row.key
-  const compactBtn = canCompact
-    ? `<button type="button" class="btn btn-danger-soft btn-xs" data-send-compact="${esc(row.key)}" ${isSending ? 'disabled' : ''}>${isSending ? '发送中…' : '⚡ 立即发送 /compact'}</button>`
-    : `<span class="muted-text">离线历史会话</span>`
+  const compactBtn = renderCompactBtnHtml(row) ||
+    `<span class="muted-text">${row.botChatClosed ? '已归档 Bot 对话' : '离线历史会话'}</span>`
 
-  const openLabel = row.botName && !row.botChatClosed ? '打开 Bot 对话'
-    : row.liveKind === 'terminal' && row.running && row.terminalId ? '定位终端 ↗' : '打开工作区'
+  const openLabel = getOpenSessionLabel(row)
   const quickOpenBtns = `
     <div class="drawer-quick-links">
       <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${openLabel}</button>
@@ -481,8 +610,8 @@ function renderSessionDrawer(row) {
     <div class="session-drawer">
       <div class="drawer-title-bar">
         <div class="session-title-wrap">
-          <span aria-hidden="true">🔗</span>
-          ${renderSessionLinkHtml(row.key, row.title, { sm: true })}
+          ${renderSessionMorphBadges(row, { compact: true })}
+          ${renderSessionLinkHtml(row.key, row.title, { sm: true, title: openLabel })}
         </div>
         ${quickOpenBtns}
       </div>
@@ -538,12 +667,13 @@ function renderSessions() {
           <div class="session-head">
             <div class="session-title-wrap">
               <span class="live-dot ${liveCls}" title="${row.running ? '在线会话' : '历史会话'}"></span>
-              ${renderSessionLinkHtml(row.key, row.title)}
+              ${renderSessionLinkHtml(row.key, row.title, { title: getOpenSessionLabel(row) })}
             </div>
             <span class="session-time">${fmtRelTime(row.updatedAt)}</span>
           </div>
 
           <div class="session-tags">
+            ${renderSessionMorphBadges(row)}
             <span class="pill pill-muted mono">${esc(row.agent)} · ${esc(modelShort)}</span>
             <span class="pill pill-muted" title="工作区">${esc(row.workspace)}</span>
             <span class="pill pill-neutral">${task.icon} ${esc(task.label)}</span>
@@ -843,10 +973,53 @@ function renderDrawers() {
   }
 }
 
+function renderStageFenceCard() {
+  const cfg = state.draftConfig || state.config
+  if (!cfg) return
+  const fence = normalizeStageFence(cfg.stageFenceConfig)
+
+  const playbookInput = $('#cfg-stage-playbook')
+  const relayStrip = $('#stage-relay-strip')
+  const fenceInput = $('#cfg-worker-fence')
+  const fenceBody = $('#worker-fence-body')
+  const heavyInput = $('#cfg-ban-heavy-tests')
+  const deployInput = $('#cfg-ban-deploy')
+  const pushInput = $('#cfg-ban-unasked-push')
+  const customInput = $('#cfg-fence-custom-rule')
+
+  if (playbookInput) playbookInput.checked = fence.playbookEnabled
+  if (relayStrip) relayStrip.classList.toggle('is-disabled', !fence.playbookEnabled)
+  if (fenceInput) fenceInput.checked = fence.workerFenceEnabled
+  if (fenceBody) fenceBody.classList.toggle('is-disabled', !fence.workerFenceEnabled)
+
+  document.querySelectorAll('[data-self-check]').forEach(btn => {
+    const active = btn.dataset.selfCheck === fence.selfCheckBoundary
+    btn.classList.toggle('active', active)
+    btn.setAttribute('aria-checked', String(active))
+  })
+
+  if (heavyInput) {
+    heavyInput.checked = fence.banHeavyTests
+    heavyInput.closest('.redline-check')?.classList.toggle('checked', fence.banHeavyTests)
+  }
+  if (deployInput) {
+    deployInput.checked = fence.banDeploy
+    deployInput.closest('.redline-check')?.classList.toggle('checked', fence.banDeploy)
+  }
+  if (pushInput) {
+    pushInput.checked = fence.banUnaskedPush
+    pushInput.closest('.redline-check')?.classList.toggle('checked', fence.banUnaskedPush)
+  }
+  if (customInput && document.activeElement !== customInput) {
+    customInput.value = fence.customRule
+  }
+}
+
 function renderRoutingTab() {
   renderKernelStatus()
   renderDrawers()
   renderIngestModePref()
+  renderStageFenceCard()
   const cfg = state.draftConfig
   if (!cfg) return
 
@@ -922,17 +1095,17 @@ function renderGuardTab() {
       const tone = row.needsCompact || pct >= 100 ? 'over' : pct >= 70 ? 'warn' : 'ok'
       const stateLabel = row.liveState === 'working' ? '运行中' : row.liveState === 'waiting' || row.liveState === 'blocked' ? '等待中' : '空闲'
       const stateTone = row.liveState === 'working' ? 'info' : 'ok'
-      const channelLabel = row.botName ? 'Bot 对话' : row.liveKind === 'chat' ? 'Chat 对话' : 'TUI 终端'
-      const sending = state.sendingCompactKey === row.key
+      const openLabel = getOpenSessionLabel(row)
+      const compactBtn = renderCompactBtnHtml(row)
       return `
         <div class="waterline-card ${tone === 'over' ? 'over' : ''}">
           <div class="waterline-head">
             <div class="session-title-wrap">
               <span class="live-dot ${row.liveState || 'done'}"></span>
-              ${renderSessionLinkHtml(row.key, row.title)}
+              ${renderSessionLinkHtml(row.key, row.title, { title: openLabel })}
             </div>
             <div class="log-badges">
-              <span class="pill pill-muted">${esc(channelLabel)}</span>
+              ${renderSessionMorphBadges(row, { compact: true })}
               <span class="pill pill-${stateTone}">${stateLabel}</span>
             </div>
           </div>
@@ -941,9 +1114,10 @@ function renderGuardTab() {
           </div>
           <div class="waterline-foot">
             <span class="mono muted-text">${esc(row.workspace)} · ${fmtTokens(row.currentContext)} / ${fmtTokens(maxCtx)} · ${row.turns}轮</span>
-            <button type="button" class="btn btn-danger-soft btn-xs" data-send-compact="${esc(row.key)}" ${sending ? 'disabled' : ''}>
-              ${sending ? '发送中…' : '⚡ 立即压缩'}
-            </button>
+            <div class="waterline-actions">
+              <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${openLabel}</button>
+              ${compactBtn}
+            </div>
           </div>
         </div>
       `
@@ -959,14 +1133,19 @@ function renderGuardTab() {
     histList.innerHTML = historical.map(row => {
       const pct = Math.min(100, Math.round((row.waterlineRatio || 0) * 100))
       const tone = row.needsCompact || pct >= 100 ? 'over' : 'warn'
+      const openLabel = getOpenSessionLabel(row)
+      const compactBtn = renderCompactBtnHtml(row)
       return `
         <div class="waterline-card ${tone === 'over' ? 'over' : ''}">
           <div class="waterline-head">
             <div class="session-title-wrap">
               <span class="live-dot" title="历史会话"></span>
-              ${renderSessionLinkHtml(row.key, row.title)}
+              ${renderSessionLinkHtml(row.key, row.title, { title: openLabel })}
             </div>
-            <span class="pill ${tone === 'over' ? 'pill-danger' : 'pill-warning'}">${row.needsCompact ? '已超限' : `${pct}% 水位`}</span>
+            <div class="log-badges">
+              ${renderSessionMorphBadges(row, { compact: true })}
+              <span class="pill ${tone === 'over' ? 'pill-danger' : 'pill-warning'}">${row.needsCompact ? '已超限' : `${pct}% 水位`}</span>
+            </div>
           </div>
           <div class="waterline-meter">
             <div class="waterline-fill ${tone}" style="width:${Math.max(4, pct)}%"></div>
@@ -974,7 +1153,8 @@ function renderGuardTab() {
           <div class="waterline-foot">
             <span class="mono muted-text">${esc(row.workspace)} · ${fmtTokens(row.currentContext)} / ${fmtTokens(maxCtx)} · ${row.turns}轮</span>
             <div class="waterline-actions">
-              <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">打开工作区</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${openLabel}</button>
+              ${compactBtn}
             </div>
           </div>
         </div>
@@ -993,8 +1173,8 @@ function renderGuardTab() {
         <div class="log-head">
           <div class="log-badges">
             <span class="pill ${item.trigger === 'auto' ? 'pill-accent' : 'pill-info'}">${item.trigger === 'auto' ? '自动' : '手动'}</span>
-            <span class="pill pill-muted">${item.channel === 'chat' ? 'Chat' : '终端'}</span>
-            <span class="pill ${item.ok ? 'pill-ok' : item.action ? 'pill-warning' : 'pill-danger'}">${item.ok ? '✓ 已提交' : item.action ? '需手动处理' : '✗ 失败'}</span>
+            <span class="pill pill-muted">${item.channel === 'chat' ? '💬 Chat' : '⌨️ CLI'}</span>
+            <span class="pill ${item.ok ? 'pill-ok' : item.action === 'copy_and_paste' ? 'pill-warning' : 'pill-danger'}">${item.ok ? '✓ 已提交' : item.action === 'copy_and_paste' ? '📋 需手动粘贴' : '✗ 失败'}</span>
           </div>
           <span class="muted-text mono">${fmtClock(item.timestamp)}</span>
         </div>
@@ -1070,13 +1250,20 @@ async function handleSendCompact(key) {
   renderGuardTab()
   try {
     const res = await orca.plugin.request('session.sendCompact', { key })
-    if (res.action === 'copy_and_paste') {
-      const copied = await copyTextToClipboard(res.copyText)
-      const hint = res.hint || res.detail
-      showToast(copied.ok ? hint : '剪贴板复制失败，请在会话输入框手动输入 /compact 并回车。', 'warn')
+    if (res?.action === 'copy_and_paste') {
+      const copyText = res.copyText || '/compact'
+      const copied = await copyTextToClipboard(copyText)
+      const hint = res.hint || res.detail || `已复制 ${copyText} 并打开窗口，请在输入框粘贴回车执行原生压缩`
+      showToast(
+        copied.ok ? `📋 ${hint}` : `剪贴板复制失败，请在会话输入框手动输入 ${copyText} 并回车`,
+        copied.ok ? 'info' : 'warn'
+      )
+    } else if (res?.ok) {
+      const detail = res.hint || res.detail || res.entry?.detail || '已提交压缩'
+      showToast(`✓ ${detail}`, 'ok')
     } else {
-      const detail = res.detail || res.entry?.detail
-      showToast(res.ok ? `✓ ${detail}` : `✗ ${detail}`, res.ok ? 'ok' : 'err')
+      const detail = res?.hint || res?.detail || res?.entry?.detail || '压缩提交失败'
+      showToast(`✗ ${detail}`, 'err')
     }
     await fetchGuard()
   } catch (err) {
@@ -1122,7 +1309,7 @@ function applyRoutesImportResult(result, prefix = '已载入路由') {
     const nextCfg = {
       ...structuredClone(base),
       routingRules: structuredClone(result.rules),
-      ...(result.stageFenceConfig ? { stageFenceConfig: structuredClone(result.stageFenceConfig) } : {})
+      ...(result.stageFenceConfig ? { stageFenceConfig: normalizeStageFence(result.stageFenceConfig) } : {})
     }
     state.config = nextCfg
     state.draftConfig = structuredClone(nextCfg)
@@ -1296,13 +1483,19 @@ function bindEvents() {
     renderAgentRoutesBanner()
   })
 
-  // Global deep-link delegation (stopPropagation prevents card drawer toggle)
+  // Global deep-link & compact button delegation (stopPropagation prevents card drawer toggle)
   $('#app').addEventListener('click', (e) => {
     const link = e.target.closest('[data-open-session]')
-    if (!link) return
-    e.stopPropagation()
-    const key = link.dataset.openSession
-    void handleOpenSession(key)
+    if (link) {
+      e.stopPropagation()
+      void handleOpenSession(link.dataset.openSession)
+      return
+    }
+    const compactBtn = e.target.closest('[data-send-compact]')
+    if (compactBtn) {
+      e.stopPropagation()
+      void handleSendCompact(compactBtn.dataset.sendCompact)
+    }
   })
 
   // Agent routes ingest mode switch
@@ -1376,15 +1569,9 @@ function bindEvents() {
     }
   })
 
-  // Session card expand & compact button
+  // Session card expand toggle (deep-link & compact buttons handled globally with stopPropagation)
   $('#session-list').addEventListener('click', (e) => {
-    if (e.target.closest('[data-open-session]')) return
-    const compactBtn = e.target.closest('[data-send-compact]')
-    if (compactBtn) {
-      e.stopPropagation()
-      void handleSendCompact(compactBtn.dataset.sendCompact)
-      return
-    }
+    if (e.target.closest('[data-open-session]') || e.target.closest('[data-send-compact]')) return
     const header = e.target.closest('[data-toggle-session]')
     if (header) {
       const key = header.dataset.toggleSession
@@ -1402,6 +1589,93 @@ function bindEvents() {
       state.query.page += 1
       void fetchLedger()
     }
+  })
+
+  // Stage-Fence governance controls (instant preview + live save to MCP & Hook)
+  const commitStageFencePatch = (patch, toastMsg, immediate = true) => {
+    const targetCfg = state.draftConfig || state.config
+    if (!targetCfg) return
+    const nextFence = normalizeStageFence({ ...normalizeStageFence(targetCfg.stageFenceConfig), ...patch })
+    if (state.draftConfig) state.draftConfig.stageFenceConfig = nextFence
+    renderStageFenceCard()
+    $('#routing-preview').textContent = compilePreview(state.draftConfig || targetCfg)
+    const statusEl = $('#stage-fence-status')
+
+    const persist = async () => {
+      if (statusEl) statusEl.textContent = '保存中…'
+      const saved = await saveConfig({ stageFenceConfig: nextFence }, toastMsg, { preserveRoutingDraft: true })
+      if (statusEl) statusEl.textContent = saved ? '已热保存至 MCP 与 Hook' : '保存失败，请重试'
+    }
+
+    clearTimeout(customRuleSaveTimer)
+    if (immediate) {
+      void persist()
+    } else {
+      if (statusEl) statusEl.textContent = '输入中，即将自动保存…'
+      customRuleSaveTimer = setTimeout(() => { void persist() }, 450)
+    }
+  }
+
+  $('#cfg-stage-playbook').addEventListener('change', (e) => {
+    commitStageFencePatch(
+      { playbookEnabled: e.target.checked },
+      e.target.checked ? '✓ 已开启长程四棒拆单教案' : '已停用长程四棒拆单教案'
+    )
+  })
+
+  $('#cfg-worker-fence').addEventListener('change', (e) => {
+    commitStageFencePatch(
+      { workerFenceEnabled: e.target.checked },
+      e.target.checked ? '✓ 已开启 Worker 单棒职责围栏' : '已停用 Worker 单棒职责围栏'
+    )
+  })
+
+  document.querySelectorAll('[data-self-check]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const boundary = btn.dataset.selfCheck
+      if (!boundary) return
+      const labels = {
+        static_only: '仅秒级静态自检',
+        unit_15s: '单文件轻量单测 (≤15s)',
+        code_only: '纯写代码零命令'
+      }
+      commitStageFencePatch(
+        { selfCheckBoundary: boundary },
+        `✓ 自检边界已切换为「${labels[boundary] || boundary}」`
+      )
+    })
+  })
+
+  $('#cfg-ban-heavy-tests').addEventListener('change', (e) => {
+    commitStageFencePatch({ banHeavyTests: e.target.checked }, '✓ 已更新测试套件/压测红线')
+  })
+
+  $('#cfg-ban-deploy').addEventListener('change', (e) => {
+    commitStageFencePatch({ banDeploy: e.target.checked }, '✓ 已更新构建/SSH 上线红线')
+  })
+
+  $('#cfg-ban-unasked-push').addEventListener('change', (e) => {
+    commitStageFencePatch({ banUnaskedPush: e.target.checked }, '✓ 已更新未授权 git push 红线')
+  })
+
+  $('#cfg-fence-custom-rule').addEventListener('input', (e) => {
+    commitStageFencePatch({ customRule: e.target.value }, '', false)
+  })
+
+  $('#cfg-fence-custom-rule').addEventListener('change', (e) => {
+    commitStageFencePatch({ customRule: e.target.value }, '✓ 已保存自定义防越界约束', true)
+  })
+
+  $('#btn-copy-stage-fence').addEventListener('click', async () => {
+    const cfg = state.draftConfig || state.config
+    if (!cfg) return
+    const text = compileOrchestrationPrompt(cfg.routingRules || [], cfg.stageFenceConfig, cfg.extraOrchestrationNotes || '')
+    if (!text) {
+      showToast('当前未启用任何路由或拆单防越界规则', 'warn')
+      return
+    }
+    const res = await copyTextToClipboard(text)
+    showToast(res.ok ? '✓ 已复制完整拆单与防越界准则到剪贴板' : '复制失败，请展开下方预览框手动复制', res.ok ? 'ok' : 'err')
   })
 
   // Routing tab controls
@@ -1536,7 +1810,17 @@ function bindEvents() {
   })
 
   $('#btn-save-routing').addEventListener('click', () => {
-    void saveConfig({}, '✓ 编排模型路由已保存并内存热生效')
+    clearTimeout(customRuleSaveTimer)
+    if (state.draftConfig) {
+      const customEl = $('#cfg-fence-custom-rule')
+      if (customEl) {
+        state.draftConfig.stageFenceConfig = normalizeStageFence({
+          ...normalizeStageFence(state.draftConfig.stageFenceConfig),
+          customRule: customEl.value
+        })
+      }
+    }
+    void saveConfig({}, '✓ 编排模型路由与防越界策略已保存并热生效')
   })
 
   // Delegation on routing matrix inputs (primary + fallbacks)
@@ -1694,12 +1978,6 @@ function bindEvents() {
       { preserveRoutingDraft: true }
     )
   })
-
-  $('#online-waterline-list').addEventListener('click', (e) => {
-    if (e.target.closest('[data-open-session]')) return
-    const btn = e.target.closest('[data-send-compact]')
-    if (btn) void handleSendCompact(btn.dataset.sendCompact)
-  })
 }
 
 function subscribeWorker() {
@@ -1722,8 +2000,11 @@ function subscribeWorker() {
     if (!state.routingDirty) {
       state.draftConfig = structuredClone(nextCfg)
       renderRoutingTab()
+    } else if (state.draftConfig) {
+      state.draftConfig.stageFenceConfig = normalizeStageFence(nextCfg.stageFenceConfig)
+      renderStageFenceCard()
+      $('#routing-preview').textContent = compilePreview(state.draftConfig)
     }
-    renderDeepLinkPref()
     renderIngestModePref()
     renderGuardTab()
   })

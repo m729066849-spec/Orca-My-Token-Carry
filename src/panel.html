@@ -13,7 +13,7 @@
           <div class="brand">
             <span class="brand-dot" id="scan-dot"></span>
             <span class="brand-title">omtc</span>
-            <span class="brand-ver" aria-label="v0.3.0">v0.3.0</span>
+            <span class="brand-ver" aria-label="omtc v0.3.1">v0.3.1</span>
           </div>
           <div class="topbar-actions">
             <span class="pill pill-muted" id="top-summary-badge">载入中…</span>
@@ -81,8 +81,8 @@
           <div class="card control-card">
             <div class="switch-row">
               <div class="switch-text">
-                <div class="card-title">编排 Hook 运行时注入</div>
-                <div class="muted-text">命中 orchestration 分派时，纯内存同步注入多级路由矩阵（&lt;1ms）</div>
+                <div class="card-title">编排策略运行时注入</div>
+                <div class="muted-text">命中 orchestration / launch 时纯内存注入（&lt;1ms），并同步至 MCP 服务</div>
               </div>
               <label class="toggle">
                 <input type="checkbox" id="cfg-enable-injection" />
@@ -102,6 +102,115 @@
                 <span class="btn-spin-icon" id="kernel-sync-icon">⚡</span>
                 <span id="kernel-sync-btn-text">同步内核模型</span>
               </button>
+            </div>
+          </div>
+
+          <div class="card stage-fence-card" id="stage-fence-card">
+            <div class="stage-fence-head">
+              <div class="card-title">⛓️ 长程四棒拆单 &amp; Worker 防越界约束</div>
+              <div class="injection-capsule" title="升级重授权后，MCP 与 Hook 双通道同时覆盖 Chat / Bot 主脑及所有 Terminal Worker">
+                <span>🟢 全链路注入：MCP (Chat / Bot) + Hook (Terminal)</span>
+              </div>
+              <div class="muted-text">覆盖全部主脑与 Worker 入口（omtc-orchestration MCP + prompt hook）</div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="fence-section">
+              <div class="switch-row">
+                <div class="switch-text">
+                  <div class="fence-sub-title">协调层 · 长程四棒接力拆单</div>
+                  <div class="muted-text">拆清探路、编码、验证、上线边界，避免单棒重刷雪球</div>
+                </div>
+                <label class="toggle sm" title="启用/停用长程四棒拆单教案">
+                  <input type="checkbox" id="cfg-stage-playbook" />
+                  <span class="toggle-track"></span>
+                </label>
+              </div>
+              <div class="stage-relay-strip" id="stage-relay-strip" aria-label="长程四棒接力流程">
+                <div class="stage-step">
+                  <span class="stage-num">①</span>
+                  <span class="stage-text">免费探路出手术单</span>
+                </div>
+                <span class="stage-arrow" aria-hidden="true">→</span>
+                <div class="stage-step">
+                  <span class="stage-num">②</span>
+                  <span class="stage-text">主力纯编码停手</span>
+                </div>
+                <span class="stage-arrow" aria-hidden="true">→</span>
+                <div class="stage-step">
+                  <span class="stage-num">③</span>
+                  <span class="stage-text">免费层测试/洗日志</span>
+                </div>
+                <span class="stage-arrow" aria-hidden="true">→</span>
+                <div class="stage-step">
+                  <span class="stage-num">④</span>
+                  <span class="stage-text">独立授权上线</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="fence-section">
+              <div class="switch-row">
+                <div class="switch-text">
+                  <div class="fence-sub-title">执行层 · Worker 单棒职责紧箍咒</div>
+                  <div class="muted-text">限制编码 Worker 自检范围与红线，完成本棒即停手交棒</div>
+                </div>
+                <label class="toggle sm" title="启用/停用 Worker 单棒职责围栏">
+                  <input type="checkbox" id="cfg-worker-fence" />
+                  <span class="toggle-track"></span>
+                </label>
+              </div>
+
+              <div class="worker-fence-body" id="worker-fence-body">
+                <div class="fence-field">
+                  <span class="field-label">自检边界档位</span>
+                  <div class="boundary-seg" role="radiogroup" aria-label="Worker 自检边界">
+                    <button type="button" class="boundary-btn" data-self-check="static_only" role="radio" aria-checked="true">
+                      <span class="boundary-label">仅秒级静态自检 (tsc / node --check)</span>
+                      <span class="boundary-tag mono">static_only</span>
+                    </button>
+                    <button type="button" class="boundary-btn" data-self-check="unit_15s" role="radio" aria-checked="false">
+                      <span class="boundary-label">单文件轻量单测 (≤15s)</span>
+                      <span class="boundary-tag mono">unit_15s</span>
+                    </button>
+                    <button type="button" class="boundary-btn" data-self-check="code_only" role="radio" aria-checked="false">
+                      <span class="boundary-label">纯写代码零命令</span>
+                      <span class="boundary-tag mono">code_only</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="fence-field">
+                  <span class="field-label">硬性停手红线</span>
+                  <div class="redline-list">
+                    <label class="redline-check">
+                      <input type="checkbox" id="cfg-ban-heavy-tests" />
+                      <span>禁顺手跑测试套件/压测</span>
+                    </label>
+                    <label class="redline-check">
+                      <input type="checkbox" id="cfg-ban-deploy" />
+                      <span>禁私自构建镜像/SSH上线</span>
+                    </label>
+                    <label class="redline-check">
+                      <input type="checkbox" id="cfg-ban-unasked-push" />
+                      <span>禁未授权 git push</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="fence-field">
+                  <label class="field-label" for="cfg-fence-custom-rule">补充自定义边界</label>
+                  <input id="cfg-fence-custom-rule" class="input fence-custom-input" type="text" maxlength="4000" placeholder="可选：补充给执行层 Worker 的额外停手或范围约束…" />
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-fence-footer">
+              <span class="muted-text" id="stage-fence-status">勾改即刻热保存并刷新预览</span>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-stage-fence">📋 复制完整拆单防越界准则</button>
             </div>
           </div>
 
@@ -126,7 +235,7 @@
               <span class="card-title">📤 导出可迁移路由（自动去除模型路由组前缀）</span>
               <button type="button" class="rule-del-btn" data-close-drawer="export" title="关闭">✕</button>
             </div>
-            <div class="muted-text">已生成 <span class="mono">omcz-routes.v1</span> 格式 JSON，可直接跨机导入并自动按本机模型目录匹配。</div>
+            <div class="muted-text">已生成 <span class="mono">omcz-routes.v1</span> 格式 JSON（含路由矩阵与四棒拆单防越界配置），可直接跨机导入并自动按本机模型目录匹配。</div>
             <pre id="export-json-preview" class="code-preview drawer-code-box"></pre>
             <div class="drawer-action-row">
               <button type="button" class="btn btn-primary btn-xs" id="btn-export-save">💾 保存 JSON 文件</button>
@@ -210,7 +319,7 @@
 
           <details class="card collapsible-card">
             <summary class="collapsible-summary">
-              <span>👁️ 运行时热注入效果预览</span>
+              <span>👁️ 运行时热注入效果预览（路由 + 四棒拆单 + 围栏）</span>
               <span class="chevron">▾</span>
             </summary>
             <div class="collapsible-body">

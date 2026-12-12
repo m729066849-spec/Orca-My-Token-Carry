@@ -1,6 +1,9 @@
-import { readFileSync } from 'node:fs'
+﻿import { readFileSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   classifyDepthTier,
@@ -14,17 +17,23 @@ import {
 } from './audit'
 import {
   fallbackKernelCatalog,
+  mergeKernelAgents,
   parseAgentModelsPayload,
   parseInstalledAgents,
   parseLiveAgentsPayload,
   type KernelBridge
 } from './kernel'
 import {
+  canonicalModelStem,
   compileOrchestrationPrompt,
   configDefaults,
   defaultRoutingRules,
+  matchImportedRouteTarget,
+  migrateRoutingRule,
   occupancyCategories,
   RULE_MARKER,
+  stripModelRouteGroupPrefix,
+  type DispatchConfig,
   type KernelCatalog,
   type OccupancyCategory
 } from './protocol'
@@ -92,6 +101,7 @@ function history(id: string, overrides: Partial<HistorySession> = {}): HistorySe
 
 function createMockKernel(options?: {
   catalog?: KernelCatalog
+  fetchCatalog?: KernelBridge['fetchCatalog']
   liveAgents?: LiveAgentInfo[]
   onChatSend?: (id: string, text: string) => { ok: boolean; detail: string }
 }): KernelBridge & { sentChats: { id: string; text: string }[] } {
@@ -99,8 +109,12 @@ function createMockKernel(options?: {
   return {
     sentChats,
     resolveCli: () => 'orca',
-    async fetchCatalog() {
-      return options?.catalog ?? { ...fallbackKernelCatalog(), syncedAt: 123456, source: 'live' }
+    async readLocalCatalogFast(cached) {
+      const local = options?.catalog ?? fallbackKernelCatalog()
+      return { agents: mergeKernelAgents(local.agents, cached?.agents ?? []), source: 'cache', syncedAt: 123456 }
+    },
+    async fetchCatalog(base, signal, progress) {
+      return options?.fetchCatalog ? options.fetchCatalog(base, signal, progress) : { ...base, source: 'live' }
     },
     async listLiveAgents() {
       return options?.liveAgents ?? []
@@ -117,8 +131,12 @@ async function createFixture(options?: {
   extraHistory?: HistorySession[]
   liveAgents?: LiveAgentInfo[]
   catalog?: KernelCatalog
+  fetchCatalog?: KernelBridge['fetchCatalog']
   now?: () => number
   onScan?: () => Measurement[]
+  results?: Record<string, unknown>
+  storage?: Record<string, JsonValue>
+  settings?: Record<string, JsonValue>
 }) {
   const rawList = options?.raw ?? []
   const historyRows = [...rawList.map(row => history(row.id, { agent: row.agent, title: row.title ?? row.id })), ...(options?.extraHistory ?? [])]
@@ -137,13 +155,15 @@ async function createFixture(options?: {
     terminals: agents.map(agent => ({ id: agent.terminalId }))
   }
   const host = mockHost({
+    storage: options?.storage,
     results: {
       'workspace.list': { workspaces, truncated: false },
       'workspace.readContext': context,
       'agents.list': { agents },
       'agent.listSessions': { sessions: historyRows, truncated: false },
       'terminal.sendText': { accepted: true },
-      'notifications.show': { delivered: true }
+      'notifications.show': { delivered: true },
+      ...options?.results
     },
     settings: {
       enablePromptInjection: configDefaults.enablePromptInjection,
@@ -151,11 +171,15 @@ async function createFixture(options?: {
       maxContextTokens: configDefaults.maxContextTokens,
       maxTurnsInterval: configDefaults.maxTurnsInterval,
       compactCommand: configDefaults.compactCommand,
-      extraOrchestrationNotes: configDefaults.extraOrchestrationNotes
+      extraOrchestrationNotes: configDefaults.extraOrchestrationNotes,
+      deepLinkHistoryMode: configDefaults.deepLinkHistoryMode,
+      agentRoutesIngestMode: configDefaults.agentRoutesIngestMode,
+      ...options?.settings
     }
   })
 
-  const kernel = createMockKernel({ catalog: options?.catalog, liveAgents: options?.liveAgents })
+  const kernel = createMockKernel(options)
+  const analysisHome = await mkdtemp(join(tmpdir(), 'omcz-worker-'))
   const worker = await mountWorker({
     default: (orca: OrcaWorkerApi) =>
       main.default(orca, {
@@ -166,16 +190,24 @@ async function createFixture(options?: {
           }
         },
         kernel,
-        now: options?.now
+        now: options?.now,
+        analysisHome
       }),
-    deactivate: main.deactivate
-  }, { host })
+    async deactivate() {
+      main.deactivate()
+      await rm(analysisHome, { recursive: true, force: true })
+    }
+  }, { host }).catch(async error => {
+    main.deactivate()
+    await rm(analysisHome, { recursive: true, force: true })
+    throw error
+  })
 
   await worker.request('dispatch.get')
   if (rawList.length || options?.onScan) {
     await worker.request('dispatch.refresh')
   }
-  return { worker, host, kernel }
+  return { worker, host, kernel, analysisHome }
 }
 
 test('contains zero deprecated billing, pool, gateway, handoff, or launch-override concepts', () => {
@@ -213,7 +245,8 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.2.0')
+  assert.equal(manifest.version, '0.3.0')
+  assert.equal(manifest.name, 'orca My Token Cary')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
   assert.equal(manifest.contributes.panels[0].ui, 'html')
@@ -443,10 +476,13 @@ test('parses kernel CLI payloads and compiles UI routing matrix synchronously in
         id: 'custom-sql',
         icon: '🗄️',
         taskName: 'SQL 调优',
-        description: '慢查询分析',
-        agent: 'codex',
-        model: 'gpt-6.2-sol',
-        effort: 'max',
+        taskDesc: '慢查询分析',
+        primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'max' },
+        fallbacks: [
+          { agent: '', model: '未匹配模型', effort: '' },
+          { agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' },
+          { agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }
+        ],
         enabled: true
       }
     ]
@@ -461,7 +497,16 @@ test('parses kernel CLI payloads and compiles UI routing matrix synchronously in
     })
     assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('SQL 调优'))
     assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('--effort max'))
+    assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('主路由: --agent codex --model gpt-6.2-sol --effort max'))
+    assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('次级路由（备选1）: --agent claude --model kk-gpt/gpt-6.2-sol --effort high'))
+    assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('次级路由（备选2）: --agent codex --model kk-gpt/hy4flash-free'))
+    assert.ok(updated.kind === 'continue' && !updated.event.prompt.includes('未匹配模型'))
     assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('优先跑单测。'))
+    assert.equal(compileOrchestrationPrompt({
+      ...configDefaults,
+      extraOrchestrationNotes: '',
+      routingRules: [{ ...customRules[1], primary: { agent: 'codex', model: '', effort: '' } }]
+    }), '')
 
     const catalog = await worker.request('kernel.refreshModels')
     assert.ok(catalog.agents.length >= 3)
@@ -626,6 +671,272 @@ test('auto-/compact guard fires only on working->done/waiting safe points, respe
     const guard = await worker.request('guard.getState')
     assert.ok(guard.onlineSessions.length >= 2)
     assert.equal(guard.compactLogs.length, 4)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+test('migrates and persists stored v0.2 rules without changing their primary target', async () => {
+  const legacy = {
+    id: 'legacy',
+    taskName: '旧规则',
+    description: '已有的任务说明',
+    agent: 'codex',
+    model: 'gpt-6.2-sol',
+    effort: 'high',
+    enabled: true
+  }
+  const migrated = migrateRoutingRule(legacy)
+  assert.deepEqual(migrated, {
+    id: 'legacy',
+    taskName: '旧规则',
+    taskDesc: '已有的任务说明',
+    primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
+    fallbacks: [],
+    enabled: true
+  })
+  assert.equal(migrateRoutingRule(null), null)
+
+  const { worker, host } = await createFixture({ storage: { routingRules: [legacy] } })
+  try {
+    const config = await worker.request('dispatch.config.get')
+    assert.deepEqual(config.routingRules, [migrated])
+    assert.deepEqual(host.data().storage.routingRules, [migrated])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('matches the three model tiers, isolates clients and version families, and exposes unmatched targets', () => {
+  const model = (id: string, isDefault = false) => ({
+    id, label: id, isDefault, defaultEffort: 'medium', efforts: [{ value: 'high', label: 'High' }]
+  })
+  const catalog: KernelCatalog = {
+    source: 'live',
+    syncedAt: 50,
+    agents: [
+      {
+        id: 'claude', name: 'Claude', default: true, models: [
+          model('old/deepseek-v4.1-flash-1017'),
+          model('["new","deepseek-v4.1-flash-1017"]', true),
+          model('new/deepseek-v4.1-flash-1017:max[1m]'),
+          model('new/ambiguous-pro-1017-fp8'),
+          model('new/ambiguous-pro-1017-int4')
+        ]
+      },
+      { id: 'antigravity', name: 'Antigravity', default: false, models: [model('gemini-4-neon-1017')] },
+      { id: 'codex', name: 'Codex', default: false, models: [model('gpt-6.2-sol-20261017')] }
+    ]
+  }
+  const match = (agent: string, model: string, effort?: string) => matchImportedRouteTarget({ agent, model, effort }, catalog)
+  assert.equal(stripModelRouteGroupPrefix('["deepseek-account","deepseek-flash"]'), 'deepseek-flash')
+  assert.equal(stripModelRouteGroupPrefix('a/b/model'), 'model')
+  assert.equal(canonicalModelStem('a/b/Model-V4.1-Flash-20261017-fp8-fast:high[200k]'), 'model-v4.1-flash')
+  assert.equal(canonicalModelStem('gpt-6.2-sol-free'), 'gpt-6.2-sol-free')
+  assert.equal(match('ClaudE-Code', 'OLD/DEEPSEEK-V4.1-FLASH-1017', 'high').model, 'old/deepseek-v4.1-flash-1017')
+  assert.equal(match('claude', 'away/DeepSeek-v4.1-Flash-1017').model, '["new","deepseek-v4.1-flash-1017"]')
+  assert.equal(match('claude', 'deepseek-v4.1-flash-1018').model, '["new","deepseek-v4.1-flash-1017"]')
+  assert.equal(match('claude', 'deepseek-v4.1-flash-1018:max[1m]').model, 'new/deepseek-v4.1-flash-1017:max[1m]')
+  assert.equal(match('agy', 'gemini-4-neon', 'unsupported').effort, 'medium')
+  for (const id of ['deepseek-v4-flash', 'deepseek-v4.1-pro', 'ambiguous-pro', 'gemini-4-neon']) {
+    assert.deepEqual(match('claude', id, 'high'), { agent: 'claude', model: '', effort: '', unmatchedModel: id })
+  }
+  assert.equal(match('codex', 'gpt-6.1-sol').model, '')
+  assert.equal(match('agy', 'gemini-4-carbon').model, '')
+  assert.deepEqual(match('absent', 'model'), {
+    agent: '', model: '', effort: '', unmatchedAgent: 'absent', unmatchedModel: 'model'
+  })
+  assert.equal(match('', '').unmatchedAgent, '(未指定)')
+  assert.equal(match('codex', '').unmatchedModel, '(空)')
+})
+
+test('exports portable models and imports all targets with preview, persistence, and hot prompt injection', async () => {
+  const { worker, host } = await createFixture()
+  try {
+    const exported = await worker.request('routes.export')
+    assert.equal(exported.format, 'omcz-routes.v1')
+    assert.equal(exported.rules[0].primary.model, 'deepseek-v4.1-flash-1017')
+    assert.equal(exported.rules[0].fallbacks[0].model, 'hy4flash-free')
+    const rules = [{
+      ...exported.rules[0],
+      taskName: '导入规则',
+      fallbacks: [exported.rules[0].fallbacks[0], { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' }]
+    }]
+    const preview = await worker.request('routes.import', { json: { routes: rules }, persist: false })
+    assert.equal(preview.saved, false)
+    assert.equal(preview.matchedTargets, 2)
+    assert.equal(preview.unmatchedTargets, 1)
+    assert.equal(preview.rules[0].primary.model, 'kk-gpt/deepseek-v4.1-flash-1017')
+    assert.equal(preview.rules[0].fallbacks[1].model, '')
+    assert.equal(host.data().storage.routingRules, undefined)
+    const saved = await worker.request('routes.import', { json: rules })
+    assert.deepEqual(saved, { ...preview, saved: true })
+    assert.deepEqual(host.data().storage.routingRules, saved.rules)
+    assert.deepEqual(worker.posts.find(post => post.event === 'dispatch.routes.updated')?.payload, saved)
+    const fired = await worker.hooks.fire('agent.prompt.before', {
+      agent: 'codex', terminalId: 't1', inputKind: 'orchestration', prompt: '分派任务'
+    })
+    assert.ok(fired.kind === 'continue' && fired.event.prompt.includes('导入规则'))
+    assert.ok(fired.kind === 'continue' && !fired.event.prompt.includes('gpt-6.1-sol'))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('serves the local kernel immediately and persists incremental sync with models from a failed client', async () => {
+  const base = fallbackKernelCatalog()
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  const { worker, host } = await createFixture({
+    storage: { kernelCatalog: base as unknown as JsonValue },
+    async fetchCatalog(local, _signal, onProgress) {
+      await gate
+      const agents = mergeKernelAgents(local.agents, [{
+        id: 'codex', name: 'Codex', default: true,
+        models: [{ id: 'gpt-live-test', label: 'Live test', isDefault: true, efforts: [] }]
+      }])
+      const updated = { agents, source: 'cache' as const, syncedAt: 450, error: '测试客户端 · 等待响应超时' }
+      onProgress?.(updated)
+      return updated
+    }
+  })
+  try {
+    const first = await worker.request('kernel.getModels')
+    assert.equal(first.source, 'cache')
+    assert.ok(first.syncedAt > 0)
+    assert.ok(first.agents.some(agent => agent.id === 'claude' && agent.models.length))
+    const refreshing = worker.request('kernel.refreshModels')
+    finish()
+    const updated = await refreshing
+    assert.equal(updated.source, 'cache')
+    assert.ok(updated.agents.find(agent => agent.id === 'codex')?.models.some(model => model.id === 'gpt-live-test'))
+    assert.ok(updated.agents.some(agent => agent.id === 'claude' && agent.models.length))
+    assert.deepEqual(host.data().storage.kernelCatalog, JSON.parse(JSON.stringify(updated)))
+    assert.ok(worker.posts.filter(post => post.event === 'kernel.models.changed').length >= 3)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    finish()
+    await worker.deactivate()
+  }
+})
+
+test('deep links focus live and background panes, resume history, and fall back only to verified workspaces', async () => {
+  const activeId = 'active-deep-link'
+  const lookupId = 'lookup-deep-link'
+  const backgroundAgent = (sessionId: string, terminalId: string) => ({
+    agent: 'codex', terminalId, sessionId, title: null, state: 'done', stateStartedAt: 1
+  })
+  const { worker, host } = await createFixture({
+    extraHistory: [
+      history(activeId), history(lookupId),
+      history('background', { running: false }),
+      history('resume', { running: false, workspaceId: 'f:\\PROJECT\\' }),
+      history('workspace-only', { running: false }),
+      history('unsupported', { running: false }),
+      history('missing-workspace', { running: false, workspaceId: 'F:/missing' })
+    ],
+    results: {
+      'agents.list': (params?: { workspaceId: string }) => ({
+        agents: params?.workspaceId === 'local'
+          ? [backgroundAgent(lookupId, 't-lookup'), backgroundAgent('background', 't-background')]
+          : [backgroundAgent(activeId, 't-active')]
+      }),
+      'terminal.list': { terminals: [{ id: 't-background' }], truncated: false },
+      'terminal.focus': { focused: true },
+      'workspace.open': { opened: true },
+      'agent.resume': ({ sessionId }: { sessionId: string }) => {
+        if (sessionId === 'unsupported') throw new Error('unsupported')
+        return { terminalId: 't-resumed', started: true }
+      }
+    }
+  })
+  try {
+    const open = (id: string, mode?: DispatchConfig['deepLinkHistoryMode']) =>
+      worker.request('dispatch.openSession', { key: 'codex:' + id, ...(mode ? { mode } : {}) })
+    assert.equal((await open(activeId)).mode, 'focused_terminal')
+    assert.equal((await open(lookupId)).mode, 'focused_terminal')
+    assert.equal((await open('background')).mode, 'focused_terminal')
+    assert.equal(host.callsOf('workspace.open').length, 0)
+    assert.equal((await open('resume')).mode, 'resumed_session')
+    assert.deepEqual(host.callsOf('agent.resume')[0], { workspaceId: 'local', agent: 'codex', sessionId: 'resume' })
+    assert.equal((await open('workspace-only', 'workspace_only')).mode, 'opened_workspace')
+    assert.equal(host.callsOf('agent.resume').length, 1)
+    assert.equal((await open('unsupported')).mode, 'opened_workspace')
+    assert.equal((await open('missing-workspace')).reason, 'no_workspace')
+    assert.equal((await open('missing-row')).reason, 'not_found')
+    assert.deepEqual(host.callsOf('terminal.focus'), [
+      { terminalId: 't-active' }, { terminalId: 't-lookup' }, { terminalId: 't-background' }, { terminalId: 't-resumed' }
+    ])
+    assert.deepEqual(host.callsOf('workspace.open'), Array.from({ length: 3 }, () => ({ workspaceId: 'local' })))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+async function waitForRouteEvent(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 4_000
+  while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25))
+  assert.ok(predicate(), 'Agent route file event was not posted')
+}
+
+test('writes a privacy-safe analysis digest and automatically loads the Agent route file', async () => {
+  const raw = measured('digest-session', {
+    title: 'Authorization: Bearer synthetic-private-value',
+    firstUserPrompt: 'SYNTHETIC_ENV=synthetic-private-value',
+    cwd: 'F:\\project',
+    totalInputTokens: 240_000
+  })
+  const { worker, host, analysisHome } = await createFixture({ raw: [raw] })
+  try {
+    const analysis = await worker.request('analysis.preparePrompt')
+    assert.equal(analysis.digestPath, join(analysisHome, '.orca', 'omcz-session-digest.json').replaceAll('\\', '/'))
+    assert.equal(analysis.routesTargetPath, join(analysisHome, '.orca', 'omcz-agent-routes.json').replaceAll('\\', '/'))
+    assert.equal(analysis.sessionCount, 1)
+    for (const term of ['orca agent list --json', 'message.id', 'cached_input_tokens', 'step_index', 'bareId',
+      'omcz-routes.v1', analysis.digestPath, analysis.routesTargetPath]) assert.ok(analysis.prompt.includes(term), term)
+    const serialized = await readFile(analysis.digestPath, 'utf8')
+    assert.ok(!serialized.includes('synthetic-private-value'))
+    assert.ok(!serialized.includes('src/worker.ts'))
+    const digest = JSON.parse(serialized)
+    assert.equal(digest.summary.globalOccupancy.length, 7)
+    assert.equal(Object.keys(digest.summary.depthCounts).length, 6)
+    assert.equal(digest.topRefetchSessions[0].key, 'codex:digest-session')
+    assert.equal(digest.topRefetchSessions[0].refetchMultiplier, 4)
+    assert.equal(digest.topTokenSessions[0].durationMs, 500)
+    assert.equal(digest.topTokenSessions[0].toolCalls, 4)
+
+    const exported = await worker.request('routes.export')
+    await writeFile(analysis.routesTargetPath, JSON.stringify({ ...exported, rules: exported.rules.slice(0, 1) }), 'utf8')
+    await waitForRouteEvent(() => worker.posts.some(post => post.event === 'dispatch.routes.updated'))
+    assert.equal((await worker.request('dispatch.config.get')).routingRules.length, 1)
+    assert.ok(Number(host.data().storage.lastAgentRoutesMtimeMs) > 0)
+    assert.equal(host.callsOf('notifications.show').length, 1)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('stages changed Agent route files in confirm mode until explicitly applied', async () => {
+  const { worker, host, analysisHome } = await createFixture({ settings: { agentRoutesIngestMode: 'confirm' } })
+  try {
+    const path = join(analysisHome, '.orca', 'omcz-agent-routes.json')
+    assert.deepEqual(await worker.request('analysis.loadRoutesFile'), { found: false, mtimeMs: 0, saved: false })
+    await mkdir(join(analysisHome, '.orca'))
+    const exported = await worker.request('routes.export')
+    await writeFile(path, JSON.stringify({ ...exported, rules: exported.rules.slice(0, 1) }), 'utf8')
+    await waitForRouteEvent(() => worker.posts.some(post => post.event === 'dispatch.agentRoutes.detected'))
+    assert.equal(host.data().storage.routingRules, undefined)
+    const preview = await worker.request('analysis.loadRoutesFile', { apply: false })
+    assert.equal(preview.matchedTargets, 2)
+    assert.equal(preview.saved, false)
+    const saved = await worker.request('analysis.loadRoutesFile', { apply: true })
+    assert.deepEqual(saved, { ...preview, saved: true })
+    assert.equal(host.data().storage.lastAgentRoutesMtimeMs, saved.mtimeMs)
+    assert.deepEqual(host.data().storage.routingRules, saved.rules)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()

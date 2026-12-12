@@ -49,6 +49,7 @@ export type Measurement = {
   cwd?: string
   workspaceId?: string
   workspaceLabel?: string
+  createdAt?: number
   updatedAt: number
   turns?: number
   totalInputTokens?: number
@@ -69,7 +70,10 @@ export type Measurement = {
 
 export type LedgerSession = SessionRow & {
   workspaceId: string | null
+  workspacePath: string | null
   paneKey: string | null
+  durationMs: number | null
+  toolCalls: number | null
 }
 
 type Entry = Record<string, unknown>
@@ -820,7 +824,11 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       let row: Entry
       try { row = object(JSON.parse(line)) } catch { return }
       event++
-      result.updatedAt = Math.max(result.updatedAt, timestamp(row.timestamp ?? row.created_at))
+      const at = timestamp(row.timestamp ?? row.created_at)
+      if (at) {
+        result.createdAt = Math.min(result.createdAt ?? at, at)
+        result.updatedAt = Math.max(result.updatedAt, at)
+      }
       if (agent === 'claude') claude(row)
       if (agent === 'codex') codex(row)
       if (agent === 'antigravity') antigravity(row)
@@ -877,6 +885,7 @@ export function readUsageIndex(agent: 'claude' | 'codex', json: unknown): Measur
     const location = locations[0] ?? {}
     result.workspaceId = str(row.primaryWorktreeId || location.worktreeId) || undefined
     result.workspaceLabel = str(row.primaryProjectLabel || location.projectLabel) || undefined
+    result.createdAt = timestamp(row.firstTimestamp) || undefined
     result.updatedAt = timestamp(row.lastTimestamp)
     result.model = modelName(row.model ?? row.primaryModel)
     result.cwd = str(row.lastCwd) || undefined
@@ -901,8 +910,34 @@ export function localWorkspace(workspace: Workspace): boolean {
 }
 
 export function workspacePath(path: string): string {
-  const normalized = path.replaceAll('\\', '/').replace(/\/+$/, '')
-  return /^[a-z]:/i.test(normalized) ? normalized.toLowerCase() : normalized
+  const normalized = path.replaceAll('\\', '/').replace(/\/+$/, '') || '/'
+  return normalized.replace(/(^|::)([a-z]:.*)$/i, (_, prefix: string, drivePath: string) => prefix + drivePath.toLowerCase())
+}
+
+export function workspaceLookup(workspaces: Workspace[]) {
+  const exactIds = new Map(workspaces.map(workspace => [workspace.id, workspace]))
+  const windowsIds = new Map<string, Workspace | null>()
+  const paths = new Map<string, Workspace | null>()
+  const index = (map: Map<string, Workspace | null>, key: string, workspace: Workspace) => {
+    map.set(key, map.has(key) ? null : workspace)
+  }
+  for (const workspace of workspaces) {
+    if (/(?:^|::)[a-z]:[\\/]/i.test(workspace.id)) index(windowsIds, workspacePath(workspace.id), workspace)
+    if (localWorkspace(workspace)) index(paths, workspacePath(workspace.path), workspace)
+  }
+  return (ids: (string | null | undefined)[], cwd?: string | null): Workspace | undefined => {
+    for (const id of ids) {
+      if (!id) continue
+      const exact = exactIds.get(id)
+      if (exact) return exact
+      if (/(?:^|::)[a-z]:[\\/]/i.test(id)) {
+        const normalized = workspacePath(id)
+        const windows = windowsIds.has(normalized) ? windowsIds.get(normalized) : paths.get(normalized)
+        if (windows) return windows
+      }
+    }
+    return cwd ? paths.get(workspacePath(cwd)) ?? undefined : undefined
+  }
 }
 
 export function extractOrcaSessionIdFromPaneKey(paneKey?: string | null): string | null {
@@ -919,19 +954,11 @@ export function assembleLedger(
   liveAgents: LiveAgentInfo[],
   config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'>
 ): LedgerSession[] {
-  const byId = new Map(workspaces.map(workspace => [workspace.id, workspace]))
-  const byPath = new Map(workspaces.filter(localWorkspace).map(workspace => [workspacePath(workspace.path), workspace]))
+  const findWorkspace = workspaceLookup(workspaces)
   const liveBySessionId = new Map<string, LiveAgentInfo>()
-  const liveByAgentWs = new Map<string, LiveAgentInfo[]>()
 
   for (const live of liveAgents) {
-    liveBySessionId.set(live.orcaSessionId.toLowerCase(), live)
-    if (live.worktreeId) {
-      const k = `${live.agent}:${live.worktreeId}`
-      const bucket = liveByAgentWs.get(k) ?? []
-      bucket.push(live)
-      liveByAgentWs.set(k, bucket)
-    }
+    liveBySessionId.set(sessionKey(live.agent, live.orcaSessionId), live)
   }
 
   type Identity = { history?: HistorySession; raw?: Measurement; index?: Measurement; live?: LiveAgentInfo }
@@ -952,9 +979,8 @@ export function assembleLedger(
 
   // Attach live agents to existing entries or add standalone live chat sessions
   const matchedLive = new Set<string>()
-  for (const [, entry] of sessions) {
-    const sid = (entry.history?.sessionId ?? entry.raw?.id ?? entry.index?.id ?? '').toLowerCase()
-    const direct = liveBySessionId.get(sid)
+  for (const [key, entry] of sessions) {
+    const direct = liveBySessionId.get(key)
     if (direct) {
       entry.live = direct
       matchedLive.add(direct.orcaSessionId.toLowerCase())
@@ -983,9 +1009,9 @@ export function assembleLedger(
     const measurement = nativeHistory ? raw : undefined
     const aggregate = nativeHistory ? index : undefined
     const cwd = measurement?.cwd ?? aggregate?.cwd
-    const workspaceId = hist?.workspaceId ?? live?.worktreeId ?? measurement?.workspaceId ?? aggregate?.workspaceId ??
-      (cwd ? byPath.get(workspacePath(cwd))?.id : undefined) ?? null
-    const workspaceObj = workspaceId ? byId.get(workspaceId) : undefined
+    const workspaceIds = [hist?.workspaceId, live?.worktreeId, measurement?.workspaceId, aggregate?.workspaceId]
+    const workspaceObj = findWorkspace(workspaceIds, cwd)
+    const workspaceId = workspaceObj?.id ?? workspaceIds.find(Boolean) ?? null
     const workspace = (workspaceObj?.name ?? live?.workspace ?? aggregate?.workspaceLabel ?? cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? '未关联工作区').slice(0, 120)
 
     const model = measurement?.model ?? aggregate?.model ?? null
@@ -1029,6 +1055,8 @@ export function assembleLedger(
     const liveKind = live?.kind ?? (hist?.running ? 'terminal' : null)
     const liveState = live?.state ?? (hist?.running ? 'done' : null)
     const running = Boolean(live || hist?.running)
+    const startedAt = hist?.createdAt ?? measurement?.createdAt ?? aggregate?.createdAt
+    const finishedAt = Math.max(hist?.updatedAt ?? 0, measurement?.updatedAt ?? 0, aggregate?.updatedAt ?? 0)
 
     ledger.push({
       key,
@@ -1039,7 +1067,10 @@ export function assembleLedger(
       liveState,
       running,
       workspaceId,
+      workspacePath: cwd ?? null,
       paneKey: live?.paneKey ?? null,
+      durationMs: startedAt && finishedAt >= startedAt ? finishedAt - startedAt : null,
+      toolCalls: measurement?.toolCalls ?? null,
       title,
       agent,
       workspace,

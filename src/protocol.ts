@@ -112,16 +112,26 @@ export type KernelCatalog = {
   error?: string
 }
 
-export type RoutingRule = {
-  id: string
-  icon: string
-  taskName: string
-  description: string
+export interface RouteTarget {
   agent: string
   model: string
   effort: string
+  unmatchedAgent?: string
+  unmatchedModel?: string
+}
+
+export interface RoutingRule {
+  id: string
+  icon?: string
+  taskName: string
+  taskDesc: string
+  primary: RouteTarget
+  fallbacks: RouteTarget[]
   enabled: boolean
 }
+
+export type DeepLinkHistoryMode = 'resume' | 'workspace_only'
+export type AgentRoutesIngestMode = 'auto' | 'confirm'
 
 export type DispatchConfig = {
   enablePromptInjection: boolean
@@ -130,6 +140,8 @@ export type DispatchConfig = {
   maxTurnsInterval: number
   compactCommand: string
   extraOrchestrationNotes: string
+  deepLinkHistoryMode: DeepLinkHistoryMode
+  agentRoutesIngestMode: AgentRoutesIngestMode
   routingRules: RoutingRule[]
 }
 
@@ -138,80 +150,72 @@ export const defaultRoutingRules: RoutingRule[] = [
     id: 'code-research',
     icon: '🔍',
     taskName: '检索调研',
-    description: '代码检索、架构探路与文件定位',
-    agent: 'claude',
-    model: 'kk-gpt/deepseek-v4.1-flash-1017',
-    effort: '',
+    taskDesc: '代码检索、架构探路与文件定位',
+    primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' },
+    fallbacks: [{ agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }],
     enabled: true
   },
   {
     id: 'log-diag',
     icon: '🐛',
     taskName: '日志排障',
-    description: '线上排障、日志分析与根因定位',
-    agent: 'claude',
-    model: 'kk-gpt/deepseek-v4.1-flash-1017',
-    effort: '',
+    taskDesc: '线上排障、日志分析与根因定位',
+    primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' },
+    fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }],
     enabled: true
   },
   {
     id: 'script-chores',
     icon: '🛠️',
     taskName: '脚本杂活',
-    description: '轻脚本处理、格式转换与批处理杂活',
-    agent: 'codex',
-    model: 'kk-gpt/hy4flash-free',
-    effort: '',
+    taskDesc: '轻脚本处理、格式转换与批处理杂活',
+    primary: { agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' },
+    fallbacks: [{ agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }],
     enabled: true
   },
   {
     id: 'frontend-ui',
     icon: '🎨',
     taskName: '前端交互',
-    description: '前端界面、视觉精修与交互组件开发',
-    agent: 'antigravity',
-    model: 'gemini-4-neon',
-    effort: 'high',
+    taskDesc: '前端界面、视觉精修与交互组件开发',
+    primary: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+    fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }],
     enabled: true
   },
   {
     id: 'backend-api',
     icon: '⚙️',
     taskName: '后端业务',
-    description: '后端接口、核心业务与并发状态机',
-    agent: 'codex',
-    model: 'gpt-6.2-sol',
-    effort: 'high',
+    taskDesc: '后端接口、核心业务与并发状态机',
+    primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
+    fallbacks: [{ agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' }],
     enabled: true
   },
   {
     id: 'protocol-db',
     icon: '🗄️',
     taskName: '协议与数据库',
-    description: '协议对接、采集逆向与数据库迁移',
-    agent: 'codex',
-    model: 'gpt-6.2-sol',
-    effort: 'high',
+    taskDesc: '协议对接、采集逆向与数据库迁移',
+    primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
+    fallbacks: [{ agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' }],
     enabled: true
   },
   {
     id: 'deep-arch',
     icon: '🧠',
     taskName: '疑难架构攻坚',
-    description: '高难度缺陷攻坚与核心架构演进',
-    agent: 'codex',
-    model: 'gpt-6.3-astra',
-    effort: 'xhigh',
+    taskDesc: '高难度缺陷攻坚与核心架构演进',
+    primary: { agent: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' },
+    fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }],
     enabled: true
   },
   {
     id: 'multimodal-review',
     icon: '👁️',
     taskName: '多模态与全局审校',
-    description: '视觉审校、多模态核查与全局把关',
-    agent: 'antigravity',
-    model: 'gemini-4-carbon',
-    effort: 'high',
+    taskDesc: '视觉审校、多模态核查与全局把关',
+    primary: { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'high' },
+    fallbacks: [{ agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }],
     enabled: true
   }
 ]
@@ -223,6 +227,8 @@ export const configDefaults: DispatchConfig = {
   maxTurnsInterval: 40,
   compactCommand: '/compact',
   extraOrchestrationNotes: '大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。',
+  deepLinkHistoryMode: 'resume',
+  agentRoutesIngestMode: 'auto',
   routingRules: defaultRoutingRules
 }
 
@@ -239,18 +245,127 @@ export const limits = {
 
 export const RULE_MARKER = '【Orca 编排模型路由矩阵】'
 
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
+}
+
+function textField(value: unknown, maxLength: number): string {
+  return typeof value === 'string' ? value.trim().replace(/[\r\n\t]+/g, ' ').slice(0, maxLength) : ''
+}
+
+function readRouteTarget(raw: Record<string, unknown>): RouteTarget {
+  const target: RouteTarget = {
+    agent: textField(raw.agent, 48),
+    model: textField(raw.model, 512),
+    effort: textField(raw.effort, 32)
+  }
+  if (typeof raw.unmatchedAgent === 'string') target.unmatchedAgent = textField(raw.unmatchedAgent, 48)
+  if (typeof raw.unmatchedModel === 'string') target.unmatchedModel = textField(raw.unmatchedModel, 512)
+  return target
+}
+
+export function migrateRoutingRule(raw: unknown): RoutingRule | null {
+  const rule = record(raw)
+  if (!rule || typeof rule.taskName !== 'string') return null
+  const primary = record(rule.primary) ?? rule
+  const fallbacks = Array.isArray(rule.fallbacks) ? rule.fallbacks.flatMap(rawTarget => {
+    const target = record(rawTarget)
+    return target ? [readRouteTarget(target)] : []
+  }) : []
+  return {
+    id: textField(rule.id, 64),
+    ...(typeof rule.icon === 'string' ? { icon: textField(rule.icon, 8) } : {}),
+    taskName: textField(rule.taskName, 48),
+    taskDesc: textField(rule.taskDesc ?? rule.description, 120),
+    primary: readRouteTarget(primary),
+    fallbacks,
+    enabled: typeof rule.enabled === 'boolean' ? rule.enabled : true
+  }
+}
+
+export function stripModelRouteGroupPrefix(modelId: string): string {
+  let id = modelId.trim()
+  if (id.startsWith('[')) {
+    try {
+      const tuple: unknown = JSON.parse(id)
+      if (Array.isArray(tuple) && tuple.length === 2 && tuple.every(part => typeof part === 'string')) {
+        id = tuple[1].trim()
+      }
+    } catch { /* ordinary model ids may contain brackets */ }
+  }
+  return id.slice(id.lastIndexOf('/') + 1)
+}
+
+export function canonicalModelStem(modelId: string): string {
+  const suffix = /(?:\[(?:1m|200k)\]|:(?:max|fast|high|free|latest)|-(?:fp8|bf16|int8|int4)(?:-fast)?|-(?:fast|preview)|-\d{4}(?:\d{2,4})?)$/i
+  let stem = stripModelRouteGroupPrefix(modelId).toLowerCase()
+  while (suffix.test(stem)) stem = stem.replace(suffix, '')
+  return stem
+}
+
+const optionalModelModifiers = /(?::max|\[1m\])/g
+
+function matchModel(rawModel: string, models: KernelModel[]): KernelModel | undefined {
+  if (!rawModel) return undefined
+  const exact = models.find(model => model.id.toLowerCase() === rawModel.toLowerCase())
+  if (exact) return exact
+
+  const bare = stripModelRouteGroupPrefix(rawModel).toLowerCase()
+  const sameBare = models.filter(model => stripModelRouteGroupPrefix(model.id).toLowerCase() === bare)
+  if (sameBare.length) return sameBare.find(model => model.isDefault) ?? sameBare[0]
+
+  const stem = canonicalModelStem(rawModel)
+  if (!stem) return undefined
+  const sameStem = models.filter(model => canonicalModelStem(model.id) === stem)
+  const variants = sameStem.map(model => ({ model, bare: stripModelRouteGroupPrefix(model.id).toLowerCase() }))
+  const base = (id: string) => id.replace(optionalModelModifiers, '')
+  if (new Set(variants.map(variant => base(variant.bare))).size !== 1) return undefined
+  const modifiers = (id: string) => (id.match(optionalModelModifiers) ?? []).sort().join('')
+  const requestedModifiers = modifiers(bare)
+  const preferred = variants.filter(variant => modifiers(variant.bare) === requestedModifiers)
+  const candidates = preferred.length ? preferred : variants
+  return candidates.find(variant => variant.model.isDefault)?.model ?? candidates[0]?.model
+}
+
+export function matchImportedRouteTarget(rawTarget: Partial<RouteTarget>, catalog: KernelCatalog): RouteTarget {
+  const rawAgent = rawTarget.agent?.trim() || rawTarget.unmatchedAgent?.trim() || ''
+  const rawModel = rawTarget.model?.trim() || rawTarget.unmatchedModel?.trim() || ''
+  const id = rawAgent.toLowerCase()
+  const alias = id === 'claude-code' ? 'claude' : id === 'agy' ? 'antigravity' : id
+  const agent = catalog.agents.find(item => item.id.toLowerCase() === id) ??
+    catalog.agents.find(item => item.id.toLowerCase() === alias)
+  if (!id || !agent) {
+    return { agent: '', model: '', effort: '', unmatchedAgent: rawAgent || '(未指定)', unmatchedModel: rawModel }
+  }
+  const model = matchModel(rawModel, agent.models)
+  if (!model) return { agent: agent.id, model: '', effort: '', unmatchedModel: rawModel || '(空)' }
+
+  const effort = rawTarget.effort?.trim() ?? ''
+  return {
+    agent: agent.id,
+    model: model.id,
+    effort: model.efforts.some(item => item.value === effort) ? effort : (model.defaultEffort || '')
+  }
+}
+
 export function compileOrchestrationPrompt(config: DispatchConfig): string {
-  const active = config.routingRules.filter(rule => rule.enabled && rule.taskName.trim() && rule.agent.trim() && rule.model.trim())
+  const valid = (target: RouteTarget) => target.agent.trim() && target.model.trim()
+  const active = config.routingRules.filter(rule => rule.enabled === true && rule.taskName.trim() && valid(rule.primary))
   const notes = config.extraOrchestrationNotes.trim()
   if (!active.length && !notes) return ''
   const lines = [RULE_MARKER]
   if (active.length) {
-    lines.push('请严格按以下任务类型路由分派子 Worker：')
+    lines.push('请严格按以下任务类型路由分派子 Worker，主路由不可用时按次级路由顺序尝试：')
+    const args = ({ agent, model, effort }: RouteTarget) =>
+      '--agent ' + agent.trim() + ' --model ' + model.trim() + (effort.trim() ? ' --effort ' + effort.trim() : '')
     for (const rule of active) {
-      const desc = rule.description.trim() ? `（${rule.description.trim()}）` : ''
-      const effort = rule.effort.trim() ? ` --effort ${rule.effort.trim()}` : ''
-      const icon = rule.icon.trim() ? `${rule.icon.trim()} ` : ''
-      lines.push(`- ${icon}${rule.taskName.trim()}${desc} → --agent ${rule.agent.trim()} --model ${rule.model.trim()}${effort}`)
+      const desc = rule.taskDesc.trim() ? '（' + rule.taskDesc.trim() + '）' : ''
+      const icon = rule.icon?.trim() ? rule.icon.trim() + ' ' : ''
+      lines.push('- ' + icon + rule.taskName.trim() + desc)
+      lines.push('  主路由: ' + args(rule.primary))
+      rule.fallbacks.filter(valid).forEach((target, index) => {
+        lines.push('  次级路由（备选' + (index + 1) + '）: ' + args(target))
+      })
     }
   }
   if (notes) {
@@ -348,12 +463,41 @@ export type CompactActionResult = {
   entry: CompactLogEntry
 }
 
+export type OpenSessionResult = { ok: boolean; mode?: string; reason?: string; hint: string }
+
+export type OmczRoutesExportPayload = { format: 'omcz-routes.v1'; rules: RoutingRule[] }
+
+export type RoutesImportResult = {
+  rules: RoutingRule[]
+  matchedTargets: number
+  unmatchedTargets: number
+  saved: boolean
+}
+
+export type AnalysisPromptResult = {
+  digestPath: string
+  routesTargetPath: string
+  prompt: string
+  sessionCount: number
+}
+
+export type AgentRoutesFileResult = Partial<Omit<RoutesImportResult, 'saved'>> & {
+  found: boolean
+  mtimeMs: number
+  saved: boolean
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'dispatch.get': { input: LedgerQuery | undefined; output: LedgerPage }
     'dispatch.refresh': { output: { scanning: boolean } }
     'dispatch.config.get': { output: DispatchConfig }
     'dispatch.config.save': { input: { config: DispatchConfig }; output: DispatchConfig }
+    'dispatch.openSession': { input: { key: string; mode?: DeepLinkHistoryMode }; output: OpenSessionResult }
+    'routes.export': { output: OmczRoutesExportPayload }
+    'routes.import': { input: { json: unknown; persist?: boolean }; output: RoutesImportResult }
+    'analysis.preparePrompt': { output: AnalysisPromptResult }
+    'analysis.loadRoutesFile': { input: { apply?: boolean } | undefined; output: AgentRoutesFileResult }
     'kernel.getModels': { output: KernelCatalog }
     'kernel.refreshModels': { output: KernelCatalog }
     'guard.getState': { output: GuardState }
@@ -362,6 +506,8 @@ declare module 'orca' {
   interface PluginPanelEvents {
     'dispatch.changed': { revision: number }
     'dispatch.config.changed': DispatchConfig
+    'dispatch.routes.updated': RoutesImportResult
+    'dispatch.agentRoutes.detected': AgentRoutesFileResult
     'kernel.models.changed': KernelCatalog
     'guard.changed': { revision: number }
   }

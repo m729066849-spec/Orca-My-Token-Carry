@@ -1,30 +1,44 @@
-import type { HostResult, JsonValue, PluginEvents } from 'orca/host'
+import { readFile, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import type { HostParams, HostResult, JsonValue, PluginEvents } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { prepareAnalysisPrompt, routesFilePath } from './analysis'
 import {
   assembleLedger,
   extractOrcaSessionIdFromPaneKey,
   localWorkspace,
+  object,
   sessionKey,
   summarize,
+  workspaceLookup,
   type LedgerSession,
   type LiveAgentInfo
 } from './audit'
 import { createFileAudit, type AuditSnapshot } from './audit-files'
-import { createKernelBridge, fallbackKernelCatalog, type KernelBridge } from './kernel'
+import { catalogFromSessions, createKernelBridge, mergeKernelAgents, normalizeCatalog, type KernelBridge } from './kernel'
 import {
   compileOrchestrationPrompt,
   configDefaults,
   defaultRoutingRules,
   limits,
+  matchImportedRouteTarget,
+  migrateRoutingRule,
   RULE_MARKER,
+  stripModelRouteGroupPrefix,
+  type AgentRoutesFileResult,
   type CompactActionResult,
   type CompactLogEntry,
+  type DeepLinkHistoryMode,
   type DispatchConfig,
   type GuardState,
   type KernelCatalog,
   type LedgerPage,
   type LedgerQuery,
+  type OmczRoutesExportPayload,
+  type OpenSessionResult,
+  type RoutesImportResult,
   type RoutingRule,
+  type RouteTarget,
   type SessionRow
 } from './protocol'
 
@@ -36,6 +50,7 @@ const STORAGE_RULES = 'routingRules'
 const STORAGE_KERNEL = 'kernelCatalog'
 const STORAGE_LOGS = 'compactLogs'
 const STORAGE_COOLDOWNS = 'compactCooldowns'
+const STORAGE_ROUTES_MTIME = 'lastAgentRoutesMtimeMs'
 
 const settingKeys = [
   'enablePromptInjection',
@@ -43,7 +58,9 @@ const settingKeys = [
   'maxContextTokens',
   'maxTurnsInterval',
   'compactCommand',
-  'extraOrchestrationNotes'
+  'extraOrchestrationNotes',
+  'deepLinkHistoryMode',
+  'agentRoutesIngestMode'
 ] as const
 
 type SettingKey = typeof settingKeys[number]
@@ -52,36 +69,59 @@ type HostAgent = HostResult<'agents.list'>['agents'][number]
 type Binding = { sessionId: string; workspaceId: string | null; agent?: string; paneKey?: string }
 type ObservedBinding = Binding & { since: number }
 type CooldownRecord = { at: number; turns: number }
+type HostSessionLink = { key: string; mode?: DeepLinkHistoryMode }
+type ResumeAgent = HostParams<'agent.resume'>['agent']
+const hostResumeAgents: ReadonlySet<string> = new Set<ResumeAgent>([
+  'claude', 'codebuddy', 'codex', 'qoder', 'qoder-cn', 'qwen-code', 'gemini', 'antigravity', 'opencode', 'opencode2',
+  'pi', 'mimo-code', 'droid', 'grok', 'devin', 'omp', 'prime-agent', 'copilot', 'cursor', 'kimi', 'muse', 'zcode',
+  'dsh', 'jcode', 'kiro', 'hermes'
+])
 
 export type WorkerDeps = {
   files?: ReturnType<typeof createFileAudit>
   kernel?: KernelBridge
   now?: () => number
+  analysisHome?: string
 }
 
 function normalizeRules(raw: unknown): RoutingRule[] {
-  if (!Array.isArray(raw)) return defaultRoutingRules.map(rule => ({ ...rule }))
+  if (!Array.isArray(raw)) return structuredClone(defaultRoutingRules)
   const out: RoutingRule[] = []
   const seen = new Set<string>()
   for (let i = 0; i < raw.length && out.length < limits.maxRules; i++) {
-    const item = raw[i]
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-    const obj = item as Record<string, unknown>
-    const baseId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 64) : `rule-${i + 1}`
-    const id = seen.has(baseId) ? `${baseId}-${i + 1}` : baseId
+    const rule = migrateRoutingRule(raw[i])
+    if (!rule) continue
+    const baseId = rule.id || `rule-${i + 1}`
+    let id = baseId
+    for (let suffix = 2; seen.has(id); suffix++) id = `${baseId.slice(0, 60)}-${suffix}`
     seen.add(id)
-    out.push({
-      id,
-      icon: typeof obj.icon === 'string' ? obj.icon.trim().slice(0, 8) : '🎯',
-      taskName: typeof obj.taskName === 'string' ? obj.taskName.trim().slice(0, 48) : '',
-      description: typeof obj.description === 'string' ? obj.description.trim().slice(0, 120) : '',
-      agent: typeof obj.agent === 'string' ? obj.agent.trim().slice(0, 48) : '',
-      model: typeof obj.model === 'string' ? obj.model.trim().slice(0, 128) : '',
-      effort: typeof obj.effort === 'string' ? obj.effort.trim().slice(0, 32) : '',
-      enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true
-    })
+    out.push({ ...rule, id })
   }
   return out
+}
+
+function mapImportedRoutes(json: unknown, catalog: KernelCatalog): RoutesImportResult {
+  const payload = object(json)
+  const raw = Array.isArray(json) ? json : payload.rules ?? payload.routes
+  if (!Array.isArray(raw) || (payload.format !== undefined && payload.format !== 'omcz-routes.v1')) {
+    throw new Error('无效的路由 JSON，支持 omcz-routes.v1、routes 对象或规则数组')
+  }
+  const rules = normalizeRules(raw)
+  if (raw.length && !rules.length) throw new Error('路由 JSON 中没有可识别的规则')
+  let matchedTargets = 0
+  let unmatchedTargets = 0
+  const match = (rawTarget: RouteTarget) => {
+    const target = matchImportedRouteTarget(rawTarget, catalog)
+    if (target.agent && target.model) matchedTargets++
+    else unmatchedTargets++
+    return target
+  }
+  return {
+    rules: rules.map(rule => ({ ...rule, primary: match(rule.primary), fallbacks: rule.fallbacks.map(match) })),
+    matchedTargets,
+    unmatchedTargets,
+    saved: false
+  }
 }
 
 function normalizeConfig(
@@ -105,7 +145,9 @@ function normalizeConfig(
     maxTurnsInterval: integer(settings.maxTurnsInterval, limits.maxTurnsInterval, configDefaults.maxTurnsInterval),
     compactCommand: compactCmd,
     extraOrchestrationNotes: notes,
-    routingRules: rules === undefined ? defaultRoutingRules.map(rule => ({ ...rule })) : normalizeRules(rules)
+    deepLinkHistoryMode: settings.deepLinkHistoryMode === 'workspace_only' ? 'workspace_only' : 'resume',
+    agentRoutesIngestMode: settings.agentRoutesIngestMode === 'confirm' ? 'confirm' : 'auto',
+    routingRules: normalizeRules(rules)
   }
 }
 
@@ -115,25 +157,25 @@ function tokenLabel(value: number | null): string {
 }
 
 function toSessionRow(row: LedgerSession): SessionRow {
-  const { workspaceId: _ws, paneKey: _pk, ...clean } = row
+  const { workspaceId: _ws, workspacePath: _path, paneKey: _pk, durationMs: _duration, toolCalls: _calls, ...clean } = row
   return clean
 }
 
 function statusLine(row: LedgerSession | undefined, config: DispatchConfig) {
   if (!config.autoCompactEnabled) {
-    return { tone: 'neutral' as const, text: '调度台 · 自动压缩关闭' }
+    return { tone: 'neutral' as const, text: '⚡ Omcz · 自动压缩关闭' }
   }
   if (!row) {
-    return { tone: 'neutral' as const, text: '⚡ 调度台 · 自动压缩开启' }
+    return { tone: 'neutral' as const, text: '⚡ Omcz · 自动压缩开启' }
   }
   const usage = `${row.estimatedTurns ? '约' : ''}${row.turns}轮·${tokenLabel(row.currentContext)}`
   if (row.needsCompact) {
-    return { tone: 'danger' as const, text: `⚡ 待压缩 ${usage}` }
+    return { tone: 'danger' as const, text: `⚡ Omcz · 待压缩 ${usage}` }
   }
   if (row.waterlineRatio >= 0.75) {
-    return { tone: 'warning' as const, text: `⚡ ${usage} · 近压缩线` }
+    return { tone: 'warning' as const, text: `⚡ Omcz · ${usage} · 近压缩线` }
   }
-  return { tone: 'success' as const, text: `⚡ ${usage} · 自动压缩` }
+  return { tone: 'success' as const, text: `⚡ Omcz · ${usage} · 自动压缩` }
 }
 
 function normalizeCompactLogs(raw: unknown): CompactLogEntry[] {
@@ -164,25 +206,16 @@ function serializeCooldowns(map: Map<string, CooldownRecord>): JsonValue {
   return obj
 }
 
-function normalizeCatalog(raw: unknown): KernelCatalog | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const obj = raw as Record<string, unknown>
-  if (!Array.isArray(obj.agents) || !obj.agents.length) return null
-  return {
-    agents: obj.agents as KernelCatalog['agents'],
-    syncedAt: typeof obj.syncedAt === 'number' ? obj.syncedAt : 0,
-    source: 'cache'
-  }
-}
-
 function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const files = deps.files ?? createFileAudit()
   const kernel = deps.kernel ?? createKernelBridge()
   const now = deps.now ?? (() => Date.now())
+  const analysisHome = deps.analysisHome ?? homedir()
 
-  let config: DispatchConfig = { ...configDefaults, routingRules: defaultRoutingRules.map(r => ({ ...r })) }
+  let config: DispatchConfig = { ...configDefaults, routingRules: structuredClone(defaultRoutingRules) }
   let compiledPrompt = compileOrchestrationPrompt(config)
-  let catalog: KernelCatalog = fallbackKernelCatalog()
+  let catalog: KernelCatalog = { agents: [], syncedAt: now(), source: 'cache' }
+  let catalogSync: Promise<KernelCatalog> | undefined
 
   let history: HostResult<'agent.listSessions'>['sessions'] = []
   let workspaces: HostResult<'workspace.list'>['workspaces'] = []
@@ -212,14 +245,21 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let guardRevision = 0
   let statusKey = ''
   let scanning = false
+  let hasScanned = false
   let rescanning = false
   let hostRefresh: Promise<void> | undefined
   let hostDirty = false
   let refreshTimer: ReturnType<typeof setTimeout> | undefined
   let scanTimer: ReturnType<typeof setTimeout> | undefined
   let scanAt = Infinity
+  let scanDone: Promise<void> | undefined
   let settingsQueue = Promise.resolve()
   let settingsChangedTimer: ReturnType<typeof setTimeout> | undefined
+  let routesFileTimer: ReturnType<typeof setInterval> | undefined
+  let lastAgentRoutesMtimeMs = 0
+  let unreadableRoutesMtimeMs: number | undefined
+  let pendingAgentRoutes: AgentRoutesFileResult | undefined
+  let pollingRoutesFile = false
   const controller = new AbortController()
   const signal = controller.signal
 
@@ -291,7 +331,6 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const possible = ledger.filter(row => row.running && row.agent === agent.agent && row.workspaceId === focus?.workspaceId)
       if (peers.length === 1 && possible.length === 1) {
         byTerminal.set(agent.terminalId, possible[0])
-        if (!possible[0].terminalId) possible[0].terminalId = agent.terminalId
         if (!possible[0].liveKind) possible[0].liveKind = 'terminal'
       }
     }
@@ -308,7 +347,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const key = sid.toLowerCase()
       const existing = merged.get(key)
       if (existing) {
-        if (!existing.terminalId && ha.terminalId) existing.terminalId = ha.terminalId
+        if (!existing.terminalId && ha.terminalId) merged.set(key, { ...existing, terminalId: ha.terminalId })
         continue
       }
       merged.set(key, {
@@ -348,6 +387,84 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     orca.panels.post('dispatch.config.changed', config)
   }
 
+  function queueSettings<T>(work: () => Promise<T>): Promise<T> {
+    const result = settingsQueue.then(work)
+    settingsQueue = result.then(() => {}, () => {})
+    return result
+  }
+
+  async function saveImportedRoutes(result: RoutesImportResult): Promise<RoutesImportResult> {
+    await orca.storage.set(STORAGE_RULES, result.rules as unknown as JsonValue)
+    applyConfig({ ...config, routingRules: result.rules })
+    const saved = { ...result, saved: true }
+    orca.panels.post('dispatch.routes.updated', saved)
+    return saved
+  }
+
+  async function loadAgentRoutesFile(apply: boolean, poll = false): Promise<AgentRoutesFileResult> {
+    const path = routesFilePath(analysisHome)
+    const file = await stat(path).catch(error => {
+      if (object(error).code === 'ENOENT') return undefined
+      throw new Error('无法读取 Agent 路由文件状态')
+    })
+    if (!file?.isFile()) {
+      pendingAgentRoutes = undefined
+      unreadableRoutesMtimeMs = undefined
+      return { found: false, mtimeMs: 0, saved: false }
+    }
+    const { mtimeMs } = file
+    const confirm = poll && config.agentRoutesIngestMode === 'confirm'
+    if (poll && (mtimeMs === lastAgentRoutesMtimeMs || mtimeMs === unreadableRoutesMtimeMs ||
+        (confirm && mtimeMs === pendingAgentRoutes?.mtimeMs))) {
+      return { found: true, mtimeMs, saved: false }
+    }
+
+    const contents = await readFile(path, 'utf8').catch(() => { throw new Error('无法读取 Agent 路由文件') })
+    if (signal.aborted) return { found: true, mtimeMs, saved: false }
+    if ((await stat(path)).mtimeMs !== mtimeMs) return { found: true, mtimeMs, saved: false }
+    let mapped: RoutesImportResult
+    try {
+      mapped = mapImportedRoutes(JSON.parse(contents.replace(/^\uFEFF/, '')), currentCatalog())
+    } catch (error) {
+      unreadableRoutesMtimeMs = mtimeMs
+      if (error instanceof SyntaxError) throw new Error('Agent 路由文件中的 JSON 无效')
+      throw error
+    }
+
+    if (apply || (poll && !confirm)) {
+      const saved = await saveImportedRoutes(mapped)
+      await orca.storage.set(STORAGE_ROUTES_MTIME, mtimeMs)
+      lastAgentRoutesMtimeMs = mtimeMs
+      pendingAgentRoutes = undefined
+      if (poll && !signal.aborted && orca.host.has('notifications.show')) {
+        void orca.host.call('notifications.show', {
+          title: 'Omcz 已应用 Agent 分析路由',
+          body: `已匹配 ${saved.matchedTargets} 个路由目标，待补全 ${saved.unmatchedTargets} 个`
+        }).catch(() => {})
+      }
+      return { found: true, mtimeMs, ...saved }
+    }
+
+    const result = { found: true, mtimeMs, ...mapped }
+    if (confirm) {
+      pendingAgentRoutes = result
+      orca.panels.post('dispatch.agentRoutes.detected', result)
+    }
+    return result
+  }
+
+  function pollAgentRoutesFile(): void {
+    if (signal.aborted || pollingRoutesFile) return
+    pollingRoutesFile = true
+    void queueSettings(async () => {
+      if (!signal.aborted) await loadAgentRoutesFile(false, true)
+    }).catch(() => {
+      if (!signal.aborted) orca.log('Omcz Agent 路由文件未应用')
+    }).finally(() => {
+      pollingRoutesFile = false
+    })
+  }
+
   async function persistLogsAndCooldowns(): Promise<void> {
     try {
       await Promise.all([
@@ -372,7 +489,8 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const paneKey = overrideTarget?.paneKey ?? row.paneKey
     const chatIdFromPane = extractOrcaSessionIdFromPaneKey(paneKey)
     const isStructuredChat = Boolean(chatIdFromPane) || (row.liveKind === 'chat' && Boolean(row.orcaSessionId))
-    const terminalId = !isStructuredChat ? (overrideTarget?.terminalId ?? row.terminalId) : null
+    const boundTerminalId = row.terminalId ?? [...byTerminal].find(([, session]) => session === row)?.[0]
+    const terminalId = !isStructuredChat ? (overrideTarget?.terminalId ?? boundTerminalId) : null
     const chatSessionId = chatIdFromPane ?? overrideTarget?.orcaSessionId ?? (isStructuredChat ? row.orcaSessionId : null)
 
     let channel: 'terminal' | 'chat'
@@ -501,8 +619,8 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const [nextHistory, nextWorkspaces, nextFocus, nextAgents, nextLive] = await Promise.all([
         orca.host.has('agent.listSessions') ? orca.host.call('agent.listSessions', { limit: 200 }).catch(() => undefined) : undefined,
         orca.host.has('workspace.list') ? orca.host.call('workspace.list').catch(() => undefined) : undefined,
-        orca.host.call('workspace.readContext').catch(() => undefined),
-        orca.host.call('agents.list').catch(() => undefined),
+        orca.host.has('workspace.readContext') ? orca.host.call('workspace.readContext').catch(() => undefined) : undefined,
+        orca.host.has('agents.list') ? orca.host.call('agents.list').catch(() => undefined) : undefined,
         shouldFetchLive ? kernel.listLiveAgents(signal).catch(() => undefined) : Promise.resolve(undefined)
       ])
       if (signal.aborted) return
@@ -559,38 +677,143 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }, delay)
   }
 
-  function startScan(): void {
+  function startScan(): Promise<void> | undefined {
     if (signal.aborted) return
     if (scanning) {
       rescanning = true
-      return
+      return scanDone
     }
     clearTimeout(scanTimer)
     scanAt = Infinity
     scanning = true
     orca.panels.post('dispatch.changed', { revision: ++revision })
-    void files.scan(signal, next => {
+    scanDone = files.scan(signal, next => {
       audit = next
       publish()
+      const nextCatalog = currentCatalog()
+      const modelCount = (value: KernelCatalog) => value.agents.reduce((sum, agent) => sum + agent.models.length, 0)
+      if (modelCount(nextCatalog) > modelCount(catalog)) pushCatalog(nextCatalog)
     }).catch(() => {}).finally(() => {
       scanning = false
+      hasScanned = true
+      scanDone = undefined
       if (signal.aborted) return
       orca.panels.post('dispatch.changed', { revision: ++revision })
       scheduleHost()
       scheduleScan(rescanning ? 500 : 30_000)
       rescanning = false
     })
+    return scanDone
   }
 
-  async function syncKernelModels(): Promise<KernelCatalog> {
-    const next = await kernel.fetchCatalog(signal)
-    if (signal.aborted) return catalog
-    catalog = next
-    if (next.source === 'live') {
-      void orca.storage.set(STORAGE_KERNEL, next as unknown as JsonValue).catch(() => {})
-    }
+  function currentCatalog(): KernelCatalog {
+    return { ...catalog, agents: mergeKernelAgents(catalogFromSessions(ledger), catalog.agents) }
+  }
+
+  function pushCatalog(next: KernelCatalog): void {
+    if (signal.aborted) return
+    catalog = { ...next, agents: mergeKernelAgents(catalog.agents, next.agents) }
     orca.panels.post('kernel.models.changed', catalog)
-    return catalog
+  }
+
+  function refreshLocalCatalog(cached: KernelCatalog | null): Promise<void> {
+    return kernel.readLocalCatalogFast(cached, ledger).then(pushCatalog).catch(() => {
+      if (!signal.aborted) orca.log('Omcz 本机模型缓存读取失败')
+    })
+  }
+
+  function syncKernelModels(): Promise<KernelCatalog> {
+    if (catalogSync) return catalogSync
+    const base = currentCatalog()
+    catalogSync = (async () => {
+      const next = await kernel.fetchCatalog(base, signal, pushCatalog).catch((): KernelCatalog => ({
+        ...base, source: 'cache', error: '本机模型同步失败'
+      }))
+      if (signal.aborted) return catalog
+      if (next.error) orca.log('Omcz 模型同步：' + next.error)
+      pushCatalog({ ...next, agents: mergeKernelAgents(catalogFromSessions(ledger), next.agents) })
+      await orca.storage.set(STORAGE_KERNEL, catalog as unknown as JsonValue).catch(() => {
+        if (!signal.aborted) orca.log('Omcz 模型缓存保存失败')
+      })
+      return catalog
+    })().finally(() => { catalogSync = undefined })
+    return catalogSync
+  }
+
+  async function openSession(
+    { key, mode }: HostSessionLink,
+    requestSignal: AbortSignal
+  ): Promise<OpenSessionResult> {
+    const row = byKey.get(key)
+    if (!row) return { ok: false, reason: 'not_found', hint: '会话索引已更新，请刷新列表后重试' }
+
+    const options = { signal: AbortSignal.any([signal, requestSignal]) }
+    async function focusTerminal(terminalId?: string | null): Promise<boolean> {
+      if (!terminalId || !orca.host.has('terminal.focus')) return false
+      const result = await orca.host.call('terminal.focus', { terminalId }, options).catch(() => undefined)
+      return result?.focused === true
+    }
+
+    const focused = { ok: true, mode: 'focused_terminal', hint: '已切到运行中终端窗格' }
+    if (row.running && await focusTerminal(row.terminalId)) return focused
+
+    const listed = orca.host.has('workspace.list')
+      ? await orca.host.call('workspace.list', undefined, options).catch(() => undefined)
+      : undefined
+    const workspace = workspaceLookup(listed?.workspaces ?? [])([row.workspaceId], row.workspacePath)
+    const workspaceId = workspace?.id
+    const findAgentTerminal = async (): Promise<string | undefined> => {
+      if (!orca.host.has('agents.list') || (!row.sessionId && !row.orcaSessionId)) return undefined
+      const scoped = Boolean(workspaceId) && orca.api.minor >= 10
+      if (workspaceId && !scoped && workspaceId !== focus?.workspaceId) return undefined
+      const result = await orca.host.call('agents.list', scoped ? { workspaceId } : undefined, options).catch(() => undefined)
+      const normalizeId = (id: string) => id.replace(/^orca_session_id:/i, '').toLowerCase()
+      const ids = new Set([row.sessionId, row.orcaSessionId].filter((id): id is string => Boolean(id)).map(normalizeId))
+      const terminals = new Set<string>()
+      for (const agent of result?.agents ?? []) {
+        if (agent.sessionId && agent.terminalId && ids.has(normalizeId(agent.sessionId)) &&
+          (!agent.agent || agent.agent.toLowerCase() === row.agent.toLowerCase())) terminals.add(agent.terminalId)
+      }
+      return terminals.size === 1 ? terminals.values().next().value : undefined
+    }
+    if (row.running && !row.terminalId) {
+      const terminalId = await findAgentTerminal()
+      if (await focusTerminal(terminalId)) return focused
+    }
+
+    if (!workspaceId) return { ok: false, reason: 'no_workspace', hint: '未找到该会话关联的 Orca 工作区' }
+    const [terminals, agentTerminal] = await Promise.all([
+      orca.host.has('terminal.list')
+        ? orca.host.call('terminal.list', { workspaceId }, options).catch(() => undefined)
+        : undefined,
+      row.running && !row.terminalId ? undefined : findAgentTerminal()
+    ])
+    const listedTerminal = terminals?.terminals.find(terminal => terminal.id === row.terminalId)
+    if (await focusTerminal(agentTerminal ?? listedTerminal?.id)) return focused
+
+    if (!orca.host.has('workspace.open')) {
+      return { ok: false, reason: 'unsupported', hint: '当前 Orca 不支持从插件打开工作区' }
+    }
+    const opened = await orca.host.call('workspace.open', { workspaceId }, options).catch(() => undefined)
+    if (!opened?.opened) return { ok: false, reason: 'open_failed', hint: 'Orca 未能打开所属工作区' }
+    const openedWorkspace = { ok: true, mode: 'opened_workspace', hint: '已打开所属工作区' }
+    if ((mode ?? config.deepLinkHistoryMode) === 'workspace_only') return openedWorkspace
+
+    const hasSessionId = row.sessionId && !(row.liveKind === 'chat' && row.sessionId === row.orcaSessionId)
+    if (hasSessionId && hostResumeAgents.has(row.agent) && orca.host.has('agent.resume')) {
+      const result = await orca.host.call('agent.resume', {
+        workspaceId,
+        agent: row.agent as ResumeAgent,
+        sessionId: row.sessionId
+      }, options).catch(() => undefined)
+      if (result?.terminalId) {
+        if (await focusTerminal(result.terminalId)) {
+          return { ok: true, mode: 'resumed_session', hint: '已恢复会话并切到终端窗格' }
+        }
+        return { ...openedWorkspace, hint: '已打开所属工作区，会话终端已就绪' }
+      }
+    }
+    return { ...openedWorkspace, hint: '已打开所属工作区（当前会话类型不支持自动恢复）' }
   }
 
   async function agentChanged(event: PluginEvents['agent.status.changed']): Promise<void> {
@@ -660,29 +883,35 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   })
 
   // Initial state hydration from settings + storage
+  const localCatalogReady = orca.storage.get(STORAGE_KERNEL).catch(() => null)
+    .then(raw => refreshLocalCatalog(normalizeCatalog(raw)))
   const hydrate = (async () => {
-    const [storedSettings, storedRules, storedCatalog, storedLogs, storedCooldowns] = await Promise.all([
+    const [storedSettings, storedRules, storedLogs, storedCooldowns, storedMtime] = await Promise.all([
       orca.settings.get().catch(() => ({})),
       orca.storage.get(STORAGE_RULES).catch(() => null),
-      orca.storage.get(STORAGE_KERNEL).catch(() => null),
       orca.storage.get(STORAGE_LOGS).catch(() => null),
-      orca.storage.get(STORAGE_COOLDOWNS).catch(() => null)
+      orca.storage.get(STORAGE_COOLDOWNS).catch(() => null),
+      orca.storage.get(STORAGE_ROUTES_MTIME).catch(() => null)
     ])
     if (signal.aborted) return
     compactLogs = normalizeCompactLogs(storedLogs)
     cooldowns = normalizeCooldowns(storedCooldowns)
-    const cachedCatalog = normalizeCatalog(storedCatalog)
-    if (cachedCatalog) catalog = cachedCatalog
-    const nextConfig = normalizeConfig(storedSettings, storedRules ?? undefined)
-    config = nextConfig
-    compiledPrompt = compileOrchestrationPrompt(config)
+    if (typeof storedMtime === 'number' && Number.isFinite(storedMtime)) lastAgentRoutesMtimeMs = storedMtime
+    applyConfig(normalizeConfig(storedSettings, storedRules))
+    if (Array.isArray(storedRules) && storedRules.some(rule => typeof object(rule).agent === 'string')) {
+      await orca.storage.set(STORAGE_RULES, config.routingRules as unknown as JsonValue).catch(() => {})
+    }
   })()
 
   settingsQueue = hydrate.catch(() => {})
   const ready = Promise.all([settingsQueue, refreshHost(true)])
   scheduleScan(2000)
-  // Async non-blocking kernel model sync on startup
-  void hydrate.then(() => syncKernelModels()).catch(() => {})
+  void localCatalogReady.then(() => {
+    if (!signal.aborted) void syncKernelModels()
+  })
+  void Promise.all([hydrate, localCatalogReady]).then(() => {
+    if (!signal.aborted) routesFileTimer = setInterval(pollAgentRoutesFile, 2500)
+  }).catch(() => {})
 
   orca.panels.handle('dispatch.get', async (input: LedgerQuery = {}): Promise<LedgerPage> => {
     await ready
@@ -734,7 +963,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     ) {
       throw new Error('阈值或压缩指令不在允许范围内')
     }
-    const write = settingsQueue.then(async () => {
+    await queueSettings(async () => {
       try {
         for (const key of settingKeys) {
           if (next[key] !== config[key]) {
@@ -749,18 +978,58 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         throw error
       }
     })
-    settingsQueue = write.catch(() => {})
-    await write
     return config
   })
 
+  orca.panels.handle('dispatch.openSession', async (input, { signal: requestSignal }) => {
+    await ready
+    return openSession(input, requestSignal)
+  })
+
+  orca.panels.handle('routes.export', async (): Promise<OmczRoutesExportPayload> => {
+    await settingsQueue
+    const exportTarget = (target: RouteTarget): RouteTarget => ({
+      ...target,
+      model: stripModelRouteGroupPrefix(target.model),
+      ...(target.unmatchedModel ? { unmatchedModel: stripModelRouteGroupPrefix(target.unmatchedModel) } : {})
+    })
+    return {
+      format: 'omcz-routes.v1',
+      rules: config.routingRules.map(rule => ({
+        ...rule,
+        primary: exportTarget(rule.primary),
+        fallbacks: rule.fallbacks.map(exportTarget)
+      }))
+    }
+  })
+
+  orca.panels.handle('routes.import', async ({ json, persist }) => {
+    await localCatalogReady
+    return queueSettings(async () => {
+      const result = mapImportedRoutes(json, currentCatalog())
+      return persist === false ? result : saveImportedRoutes(result)
+    })
+  })
+
+  orca.panels.handle('analysis.preparePrompt', async () => {
+    await Promise.all([ready, localCatalogReady])
+    await (scanDone ?? (hasScanned ? undefined : startScan()))
+    return prepareAnalysisPrompt(analysisHome, ledger, summary, currentCatalog())
+  })
+
+  orca.panels.handle('analysis.loadRoutesFile', async input => {
+    await localCatalogReady
+    return queueSettings(() => loadAgentRoutesFile(input?.apply === true))
+  })
+
   orca.panels.handle('kernel.getModels', async () => {
-    await hydrate
-    return catalog
+    await localCatalogReady
+    return currentCatalog()
   })
 
   orca.panels.handle('kernel.refreshModels', async () => {
-    await hydrate
+    await localCatalogReady
+    await refreshLocalCatalog(catalog)
     return syncKernelModels()
   })
 
@@ -807,6 +1076,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     clearTimeout(refreshTimer)
     clearTimeout(scanTimer)
     clearTimeout(settingsChangedTimer)
+    clearInterval(routesFileTimer)
   }
 }
 

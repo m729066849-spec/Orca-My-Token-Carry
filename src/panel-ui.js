@@ -41,14 +41,14 @@ const TASK_META = {
 }
 
 const DEFAULT_RULES = [
-  { id: 'code-research', icon: '🔍', taskName: '检索调研', description: '代码检索、架构探路与文件定位', agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '', enabled: true },
-  { id: 'log-diag', icon: '🐛', taskName: '日志排障', description: '线上排障、日志分析与根因定位', agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '', enabled: true },
-  { id: 'script-chores', icon: '🛠️', taskName: '脚本杂活', description: '轻脚本处理、格式转换与批处理杂活', agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '', enabled: true },
-  { id: 'frontend-ui', icon: '🎨', taskName: '前端交互', description: '前端界面、视觉精修与交互组件开发', agent: 'antigravity', model: 'gemini-4-neon', effort: 'high', enabled: true },
-  { id: 'backend-api', icon: '⚙️', taskName: '后端业务', description: '后端接口、核心业务与并发状态机', agent: 'codex', model: 'gpt-6.2-sol', effort: 'high', enabled: true },
-  { id: 'protocol-db', icon: '🗄️', taskName: '协议与数据库', description: '协议对接、采集逆向与数据库迁移', agent: 'codex', model: 'gpt-6.2-sol', effort: 'high', enabled: true },
-  { id: 'deep-arch', icon: '🧠', taskName: '疑难架构攻坚', description: '高难度缺陷攻坚与核心架构演进', agent: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh', enabled: true },
-  { id: 'multimodal-review', icon: '👁️', taskName: '多模态与全局审校', description: '视觉审校、多模态核查与全局把关', agent: 'antigravity', model: 'gemini-4-carbon', effort: 'high', enabled: true }
+  { id: 'code-research', icon: '🔍', taskName: '检索调研', taskDesc: '代码检索、架构探路与文件定位', primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }, fallbacks: [{ agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }], enabled: true },
+  { id: 'log-diag', icon: '🐛', taskName: '日志排障', taskDesc: '线上排障、日志分析与根因定位', primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }, fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }], enabled: true },
+  { id: 'script-chores', icon: '🛠️', taskName: '脚本杂活', taskDesc: '轻脚本处理、格式转换与批处理杂活', primary: { agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }, fallbacks: [{ agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }], enabled: true },
+  { id: 'frontend-ui', icon: '🎨', taskName: '前端交互', taskDesc: '前端界面、视觉精修与交互组件开发', primary: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }, fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }], enabled: true },
+  { id: 'backend-api', icon: '⚙️', taskName: '后端业务', taskDesc: '后端接口、核心业务与并发状态机', primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, fallbacks: [{ agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' }], enabled: true },
+  { id: 'protocol-db', icon: '🗄️', taskName: '协议与数据库', taskDesc: '协议对接、采集逆向与数据库迁移', primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, fallbacks: [{ agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' }], enabled: true },
+  { id: 'deep-arch', icon: '🧠', taskName: '疑难架构攻坚', taskDesc: '高难度缺陷攻坚与核心架构演进', primary: { agent: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' }, fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }], enabled: true },
+  { id: 'multimodal-review', icon: '👁️', taskName: '多模态与全局审校', taskDesc: '视觉审校、多模态核查与全局把关', primary: { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'high' }, fallbacks: [{ agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }], enabled: true }
 ]
 
 const state = {
@@ -122,17 +122,23 @@ function showToast(msg, tone = 'ok') {
 
 function compilePreview(cfg) {
   if (!cfg) return ''
-  const active = (cfg.routingRules || []).filter(r => r.enabled && r.taskName.trim() && r.agent.trim() && r.model.trim())
+  const valid = target => target.agent.trim() && target.model.trim()
+  const args = target => '--agent ' + target.agent.trim() + ' --model ' + target.model.trim() +
+    (target.effort.trim() ? ' --effort ' + target.effort.trim() : '')
+  const active = cfg.routingRules.filter(r => r.enabled === true && r.taskName.trim() && valid(r.primary))
   const notes = (cfg.extraOrchestrationNotes || '').trim()
   if (!active.length && !notes) return '（未启用任何路由规则，将跳过编排注入）'
   const lines = ['【Orca 编排模型路由矩阵】']
   if (active.length) {
     lines.push('请严格按以下任务类型路由分派子 Worker：')
     for (const r of active) {
-      const desc = r.description.trim() ? `（${r.description.trim()}）` : ''
-      const eff = r.effort.trim() ? ` --effort ${r.effort.trim()}` : ''
-      const icon = r.icon.trim() ? `${r.icon.trim()} ` : ''
-      lines.push(`- ${icon}${r.taskName.trim()}${desc} → --agent ${r.agent.trim()} --model ${r.model.trim()}${eff}`)
+      const desc = r.taskDesc.trim() ? '?' + r.taskDesc.trim() + '?' : ''
+      const icon = r.icon?.trim() ? r.icon.trim() + ' ' : ''
+      lines.push('- ' + icon + r.taskName.trim() + desc)
+      lines.push('  ???: ' + args(r.primary))
+      r.fallbacks.filter(valid).forEach((target, index) => {
+        lines.push('  ???????' + (index + 1) + '?: ' + args(target))
+      })
     }
   }
   if (notes) {
@@ -449,25 +455,27 @@ function renderRoutingTab() {
   }
 
   list.innerHTML = cfg.routingRules.map((rule, idx) => {
-    const matchedAgent = findAgentInCatalog(rule.agent)
+    const matchedAgent = findAgentInCatalog(rule.primary.agent)
     const agentOptions = [
-      ...agents.map(a => `<option value="${esc(a.id)}" ${a.id === rule.agent ? 'selected' : ''}>${esc(a.name)}${a.default ? ' ★' : ''}</option>`),
-      ...(!matchedAgent && rule.agent ? [`<option value="${esc(rule.agent)}" selected>${esc(rule.agent)} (自定义)</option>`] : [])
+      ...(!rule.primary.agent ? ['<option value="" selected disabled>未选择客户端</option>'] : []),
+      ...agents.map(a => `<option value="${esc(a.id)}" ${a.id === rule.primary.agent ? 'selected' : ''}>${esc(a.name)}${a.default ? ' ★' : ''}</option>`),
+      ...(!matchedAgent && rule.primary.agent ? [`<option value="${esc(rule.primary.agent)}" selected>${esc(rule.primary.agent)} (自定义)</option>`] : [])
     ].join('')
 
     const models = matchedAgent?.models || []
-    const matchedModel = models.find(m => m.id === rule.model)
+    const matchedModel = models.find(m => m.id === rule.primary.model)
     const modelOptions = [
-      ...models.map(m => `<option value="${esc(m.id)}" ${m.id === rule.model ? 'selected' : ''}>${esc(m.label)}${m.isDefault ? ' ★' : ''}</option>`),
-      ...(!matchedModel && rule.model ? [`<option value="${esc(rule.model)}" selected>${esc(rule.model)}</option>`] : [])
+      ...(!rule.primary.model ? ['<option value="" selected disabled>未选择模型</option>'] : []),
+      ...models.map(m => `<option value="${esc(m.id)}" ${m.id === rule.primary.model ? 'selected' : ''}>${esc(m.label)}${m.isDefault ? ' ★' : ''}</option>`),
+      ...(!matchedModel && rule.primary.model ? [`<option value="${esc(rule.primary.model)}" selected>${esc(rule.primary.model)}</option>`] : [])
     ].join('')
 
     const efforts = matchedModel?.efforts || []
-    const hasCustomEffort = rule.effort && !efforts.some(e => e.value === rule.effort)
+    const hasCustomEffort = rule.primary.effort && !efforts.some(e => e.value === rule.primary.effort)
     const effortOptions = [
-      `<option value="" ${!rule.effort ? 'selected' : ''}>默认</option>`,
-      ...efforts.map(e => `<option value="${esc(e.value)}" ${e.value === rule.effort ? 'selected' : ''}>${esc(e.label)}</option>`),
-      ...(hasCustomEffort ? [`<option value="${esc(rule.effort)}" selected>${esc(rule.effort)}</option>`] : [])
+      `<option value="" ${!rule.primary.effort ? 'selected' : ''}>默认</option>`,
+      ...efforts.map(e => `<option value="${esc(e.value)}" ${e.value === rule.primary.effort ? 'selected' : ''}>${esc(e.label)}</option>`),
+      ...(hasCustomEffort ? [`<option value="${esc(rule.primary.effort)}" selected>${esc(rule.primary.effort)}</option>`] : [])
     ].join('')
 
     return `
@@ -482,7 +490,7 @@ function renderRoutingTab() {
           <button type="button" class="rule-del-btn" data-del-rule="${idx}" title="删除该行">✕</button>
         </div>
 
-        <input type="text" class="input rule-desc-input" data-rule-field="description" value="${esc(rule.description)}" maxlength="120" placeholder="适用场景说明（可选）" />
+        <input type="text" class="input rule-desc-input" data-rule-field="taskDesc" value="${esc(rule.taskDesc)}" maxlength="120" placeholder="适用场景说明（可选）" />
 
         <div class="rule-selectors">
           <div class="sel-group">
@@ -492,11 +500,11 @@ function renderRoutingTab() {
           <div class="sel-group rule-sel-model">
             <span class="sel-label">模型</span>
             <select class="select" data-rule-field="model" aria-label="模型">${modelOptions}</select>
-            <div class="model-id-hint" title="${esc(rule.model)}">${esc(rule.model || '未选择模型')}</div>
+            <div class="model-id-hint" title="${esc(rule.primary.model)}">${esc(rule.primary.model || '未选择模型')}</div>
           </div>
           <div class="sel-group">
             <span class="sel-label">思考强度</span>
-            <select class="select" data-rule-field="effort" aria-label="思考强度" ${efforts.length === 0 && !rule.effort ? 'disabled' : ''}>${effortOptions}</select>
+            <select class="select" data-rule-field="effort" aria-label="思考强度" ${efforts.length === 0 && !rule.primary.effort ? 'disabled' : ''}>${effortOptions}</select>
           </div>
         </div>
       </div>
@@ -779,7 +787,7 @@ function bindEvents() {
     state.syncingKernel = true
     renderKernelStatus()
     try {
-      state.catalog = await orca.plugin.request('kernel.refreshModels')
+      state.catalog = await orca.plugin.request('kernel.refreshModels', undefined, { timeoutMs: 50_000 })
       renderRoutingTab()
       showToast(`已同步 ${state.catalog.agents.length} 个客户端模型`, 'ok')
     } catch (err) {
@@ -798,10 +806,13 @@ function bindEvents() {
       id: `custom-${Date.now().toString(36)}`,
       icon: '🎯',
       taskName: '新任务类型',
-      description: '',
-      agent: firstAgent?.id || 'codex',
-      model: defaultModel?.id || 'gpt-6.2-sol',
-      effort: defaultModel?.defaultEffort || '',
+      taskDesc: '',
+      primary: {
+        agent: firstAgent?.id || 'codex',
+        model: defaultModel?.id || 'gpt-6.2-sol',
+        effort: defaultModel?.defaultEffort || ''
+      },
+      fallbacks: [],
       enabled: true
     })
     state.routingDirty = true
@@ -834,28 +845,33 @@ function bindEvents() {
       rule.enabled = e.target.checked
       card.classList.toggle('disabled', !rule.enabled)
     } else if (field === 'agent') {
-      rule.agent = e.target.value
-      const agent = findAgentInCatalog(rule.agent)
+      rule.primary.agent = e.target.value
+      delete rule.primary.unmatchedAgent
+      delete rule.primary.unmatchedModel
+      const agent = findAgentInCatalog(rule.primary.agent)
       const defModel = agent?.models?.find(m => m.isDefault) || agent?.models?.[0]
       if (defModel) {
-        rule.model = defModel.id
-        rule.effort = defModel.defaultEffort || ''
+        rule.primary.model = defModel.id
+        rule.primary.effort = defModel.defaultEffort || ''
       } else {
-        rule.model = ''
-        rule.effort = ''
+        rule.primary.model = ''
+        rule.primary.effort = ''
       }
       state.routingDirty = true
       renderRoutingTab()
       return
     } else if (field === 'model') {
-      rule.model = e.target.value
-      const modelObj = findModelInCatalog(rule.agent, rule.model)
-      if (modelObj && rule.effort && !modelObj.efforts.some(ef => ef.value === rule.effort)) {
-        rule.effort = modelObj.defaultEffort || ''
+      rule.primary.model = e.target.value
+      delete rule.primary.unmatchedModel
+      const modelObj = findModelInCatalog(rule.primary.agent, rule.primary.model)
+      if (modelObj && rule.primary.effort && !modelObj.efforts.some(ef => ef.value === rule.primary.effort)) {
+        rule.primary.effort = modelObj.defaultEffort || ''
       }
       state.routingDirty = true
       renderRoutingTab()
       return
+    } else if (field === 'effort') {
+      rule.primary.effort = e.target.value
     } else {
       rule[field] = e.target.value
     }

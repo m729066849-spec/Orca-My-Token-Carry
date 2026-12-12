@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "token-dispatch-console",
-  "name": "Token & Dispatch Console",
-  "version": "0.2.0",
-  "description": "会话内容占用深度解剖、超限自动 /compact 守卫与 Orca 内核模型联动编排路由",
+  "name": "orca My Token Cary",
+  "version": "0.3.0",
+  "description": "Omcz 提供会话内容占用解剖、自动压缩、会话深链、混合内核模型同步和多级备选编排。",
   "engines": {
     "orca": ">=1.4.291"
   },
@@ -14,7 +14,7 @@
     "panels": [
       {
         "id": "console",
-        "title": "Token & 调度台",
+        "title": "orca My Token Cary (Omcz)",
         "icon": "gauge",
         "entry": "src/panel.html",
         "ui": "html",
@@ -24,7 +24,7 @@
     "statusBarItems": [
       {
         "id": "dispatch-guard",
-        "text": "⚡ 调度台 · 自动压缩开启",
+        "text": "⚡ Omcz · 自动压缩开启",
         "icon": "gauge",
         "tone": "neutral",
         "tooltip": "查看会话内容占用解剖、编排模型路由与自动 /compact 水位",
@@ -87,13 +87,31 @@
         "maxLength": 4000,
         "default": "大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。",
         "title": "附加编排铁律补充说明"
+      },
+      {
+        "key": "deepLinkHistoryMode",
+        "type": "string",
+        "enum": ["resume", "workspace_only"],
+        "enumLabels": ["恢复会话", "仅打开工作区"],
+        "default": "resume",
+        "title": "打开历史会话时"
+      },
+      {
+        "key": "agentRoutesIngestMode",
+        "type": "string",
+        "enum": ["auto", "confirm"],
+        "enumLabels": ["自动应用", "确认后应用"],
+        "default": "auto",
+        "title": "加载 Agent 分析路由时"
       }
     ]
   },
   "capabilities": [
     { "kind": "history:read" },
     { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
     { "kind": "agent:read" },
+    { "kind": "agent:launch" },
     { "kind": "terminal:send" },
     { "kind": "storage:own" },
     { "kind": "settings:own" },

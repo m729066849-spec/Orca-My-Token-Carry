@@ -1,3 +1,6 @@
+import { defaultRoutingRules, defaultStageFenceConfig } from './orchestration.mjs'
+export { compileOrchestrationPrompt, defaultRoutingRules, defaultStageFenceConfig, migrateRoutingRule, normalizeStageFence, RULE_MARKER } from './orchestration.mjs'
+
 export const depthTiers = [
   'short_light',
   'medium_normal',
@@ -133,6 +136,16 @@ export interface RoutingRule {
 export type DeepLinkHistoryMode = 'resume' | 'workspace_only'
 export type AgentRoutesIngestMode = 'auto' | 'confirm'
 
+export interface StageFenceConfig {
+  playbookEnabled: boolean
+  workerFenceEnabled: boolean
+  selfCheckBoundary: 'static_only' | 'unit_15s' | 'code_only'
+  banHeavyTests: boolean
+  banDeploy: boolean
+  banUnaskedPush: boolean
+  customRule: string
+}
+
 export type DispatchConfig = {
   enablePromptInjection: boolean
   autoCompactEnabled: boolean
@@ -140,85 +153,10 @@ export type DispatchConfig = {
   maxTurnsInterval: number
   compactCommand: string
   extraOrchestrationNotes: string
-  deepLinkHistoryMode: DeepLinkHistoryMode
   agentRoutesIngestMode: AgentRoutesIngestMode
   routingRules: RoutingRule[]
+  stageFenceConfig: StageFenceConfig
 }
-
-export const defaultRoutingRules: RoutingRule[] = [
-  {
-    id: 'code-research',
-    icon: '🔍',
-    taskName: '检索调研',
-    taskDesc: '代码检索、架构探路与文件定位',
-    primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' },
-    fallbacks: [{ agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }],
-    enabled: true
-  },
-  {
-    id: 'log-diag',
-    icon: '🐛',
-    taskName: '日志排障',
-    taskDesc: '线上排障、日志分析与根因定位',
-    primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' },
-    fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }],
-    enabled: true
-  },
-  {
-    id: 'script-chores',
-    icon: '🛠️',
-    taskName: '脚本杂活',
-    taskDesc: '轻脚本处理、格式转换与批处理杂活',
-    primary: { agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' },
-    fallbacks: [{ agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }],
-    enabled: true
-  },
-  {
-    id: 'frontend-ui',
-    icon: '🎨',
-    taskName: '前端交互',
-    taskDesc: '前端界面、视觉精修与交互组件开发',
-    primary: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
-    fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }],
-    enabled: true
-  },
-  {
-    id: 'backend-api',
-    icon: '⚙️',
-    taskName: '后端业务',
-    taskDesc: '后端接口、核心业务与并发状态机',
-    primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
-    fallbacks: [{ agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' }],
-    enabled: true
-  },
-  {
-    id: 'protocol-db',
-    icon: '🗄️',
-    taskName: '协议与数据库',
-    taskDesc: '协议对接、采集逆向与数据库迁移',
-    primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
-    fallbacks: [{ agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' }],
-    enabled: true
-  },
-  {
-    id: 'deep-arch',
-    icon: '🧠',
-    taskName: '疑难架构攻坚',
-    taskDesc: '高难度缺陷攻坚与核心架构演进',
-    primary: { agent: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' },
-    fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }],
-    enabled: true
-  },
-  {
-    id: 'multimodal-review',
-    icon: '👁️',
-    taskName: '多模态与全局审校',
-    taskDesc: '视觉审校、多模态核查与全局把关',
-    primary: { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'high' },
-    fallbacks: [{ agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }],
-    enabled: true
-  }
-]
 
 export const configDefaults: DispatchConfig = {
   enablePromptInjection: true,
@@ -227,9 +165,9 @@ export const configDefaults: DispatchConfig = {
   maxTurnsInterval: 40,
   compactCommand: '/compact',
   extraOrchestrationNotes: '大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。',
-  deepLinkHistoryMode: 'resume',
   agentRoutesIngestMode: 'auto',
-  routingRules: defaultRoutingRules
+  routingRules: defaultRoutingRules,
+  stageFenceConfig: defaultStageFenceConfig
 }
 
 export const limits = {
@@ -242,46 +180,6 @@ export const limits = {
   cooldownTurns: 8,
   cooldownMs: 180_000
 } as const
-
-export const RULE_MARKER = '【Orca 编排模型路由矩阵】'
-
-function record(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
-}
-
-function textField(value: unknown, maxLength: number): string {
-  return typeof value === 'string' ? value.trim().replace(/[\r\n\t]+/g, ' ').slice(0, maxLength) : ''
-}
-
-function readRouteTarget(raw: Record<string, unknown>): RouteTarget {
-  const target: RouteTarget = {
-    agent: textField(raw.agent, 48),
-    model: textField(raw.model, 512),
-    effort: textField(raw.effort, 32)
-  }
-  if (typeof raw.unmatchedAgent === 'string') target.unmatchedAgent = textField(raw.unmatchedAgent, 48)
-  if (typeof raw.unmatchedModel === 'string') target.unmatchedModel = textField(raw.unmatchedModel, 512)
-  return target
-}
-
-export function migrateRoutingRule(raw: unknown): RoutingRule | null {
-  const rule = record(raw)
-  if (!rule || typeof rule.taskName !== 'string') return null
-  const primary = record(rule.primary) ?? rule
-  const fallbacks = Array.isArray(rule.fallbacks) ? rule.fallbacks.flatMap(rawTarget => {
-    const target = record(rawTarget)
-    return target ? [readRouteTarget(target)] : []
-  }) : []
-  return {
-    id: textField(rule.id, 64),
-    ...(typeof rule.icon === 'string' ? { icon: textField(rule.icon, 8) } : {}),
-    taskName: textField(rule.taskName, 48),
-    taskDesc: textField(rule.taskDesc ?? rule.description, 120),
-    primary: readRouteTarget(primary),
-    fallbacks,
-    enabled: typeof rule.enabled === 'boolean' ? rule.enabled : true
-  }
-}
 
 export function stripModelRouteGroupPrefix(modelId: string): string {
   let id = modelId.trim()
@@ -348,37 +246,13 @@ export function matchImportedRouteTarget(rawTarget: Partial<RouteTarget>, catalo
   }
 }
 
-export function compileOrchestrationPrompt(config: DispatchConfig): string {
-  const valid = (target: RouteTarget) => target.agent.trim() && target.model.trim()
-  const active = config.routingRules.filter(rule => rule.enabled === true && rule.taskName.trim() && valid(rule.primary))
-  const notes = config.extraOrchestrationNotes.trim()
-  if (!active.length && !notes) return ''
-  const lines = [RULE_MARKER]
-  if (active.length) {
-    lines.push('请严格按以下任务类型路由分派子 Worker，主路由不可用时按次级路由顺序尝试：')
-    const args = ({ agent, model, effort }: RouteTarget) =>
-      '--agent ' + agent.trim() + ' --model ' + model.trim() + (effort.trim() ? ' --effort ' + effort.trim() : '')
-    for (const rule of active) {
-      const desc = rule.taskDesc.trim() ? '（' + rule.taskDesc.trim() + '）' : ''
-      const icon = rule.icon?.trim() ? rule.icon.trim() + ' ' : ''
-      lines.push('- ' + icon + rule.taskName.trim() + desc)
-      lines.push('  主路由: ' + args(rule.primary))
-      rule.fallbacks.filter(valid).forEach((target, index) => {
-        lines.push('  次级路由（备选' + (index + 1) + '）: ' + args(target))
-      })
-    }
-  }
-  if (notes) {
-    lines.push('补充约定：')
-    lines.push(notes)
-  }
-  return lines.join('\n')
-}
-
 export type SessionRow = {
   key: string
   sessionId: string
   orcaSessionId: string | null
+  botName?: string | null
+  botChatClosed?: boolean
+  chatTabId?: string | null
   terminalId: string | null
   liveKind: 'terminal' | 'chat' | null
   liveState: 'working' | 'blocked' | 'waiting' | 'done' | null
@@ -435,7 +309,12 @@ export type LedgerPage = {
   scanning: boolean
 }
 
-export type CompactLogEntry = {
+type CompactAssist = {
+  action?: 'copy_and_paste'
+  copyText?: string
+}
+
+export type CompactLogEntry = CompactAssist & {
   id: string
   timestamp: number
   sessionKey: string
@@ -458,19 +337,22 @@ export type GuardState = {
   scanning: boolean
 }
 
-export type CompactActionResult = {
+export type CompactActionResult = CompactAssist & {
   ok: boolean
-  entry: CompactLogEntry
+  entry?: CompactLogEntry
+  detail: string
+  hint?: string
 }
 
-export type OpenSessionResult = { ok: boolean; mode?: string; reason?: string; hint: string }
+export type OpenSessionResult = { ok: boolean; mode?: 'focused_chat' | 'focused_terminal' | 'opened_workspace'; reason?: string; hint: string }
 
-export type OmczRoutesExportPayload = { format: 'omcz-routes.v1'; rules: RoutingRule[] }
+export type OmczRoutesExportPayload = { format: 'omcz-routes.v1'; rules: RoutingRule[]; stageFenceConfig?: StageFenceConfig }
 
 export type RoutesImportResult = {
   rules: RoutingRule[]
   matchedTargets: number
   unmatchedTargets: number
+  stageFenceConfig?: StageFenceConfig
   saved: boolean
 }
 

@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { env, execPath, platform } from 'node:process'
@@ -14,7 +14,27 @@ export type KernelBridge = {
   readLocalCatalogFast(cached: KernelCatalog | null, sessions: ObservedModel[]): Promise<KernelCatalog>
   fetchCatalog(base: KernelCatalog, signal?: AbortSignal, onProgress?: (partial: KernelCatalog) => void): Promise<KernelCatalog>
   listLiveAgents(signal?: AbortSignal): Promise<LiveAgentInfo[]>
+  listBotChats(signal?: AbortSignal): Promise<Map<string, BotChatInfo>>
+  botChatsOpen(orcaSessionId: string, botName: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }>
   sendChatMessage(orcaSessionId: string, text: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }>
+}
+
+export type BotChatInfo = {
+  botName: string
+  title: string
+  closed: boolean
+  home: boolean
+  workspacePath?: string
+  agent?: string
+}
+
+export type KernelDeps = {
+  execBotList?: (signal?: AbortSignal) => Promise<unknown>
+  execBotChats?: (botName: string, signal?: AbortSignal) => Promise<unknown>
+  execBotChatsOpen?: (orcaSessionId: string, botName: string, signal?: AbortSignal) => Promise<unknown>
+  execJson?: typeof runOrcaJson
+  botHome?: string
+  now?: () => number
 }
 
 type ObservedModel = { agent: string; model: string | null }
@@ -166,7 +186,28 @@ export function resolveOrcaCli(): string {
   return 'orca'
 }
 
-function runOrcaJson(cli: string, args: string[], timeoutMs = 12_000, signal?: AbortSignal): Promise<Record<string, unknown>> {
+function parseCliJson(output: string): Record<string, unknown> {
+  try {
+    return asRecord(JSON.parse(output.replace(/^\uFEFF/, '')))
+  } catch {
+    // Some Orca launchers precede the final JSON envelope with diagnostic lines.
+    for (const line of output.trim().split(/\r?\n/).reverse()) {
+      try {
+        const value = asRecord(JSON.parse(line))
+        if ('ok' in value || 'error' in value) return value
+      } catch { /* continue to the next line */ }
+    }
+    return {}
+  }
+}
+
+function cliError(payload: Record<string, unknown>): string | undefined {
+  const error = payload.error
+  const message = typeof error === 'string' ? error : asRecord(error).message
+  return typeof message === 'string' && message.trim() ? message.trim() : undefined
+}
+
+export function runOrcaJson(cli: string, args: string[], timeoutMs = 12_000, signal?: AbortSignal): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error('Orca CLI 请求已取消'))
@@ -187,19 +228,25 @@ function runOrcaJson(cli: string, args: string[], timeoutMs = 12_000, signal?: A
         env: cliEnv,
         signal
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
+        const payload = parseCliJson(stdout)
+        if (error || payload.ok === false) {
+          const message = cliError(payload) ?? cliError(parseCliJson(stderr))
+          if (message) {
+            reject(new Error(message))
+            return
+          }
+        }
         if (error) {
           const reason = signal?.aborted ? '请求已取消或超时' : error.killed ? '等待响应超时' : '进程执行失败'
           reject(new Error('Orca CLI ' + reason))
           return
         }
-        try {
-          const payload = asRecord(JSON.parse(stdout))
-          if (!('result' in payload) || payload.ok === false) throw new Error()
-          resolve(payload)
-        } catch {
+        if (!('result' in payload) || payload.ok === false) {
           reject(new Error('Orca CLI 未返回有效结果'))
+          return
         }
+        resolve(payload)
       }
     )
   })
@@ -445,7 +492,37 @@ export function parseLiveAgentsPayload(payload: unknown): LiveAgentInfo[] {
   return out
 }
 
-export function createKernelBridge(): KernelBridge {
+async function readBotFolders(home: string): Promise<Map<string, { name: unknown; path: string }>> {
+  const root = join(home, '.orca', 'bots')
+  const dirs = await readdir(root, { withFileTypes: true }).catch(() => [])
+  const folders = new Map<string, { name: unknown; path: string }>()
+  await Promise.all(dirs.filter(dir => dir.isDirectory()).map(async dir => {
+    const path = join(root, dir.name)
+    const bot = await readJsonFile(join(path, 'bot.json'))
+    if (typeof bot.id === 'string') folders.set(bot.id, { name: bot.name, path })
+  }))
+  return folders
+}
+
+function botResult(payload: unknown): Record<string, unknown> {
+  const envelope = asRecord(payload)
+  if (envelope.ok === false) throw new Error(cliError(envelope) ?? 'Orca 未接受 Bot 请求')
+  return asRecord(envelope.result)
+}
+
+export function createKernelBridge(deps: KernelDeps = {}): KernelBridge {
+  const now = deps.now ?? Date.now
+  const execute = deps.execJson ?? runOrcaJson
+  const runLocal = (args: string[], signal?: AbortSignal) =>
+    execute(resolveOrcaCli(), [...args, '--environment', 'local', '--json'], 8_000, signal)
+  const execBotList = deps.execBotList ?? (signal => runLocal(['bot', 'list'], signal))
+  const execBotChats = deps.execBotChats ?? ((bot, signal) => runLocal(['bot', 'chats', '--bot', bot], signal))
+  const execBotChatsOpen = deps.execBotChatsOpen ?? ((id, bot, signal) =>
+    runLocal(['bot', 'chats', 'open', id, '--bot', bot, '--focus'], signal))
+  let nextBotReadAt = -Infinity
+  let botChats = new Map<string, BotChatInfo>()
+  let botRead: Promise<Map<string, BotChatInfo>> | undefined
+
   return {
     resolveCli: resolveOrcaCli,
     readLocalCatalogFast,
@@ -498,18 +575,62 @@ export function createKernelBridge(): KernelBridge {
         return []
       }
     },
+    async listBotChats(signal): Promise<Map<string, BotChatInfo>> {
+      if (botRead) return botRead
+      if (now() < nextBotReadAt || signal?.aborted) return botChats
+      nextBotReadAt = now() + 60_000
+      botRead = (async () => {
+        const [payload, folders] = await Promise.all([execBotList(signal), readBotFolders(deps.botHome ?? homedir())])
+        const { bots } = botResult(payload)
+        if (!Array.isArray(bots)) return botChats
+        const next = new Map<string, BotChatInfo>()
+        await Promise.all(bots.map(async value => {
+          const bot = asRecord(value)
+          if (typeof bot.name !== 'string' || !bot.name.trim()) return
+          const botName = bot.name
+          try {
+            const { chats } = botResult(await execBotChats(botName, signal))
+            if (!Array.isArray(chats)) throw new Error('Bot 对话响应格式无效')
+            const folder = typeof bot.id === 'string' ? folders.get(bot.id) : undefined
+            const workspacePath = folder?.name === botName ? folder.path : undefined
+            for (const value of chats) {
+              const chat = asRecord(value)
+              if (typeof chat.id !== 'string' || !chat.id.trim()) continue
+              next.set(chat.id, {
+                botName,
+                title: typeof chat.title === 'string' ? chat.title : '',
+                closed: chat.closed !== false,
+                home: chat.home === true,
+                ...(typeof bot.agent === 'string' ? { agent: bot.agent } : {}),
+                ...(workspacePath ? { workspacePath } : {})
+              })
+            }
+          } catch {
+            for (const [id, chat] of botChats) {
+              if (chat.botName === botName) next.set(id, chat)
+            }
+          }
+        }))
+        if (!signal?.aborted) botChats = next
+        return botChats
+      })().catch(() => botChats).finally(() => { botRead = undefined })
+      return botRead
+    },
+    async botChatsOpen(orcaSessionId, botName, signal) {
+      try {
+        botResult(await execBotChatsOpen(orcaSessionId, botName, signal))
+        return { ok: true, detail: '已聚焦 Bot 对话' }
+      } catch (error) {
+        return { ok: false, detail: error instanceof Error ? error.message : '无法聚焦 Bot 对话' }
+      }
+    },
     async sendChatMessage(orcaSessionId: string, text: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }> {
       const cli = resolveOrcaCli()
       const target = orcaSessionId.startsWith('orca_session_id:') ? orcaSessionId : `orca_session_id:${orcaSessionId}`
       try {
-        const payload = await runOrcaJson(cli, ['agent', 'send', target, text, '--environment', 'local', '--json'], 12_000, signal)
-        const ok = payload.ok !== false
-        if (!ok) {
-          const errObj = asRecord(payload.error)
-          const msg = typeof errObj.message === 'string' ? errObj.message : '发送未获内核接受'
-          return { ok: false, detail: msg }
-        }
-        return { ok: true, detail: `已通过 Chat 通道投递 ${text}` }
+        const payload = await execute(cli, ['agent', 'send', target, text, '--environment', 'local', '--json'], 12_000, signal)
+        if (payload.ok === false) return { ok: false, detail: cliError(payload) ?? 'Orca 未接受压缩指令' }
+        return { ok: true, detail: '已提交 Claude 压缩指令，忙碌时在当前轮结束后执行' }
       } catch (err) {
         return { ok: false, detail: err instanceof Error ? err.message : String(err) }
       }

@@ -95,6 +95,8 @@ export async function prepareAnalysisPrompt(
     '本机目录中的 id 为原始模型 ID，bareId 为可导出的模型 ID。只选目录内的客户端、模型及支持的 effort。',
     JSON.stringify(available),
     '直接将 UTF-8 JSON 写入 ' + routesTargetPath + '。输出格式 omcz-routes.v1。',
+    '按四棒划分候选任务：① 免费层只读探路并出手术单，② 主力纯编码并在获准自检后停手，③ 免费层运行测试或压测并摘要日志，④ 独立授权构建发布与上线。',
+    '分别为只读调研、编码攻坚、验证洗日志和独立发布挑选主路由及备选。编码棒默认只运行秒级静态检查。',
     '顶层字段为 format 和 rules。每条规则包含 id、taskName、taskDesc、enabled、primary、fallbacks，可选 icon。',
     '每个路由目标包含 agent、model、effort。model 必须使用 bareId，去掉所有路由组前缀。',
     'JSON 只保留路由所需字段。请勿写入源代码、聊天正文、鉴权内容、环境变量或凭据。'

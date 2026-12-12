@@ -1,5 +1,7 @@
 import { Buffer } from 'node:buffer'
 import type { HostResult } from 'orca/host'
+import type { BotChatInfo } from './kernel'
+import type { SessionLink } from './session-links'
 import {
   depthTiers,
   limits,
@@ -20,7 +22,8 @@ export type HistorySession = HostResult<'agent.listSessions'>['sessions'][number
 export type Workspace = HostResult<'workspace.list'>['workspaces'][number]
 
 export type LiveAgentInfo = {
-  orcaSessionId: string
+  orcaSessionId: string | null
+  nativeId?: string
   kind: 'chat' | 'terminal'
   agent: string
   state: 'working' | 'blocked' | 'waiting' | 'done'
@@ -952,17 +955,23 @@ export function assembleLedger(
   measured: Iterable<Measurement>,
   indexes: Iterable<Measurement>,
   liveAgents: LiveAgentInfo[],
-  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'>
+  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'>,
+  links?: Map<string, SessionLink>,
+  botChats?: Map<string, BotChatInfo>
 ): LedgerSession[] {
   const findWorkspace = workspaceLookup(workspaces)
-  const liveBySessionId = new Map<string, LiveAgentInfo>()
-
-  for (const live of liveAgents) {
-    liveBySessionId.set(sessionKey(live.agent, live.orcaSessionId), live)
+  type Identity = {
+    history?: HistorySession
+    raw?: Measurement
+    index?: Measurement
+    live?: LiveAgentInfo
+    link?: SessionLink
+    bot?: { id: string; chat: BotChatInfo }
   }
-
-  type Identity = { history?: HistorySession; raw?: Measurement; index?: Measurement; live?: LiveAgentInfo }
   const sessions = new Map<string, Identity>()
+  const linksByOrcaId = new Map<string, SessionLink>()
+  for (const link of links?.values() ?? []) linksByOrcaId.set(link.orcaSessionId.toLowerCase(), link)
+  const botsById = new Map(Array.from(botChats ?? [], ([id, chat]) => [id.toLowerCase(), { id, chat }] as const))
 
   for (const row of history) {
     sessions.set(sessionKey(row.agent, row.sessionId), { history: row })
@@ -977,40 +986,71 @@ export function assembleLedger(
     }
   }
 
-  // Attach live agents to existing entries or add standalone live chat sessions
-  const matchedLive = new Set<string>()
+  // Prefer the most recent measured native key when more than one handle refers to a conversation.
+  const nativeKeys = new Map<string, string>()
+  const measurementRank = (entry: Identity) => entry.raw ? 2 : entry.index ? 1 : 0
+  const entryTime = (entry: Identity) => entry.raw?.updatedAt ?? entry.index?.updatedAt ?? entry.history?.updatedAt ?? 0
   for (const [key, entry] of sessions) {
-    const direct = liveBySessionId.get(key)
-    if (direct) {
-      entry.live = direct
-      matchedLive.add(direct.orcaSessionId.toLowerCase())
+    if (entry.history && entry.history.hostId !== 'local') continue
+    const source = entry.raw ?? entry.index
+    const id = source?.id ?? entry.history?.sessionId
+    const agent = source?.agent ?? entry.history?.agent
+    if (!id || !agent) continue
+    const link = links?.get(id.toLowerCase()) ?? linksByOrcaId.get(id.toLowerCase())
+    if (!link) continue
+    entry.link = link
+    const orcaKey = sessionKey(agent, link.orcaSessionId)
+    const priorKey = nativeKeys.get(orcaKey)
+    if (!priorKey) {
+      nativeKeys.set(orcaKey, key)
+      continue
     }
+    const prior = sessions.get(priorKey)!
+    const wins = measurementRank(entry) > measurementRank(prior) ||
+      (measurementRank(entry) === measurementRank(prior) && entryTime(entry) > entryTime(prior))
+    const [keep, drop] = wins ? [entry, prior] : [prior, entry]
+    keep.history ??= drop.history
+    keep.index ??= drop.index
+    nativeKeys.set(orcaKey, wins ? key : priorKey)
+    sessions.delete(wins ? priorKey : key)
   }
 
   for (const live of liveAgents) {
-    const idLower = live.orcaSessionId.toLowerCase()
-    if (matchedLive.has(idLower)) continue
-    const key = sessionKey(live.agent, live.orcaSessionId)
-    const existing = sessions.get(key)
-    if (existing) {
-      existing.live = live
-      matchedLive.add(idLower)
-    } else {
-      sessions.set(key, { live })
-      matchedLive.add(idLower)
-    }
+    const orcaId = live.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live.paneKey)
+    const id = orcaId ?? live.nativeId ?? live.terminalId
+    if (!id) continue
+    const liveKey = sessionKey(live.agent, id)
+    const key = nativeKeys.get(liveKey) ?? liveKey
+    const entry = sessions.get(key) ?? {}
+    entry.live = live
+    if (orcaId) entry.link ??= linksByOrcaId.get(orcaId.toLowerCase())
+    sessions.set(key, entry)
+  }
+
+  const botIds = new Set<string>()
+  for (const entry of sessions.values()) {
+    if (entry.history && entry.history.hostId !== 'local') continue
+    const id = entry.link?.orcaSessionId ?? entry.live?.orcaSessionId ?? entry.history?.sessionId
+    if (!id) continue
+    entry.bot = botsById.get(id.toLowerCase())
+    if (entry.bot) botIds.add(id.toLowerCase())
+  }
+  for (const [id, bot] of botsById) {
+    if (!bot.chat.agent || botIds.has(id)) continue
+    sessions.set(sessionKey(bot.chat.agent, bot.id), { bot, link: linksByOrcaId.get(id) })
   }
 
   const ledger: LedgerSession[] = []
-  for (const [key, { history: hist, raw, index, live }] of sessions) {
-    const agent = (hist?.agent ?? raw?.agent ?? index?.agent ?? live?.agent) ?? 'unknown'
-    const sessionId = (hist?.sessionId ?? raw?.id ?? index?.id ?? live?.orcaSessionId) ?? key
+  for (const [key, { history: hist, raw, index, live, link, bot }] of sessions) {
+    const agent = (hist?.agent ?? raw?.agent ?? index?.agent ?? live?.agent ?? bot?.chat.agent) ?? 'unknown'
+    const sessionId = (raw?.id ?? index?.id ?? hist?.sessionId ?? live?.orcaSessionId ?? live?.nativeId ?? bot?.id ?? live?.terminalId) ?? key
     const nativeHistory = !hist || hist.hostId === 'local'
     const measurement = nativeHistory ? raw : undefined
     const aggregate = nativeHistory ? index : undefined
     const cwd = measurement?.cwd ?? aggregate?.cwd
-    const workspaceIds = [hist?.workspaceId, live?.worktreeId, measurement?.workspaceId, aggregate?.workspaceId]
-    const workspaceObj = findWorkspace(workspaceIds, cwd)
+    const workspaceIds = [link?.workspaceId, hist?.workspaceId, live?.worktreeId, measurement?.workspaceId, aggregate?.workspaceId]
+    const workspacePath = bot?.chat.workspacePath ?? cwd ?? live?.workspace ?? null
+    const workspaceObj = findWorkspace([link?.workspaceId], bot?.chat.workspacePath) ?? findWorkspace(workspaceIds, workspacePath)
     const workspaceId = workspaceObj?.id ?? workspaceIds.find(Boolean) ?? null
     const workspace = (workspaceObj?.name ?? live?.workspace ?? aggregate?.workspaceLabel ?? cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? '未关联工作区').slice(0, 120)
 
@@ -1034,7 +1074,7 @@ export function assembleLedger(
 
     const topConsumers = measurement?.topConsumers ?? []
 
-    const rawTitle = (live?.title || hist?.title || measurement?.title || '').trim()
+    const rawTitle = (link?.title || live?.title || bot?.chat.title || hist?.title || measurement?.title || '').trim()
     const title = compactText(rawTitle || `${workspace} · ${agent}`, 80)
 
     const taskCategory = measurement?.task ?? classifyTaskCategory({
@@ -1051,10 +1091,10 @@ export function assembleLedger(
     const compactEval = evaluateCompactNeed(turns, estimatedTurns, currentContext, config)
     const depthTier = classifyDepthTier(turns, currentContext, peakContext, compactEval.needsCompact)
 
-    const orcaSessionId = live?.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live?.paneKey) ?? null
-    const liveKind = live?.kind ?? (hist?.running ? 'terminal' : null)
-    const liveState = live?.state ?? (hist?.running ? 'done' : null)
-    const running = Boolean(live || hist?.running)
+    const orcaSessionId = link?.orcaSessionId ?? bot?.id ?? live?.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live?.paneKey)
+    const liveKind = link?.kind ?? (bot ? 'chat' : live?.kind ?? null)
+    const running = bot ? !bot.chat.closed : Boolean(live || hist?.running)
+    const liveState = running ? live?.state ?? 'done' : null
     const startedAt = hist?.createdAt ?? measurement?.createdAt ?? aggregate?.createdAt
     const finishedAt = Math.max(hist?.updatedAt ?? 0, measurement?.updatedAt ?? 0, aggregate?.updatedAt ?? 0)
 
@@ -1062,12 +1102,14 @@ export function assembleLedger(
       key,
       sessionId,
       orcaSessionId,
-      terminalId: live?.terminalId ?? null,
+      terminalId: liveKind === 'terminal' ? live?.terminalId ?? null : null,
+      ...(bot ? { botName: bot.chat.botName, botChatClosed: bot.chat.closed } : {}),
+      ...(link ? { chatTabId: link.tabId } : {}),
       liveKind,
       liveState,
       running,
       workspaceId,
-      workspacePath: cwd ?? null,
+      workspacePath,
       paneKey: live?.paneKey ?? null,
       durationMs: startedAt && finishedAt >= startedAt ? finishedAt - startedAt : null,
       toolCalls: measurement?.toolCalls ?? null,

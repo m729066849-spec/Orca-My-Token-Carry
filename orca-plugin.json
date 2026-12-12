@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "token-dispatch-console",
-  "name": "orca My Token Cary",
-  "version": "0.3.0",
-  "description": "Omcz 提供会话内容占用解剖、自动压缩、会话深链、混合内核模型同步和多级备选编排。",
+  "name": "omtc",
+  "version": "0.3.1",
+  "description": "omtc (orca My Token Cary) — 会话内容占用解剖、原生窗口深链、排队压缩与全链路运行时拆单防越界编排",
   "engines": {
     "orca": ">=1.4.291"
   },
@@ -14,7 +14,7 @@
     "panels": [
       {
         "id": "console",
-        "title": "orca My Token Cary (Omcz)",
+        "title": "omtc",
         "icon": "gauge",
         "entry": "src/panel.html",
         "ui": "html",
@@ -24,7 +24,7 @@
     "statusBarItems": [
       {
         "id": "dispatch-guard",
-        "text": "⚡ Omcz · 自动压缩开启",
+        "text": "⚡ omtc · 自动压缩开启",
         "icon": "gauge",
         "tone": "neutral",
         "tooltip": "查看会话内容占用解剖、编排模型路由与自动 /compact 水位",
@@ -43,6 +43,19 @@
     ],
     "hooks": [
       { "event": "agent.prompt.before", "onError": "pass" }
+    ],
+    "mcpServers": [
+      {
+        "name": "omtc-orchestration",
+        "command": "node",
+        "args": [
+          "--input-type=module",
+          "-e",
+          "import { existsSync, readFileSync } from 'node:fs'; import { isAbsolute, join } from 'node:path'; import { pathToFileURL } from 'node:url'; const data = process.env.ORCA_USER_DATA_PATH || (process.env.APPDATA && join(process.env.APPDATA, 'orca')); const relative = 'mcp/omtc-orchestration.mjs'; let installed; if (data && isAbsolute(data)) { const root = join(data, 'plugins', 'local.token-dispatch-console'); try { const hash = readFileSync(join(root, 'current'), 'utf8').trim(); if (/^[a-f0-9]{64}$/.test(hash)) installed = join(root, hash, relative); } catch {}; }; const entry = [installed, join(process.argv[1], relative)].find(file => file && isAbsolute(file) && existsSync(file)); if (!entry) throw Error('omtc MCP server entry is unavailable'); await import(pathToFileURL(entry).href)",
+          "--",
+          "F:/orca-dispatch-plugin"
+        ]
+      }
     ],
     "settings": [
       {
@@ -87,14 +100,6 @@
         "maxLength": 4000,
         "default": "大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。",
         "title": "附加编排铁律补充说明"
-      },
-      {
-        "key": "deepLinkHistoryMode",
-        "type": "string",
-        "enum": ["resume", "workspace_only"],
-        "enumLabels": ["恢复会话", "仅打开工作区"],
-        "default": "resume",
-        "title": "打开历史会话时"
       },
       {
         "key": "agentRoutesIngestMode",

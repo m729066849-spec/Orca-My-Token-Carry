@@ -288,13 +288,6 @@ function renderTopHeader() {
   }
 }
 
-function renderDeepLinkPref() {
-  const mode = state.draftConfig?.deepLinkHistoryMode || state.config?.deepLinkHistoryMode || 'resume'
-  document.querySelectorAll('[data-deeplink-mode]').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.deeplinkMode === mode)
-  })
-}
-
 function renderIngestModePref() {
   const mode = state.draftConfig?.agentRoutesIngestMode || state.config?.agentRoutesIngestMode || 'auto'
   document.querySelectorAll('[data-ingest-mode]').forEach(btn => {
@@ -470,24 +463,19 @@ function renderSessionDrawer(row) {
       }).join('')
     : `<div class="muted-text">暂无原始日志分块明细（仅含历史索引汇总）</div>`
 
-  const canCompact = Boolean(row.terminalId || row.orcaSessionId)
+  const canCompact = !row.botChatClosed && Boolean(row.terminalId || row.orcaSessionId || row.botName)
   const isSending = state.sendingCompactKey === row.key
   const compactBtn = canCompact
     ? `<button type="button" class="btn btn-danger-soft btn-xs" data-send-compact="${esc(row.key)}" ${isSending ? 'disabled' : ''}>${isSending ? '发送中…' : '⚡ 立即发送 /compact'}</button>`
     : `<span class="muted-text">离线历史会话</span>`
 
-  const quickOpenBtns = !row.running
-    ? `
-      <div class="drawer-quick-links">
-        <button type="button" class="btn btn-ghost btn-xs" data-open-session="${esc(row.key)}" data-open-mode="workspace_only" title="仅打开此历史会话所属工作区">仅开工作区</button>
-        <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}" data-open-mode="resume" title="在所属工作区恢复该历史会话终端">恢复终端</button>
-      </div>
-    `
-    : `
-      <div class="drawer-quick-links">
-        <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}" title="切换到运行中会话终端">定位终端 ↗</button>
-      </div>
-    `
+  const openLabel = row.botName && !row.botChatClosed ? '打开 Bot 对话'
+    : row.liveKind === 'terminal' && row.running && row.terminalId ? '定位终端 ↗' : '打开工作区'
+  const quickOpenBtns = `
+    <div class="drawer-quick-links">
+      <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${openLabel}</button>
+    </div>
+  `
 
   return `
     <div class="session-drawer">
@@ -934,7 +922,7 @@ function renderGuardTab() {
       const tone = row.needsCompact || pct >= 100 ? 'over' : pct >= 70 ? 'warn' : 'ok'
       const stateLabel = row.liveState === 'working' ? '运行中' : row.liveState === 'waiting' || row.liveState === 'blocked' ? '等待中' : '空闲'
       const stateTone = row.liveState === 'working' ? 'info' : 'ok'
-      const channelLabel = row.liveKind === 'chat' ? 'Chat 对话' : 'TUI 终端'
+      const channelLabel = row.botName ? 'Bot 对话' : row.liveKind === 'chat' ? 'Chat 对话' : 'TUI 终端'
       const sending = state.sendingCompactKey === row.key
       return `
         <div class="waterline-card ${tone === 'over' ? 'over' : ''}">
@@ -986,8 +974,7 @@ function renderGuardTab() {
           <div class="waterline-foot">
             <span class="mono muted-text">${esc(row.workspace)} · ${fmtTokens(row.currentContext)} / ${fmtTokens(maxCtx)} · ${row.turns}轮</span>
             <div class="waterline-actions">
-              <button type="button" class="btn btn-ghost btn-xs" data-open-session="${esc(row.key)}" data-open-mode="workspace_only" title="仅打开工作区">仅开工作区</button>
-              <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}" data-open-mode="resume" title="恢复历史终端会话">恢复终端</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">打开工作区</button>
             </div>
           </div>
         </div>
@@ -1007,7 +994,7 @@ function renderGuardTab() {
           <div class="log-badges">
             <span class="pill ${item.trigger === 'auto' ? 'pill-accent' : 'pill-info'}">${item.trigger === 'auto' ? '自动' : '手动'}</span>
             <span class="pill pill-muted">${item.channel === 'chat' ? 'Chat' : '终端'}</span>
-            <span class="pill ${item.ok ? 'pill-ok' : 'pill-danger'}">${item.ok ? '✓ 已发送' : '✗ 失败'}</span>
+            <span class="pill ${item.ok ? 'pill-ok' : item.action ? 'pill-warning' : 'pill-danger'}">${item.ok ? '✓ 已提交' : item.action ? '需手动处理' : '✗ 失败'}</span>
           </div>
           <span class="muted-text mono">${fmtClock(item.timestamp)}</span>
         </div>
@@ -1058,7 +1045,6 @@ async function fetchConfigAndModels() {
       state.draftConfig = structuredClone(cfg)
     }
     state.catalog = cat
-    renderDeepLinkPref()
     renderIngestModePref()
     renderRoutingTab()
     renderGuardTab()
@@ -1067,11 +1053,10 @@ async function fetchConfigAndModels() {
   }
 }
 
-async function handleOpenSession(key, mode) {
+async function handleOpenSession(key) {
   if (!key) return
   try {
-    const payload = mode ? { key, mode } : { key }
-    const res = await orca.plugin.request('dispatch.openSession', payload)
+    const res = await orca.plugin.request('dispatch.openSession', { key })
     showToast(res?.hint || (res?.ok ? '已打开目标会话' : '未能打开目标会话'), res?.ok ? 'ok' : 'err')
   } catch (err) {
     showToast(`打开会话失败: ${err?.message || err}`, 'err')
@@ -1085,7 +1070,14 @@ async function handleSendCompact(key) {
   renderGuardTab()
   try {
     const res = await orca.plugin.request('session.sendCompact', { key })
-    showToast(res.ok ? `✓ ${res.entry.detail}` : `✗ ${res.entry.detail}`, res.ok ? 'ok' : 'err')
+    if (res.action === 'copy_and_paste') {
+      const copied = await copyTextToClipboard(res.copyText)
+      const hint = res.hint || res.detail
+      showToast(copied.ok ? hint : '剪贴板复制失败，请在会话输入框手动输入 /compact 并回车。', 'warn')
+    } else {
+      const detail = res.detail || res.entry?.detail
+      showToast(res.ok ? `✓ ${detail}` : `✗ ${detail}`, res.ok ? 'ok' : 'err')
+    }
     await fetchGuard()
   } catch (err) {
     showToast(`发送失败: ${err?.message || err}`, 'err')
@@ -1112,7 +1104,6 @@ async function saveConfig(partial, successMsg, options = {}) {
       state.draftConfig = structuredClone(saved)
       state.routingDirty = false
     }
-    renderDeepLinkPref()
     renderIngestModePref()
     renderRoutingTab()
     renderGuardTab()
@@ -1128,7 +1119,11 @@ function applyRoutesImportResult(result, prefix = '已载入路由') {
   if (!result || !Array.isArray(result.rules)) return
   const base = state.config || state.draftConfig
   if (base) {
-    const nextCfg = { ...structuredClone(base), routingRules: structuredClone(result.rules) }
+    const nextCfg = {
+      ...structuredClone(base),
+      routingRules: structuredClone(result.rules),
+      ...(result.stageFenceConfig ? { stageFenceConfig: structuredClone(result.stageFenceConfig) } : {})
+    }
     state.config = nextCfg
     state.draftConfig = structuredClone(nextCfg)
   }
@@ -1307,18 +1302,7 @@ function bindEvents() {
     if (!link) return
     e.stopPropagation()
     const key = link.dataset.openSession
-    const mode = link.dataset.openMode || undefined
-    void handleOpenSession(key, mode)
-  })
-
-  // Deep-link history mode switch
-  document.querySelectorAll('[data-deeplink-mode]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const mode = btn.dataset.deeplinkMode
-      if (!mode) return
-      const label = mode === 'workspace_only' ? '仅打开所属工作区' : '直接恢复历史会话'
-      void saveConfig({ deepLinkHistoryMode: mode }, `✓ 历史会话深链已切换为「${label}」`, { preserveRoutingDraft: true })
-    })
+    void handleOpenSession(key)
   })
 
   // Agent routes ingest mode switch

@@ -2,6 +2,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -16,27 +17,32 @@ import {
   type Workspace
 } from './audit'
 import {
+  createKernelBridge,
   fallbackKernelCatalog,
   mergeKernelAgents,
   parseAgentModelsPayload,
   parseInstalledAgents,
   parseLiveAgentsPayload,
+  runOrcaJson,
+  type BotChatInfo,
   type KernelBridge
 } from './kernel'
 import {
   canonicalModelStem,
   compileOrchestrationPrompt,
   configDefaults,
+  defaultStageFenceConfig,
   defaultRoutingRules,
   matchImportedRouteTarget,
   migrateRoutingRule,
   occupancyCategories,
   RULE_MARKER,
   stripModelRouteGroupPrefix,
-  type DispatchConfig,
   type KernelCatalog,
   type OccupancyCategory
 } from './protocol'
+import { CLAUDE_COMPACT_INSTRUCTION } from './compact-channel'
+import { readSessionLinks, type SessionLink } from './session-links'
 import * as main from './worker'
 
 const workspaces: Workspace[] = [
@@ -99,15 +105,40 @@ function history(id: string, overrides: Partial<HistorySession> = {}): HistorySe
   }
 }
 
+function chatLink(id: string, native: string, patch: Partial<SessionLink> = {}): SessionLink {
+  return {
+    orcaSessionId: id,
+    kind: 'chat',
+    nativeIds: [native],
+    workspaceId: 'local',
+    workspaceKind: 'folder',
+    title: '原生 Chat 标题',
+    tabId: 'structured-agent-session-' + id,
+    ...patch
+  }
+}
+
+function liveChat(id: string, agent: string): LiveAgentInfo {
+  return {
+    orcaSessionId: id, kind: 'chat', agent, state: 'working', worktreeId: 'local',
+    workspace: 'local-app', paneKey: 'structured-agent-session-' + id,
+    terminalId: null, title: 'CLI Chat 标题', updatedAt: 2000
+  }
+}
+
 function createMockKernel(options?: {
   catalog?: KernelCatalog
   fetchCatalog?: KernelBridge['fetchCatalog']
   liveAgents?: LiveAgentInfo[]
-  onChatSend?: (id: string, text: string) => { ok: boolean; detail: string }
-}): KernelBridge & { sentChats: { id: string; text: string }[] } {
+  onChatSend?: KernelBridge['sendChatMessage']
+  botChats?: Map<string, BotChatInfo>
+  botChatsOpen?: KernelBridge['botChatsOpen']
+}): KernelBridge & { sentChats: { id: string; text: string }[]; openedChats: { id: string; botName: string }[] } {
   const sentChats: { id: string; text: string }[] = []
+  const openedChats: { id: string; botName: string }[] = []
   return {
     sentChats,
+    openedChats,
     resolveCli: () => 'orca',
     async readLocalCatalogFast(cached) {
       const local = options?.catalog ?? fallbackKernelCatalog()
@@ -118,6 +149,13 @@ function createMockKernel(options?: {
     },
     async listLiveAgents() {
       return options?.liveAgents ?? []
+    },
+    async listBotChats() {
+      return options?.botChats ?? new Map()
+    },
+    async botChatsOpen(id, botName) {
+      openedChats.push({ id, botName })
+      return options?.botChatsOpen ? options.botChatsOpen(id, botName) : { ok: true, detail: '已聚焦' }
     },
     async sendChatMessage(id: string, text: string) {
       sentChats.push({ id, text })
@@ -130,6 +168,10 @@ async function createFixture(options?: {
   raw?: Measurement[]
   extraHistory?: HistorySession[]
   liveAgents?: LiveAgentInfo[]
+  links?: Map<string, SessionLink>
+  botChats?: Map<string, BotChatInfo>
+  botChatsOpen?: KernelBridge['botChatsOpen']
+  onChatSend?: KernelBridge['sendChatMessage']
   catalog?: KernelCatalog
   fetchCatalog?: KernelBridge['fetchCatalog']
   now?: () => number
@@ -140,7 +182,7 @@ async function createFixture(options?: {
 }) {
   const rawList = options?.raw ?? []
   const historyRows = [...rawList.map(row => history(row.id, { agent: row.agent, title: row.title ?? row.id })), ...(options?.extraHistory ?? [])]
-  const agents = historyRows.map(row => ({
+  const agents = historyRows.filter(row => row.running).map(row => ({
     sessionId: row.sessionId,
     terminalId: `t-${row.sessionId}`,
     title: row.title,
@@ -172,7 +214,6 @@ async function createFixture(options?: {
       maxTurnsInterval: configDefaults.maxTurnsInterval,
       compactCommand: configDefaults.compactCommand,
       extraOrchestrationNotes: configDefaults.extraOrchestrationNotes,
-      deepLinkHistoryMode: configDefaults.deepLinkHistoryMode,
       agentRoutesIngestMode: configDefaults.agentRoutesIngestMode,
       ...options?.settings
     }
@@ -190,6 +231,7 @@ async function createFixture(options?: {
           }
         },
         kernel,
+        readSessionLinks: async () => options?.links ?? new Map(),
         now: options?.now,
         analysisHome
       }),
@@ -245,12 +287,16 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.3.0')
-  assert.equal(manifest.name, 'orca My Token Cary')
+  assert.equal(manifest.version, '0.3.1')
+  assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
   assert.equal(manifest.contributes.panels[0].ui, 'html')
   assert.equal(manifest.contributes.panels[0].whenHidden, 'keep')
+  const [mcp] = manifest.contributes.mcpServers
+  assert.equal(mcp.name, 'omtc-orchestration')
+  assert.equal(mcp.command, 'node')
+  assert.deepEqual(Object.keys(mcp).sort(), ['args', 'command', 'name'])
 })
 
 test('parses 7-category occupancy breakdown, top 5 consumers, and deduplicates Claude/Codex/Antigravity', () => {
@@ -458,16 +504,12 @@ test('parses kernel CLI payloads and compiles UI routing matrix synchronously in
     })
     assert.deepEqual(second, orch)
 
-    // Never injects on driving or launch
-    for (const inputKind of ['driving', 'launch'] as const) {
-      const untouched = await worker.hooks.fire('agent.prompt.before', {
-        agent: 'codex',
-        terminalId: 't-main',
-        inputKind,
-        prompt: '继续执行测试'
-      })
-      assert.equal(untouched.kind === 'continue' && untouched.event.prompt, '继续执行测试')
-    }
+    const promptEvent = { agent: 'codex', terminalId: 't-main', prompt: '继续执行测试' }
+    const driving = await worker.hooks.fire('agent.prompt.before', { ...promptEvent, inputKind: 'driving' })
+    assert.equal(driving.kind === 'continue' && driving.event.prompt, promptEvent.prompt)
+    const launch = await worker.hooks.fire('agent.prompt.before', { ...promptEvent, inputKind: 'launch' })
+    assert.ok(launch.kind === 'continue' && launch.event.prompt.includes('长程四棒拆单铁律'))
+    assert.ok(launch.kind === 'continue' && launch.event.prompt.includes('git diff --check'))
 
     // Custom routing update hot-reloads in memory immediately
     const customRules = [
@@ -502,48 +544,36 @@ test('parses kernel CLI payloads and compiles UI routing matrix synchronously in
     assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('次级路由（备选2）: --agent codex --model kk-gpt/hy4flash-free'))
     assert.ok(updated.kind === 'continue' && !updated.event.prompt.includes('未匹配模型'))
     assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('优先跑单测。'))
-    assert.equal(compileOrchestrationPrompt({
-      ...configDefaults,
-      extraOrchestrationNotes: '',
-      routingRules: [{ ...customRules[1], primary: { agent: 'codex', model: '', effort: '' } }]
-    }), '')
+    const fenceOff = { ...defaultStageFenceConfig, playbookEnabled: false, workerFenceEnabled: false }
+    assert.equal(compileOrchestrationPrompt(
+      [{ ...customRules[1], primary: { agent: 'codex', model: '', effort: '' } }], fenceOff
+    ), '')
 
     const catalog = await worker.request('kernel.refreshModels')
     assert.ok(catalog.agents.length >= 3)
-    assert.equal(compileOrchestrationPrompt({ ...configDefaults, routingRules: [], extraOrchestrationNotes: '' }), '')
+    assert.equal(compileOrchestrationPrompt([], fenceOff), '')
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
   }
 })
 
-test('auto-/compact guard fires only on working->done/waiting safe points, respects cooldown, and supports manual compact & chat channel', async () => {
+test('auto compact respects idle transitions and cooldown while manual compact queues Claude by Orca ID', async () => {
   let clock = 1_000_000
   let currentTurns = 42
   let currentCtx = 165_000
   const chatId = '420c4465-8338-4d67-89a1-c530a8d1494a'
+  const native = '1baa5199-4160-46e0-910c-ee111c855ba4'
 
   const { worker, host, kernel } = await createFixture({
     now: () => clock,
     onScan: () => [
       measured('tui-hot', { turns: currentTurns, currentContext: currentCtx, peakContext: 260_000, totalInputTokens: 2_600_000 }),
       measured('tui-low-ctx', { turns: 45, currentContext: 30_000, peakContext: 35_000 }),
-      measured(chatId, { agent: 'antigravity', turns: 44, currentContext: 175_000, peakContext: 185_000 })
+      measured(native, { agent: 'claude', turns: 44, currentContext: 175_000, peakContext: 185_000 })
     ],
-    liveAgents: [
-      {
-        orcaSessionId: chatId,
-        kind: 'chat',
-        agent: 'antigravity',
-        state: 'working',
-        worktreeId: 'local',
-        workspace: 'local-app',
-        paneKey: `structured-agent-session-${chatId}:pane-1`,
-        terminalId: null,
-        title: '结构化 Chat 会话',
-        updatedAt: 1000
-      }
-    ]
+    links: new Map([[native, chatLink(chatId, native)]]),
+    liveAgents: [liveChat(chatId, 'claude')]
   })
 
   try {
@@ -644,29 +674,30 @@ test('auto-/compact guard fires only on working->done/waiting safe points, respe
     })
     assert.equal(host.callsOf('terminal.sendText').length, 2)
 
-    // Structured Chat session: working -> done routes via kernel.sendChatMessage
+    // The event supplies a native ID, while the CLI accepts the mapped Orca ID.
     await worker.emit('agent.status.changed', {
       workspaceId: 'local',
-      paneKey: `structured-agent-session-${chatId}:pane-1`,
-      sessionId: chatId,
+      paneKey: 'opaque-chat-pane',
+      sessionId: native,
       state: 'working',
       receivedAt: clock
     })
     await worker.emit('agent.status.changed', {
       workspaceId: 'local',
-      paneKey: `structured-agent-session-${chatId}:pane-1`,
-      sessionId: chatId,
+      paneKey: 'opaque-chat-pane',
+      sessionId: native,
       state: 'done',
       receivedAt: clock + 500
     })
     assert.equal(kernel.sentChats.length, 1)
-    assert.deepEqual(kernel.sentChats[0], { id: chatId, text: '/compact' })
+    const expected = { id: 'orca_session_id:' + chatId, text: CLAUDE_COMPACT_INSTRUCTION }
+    assert.deepEqual(kernel.sentChats[0], expected)
 
-    // Manual compact via panel handler
-    const manualRes = await worker.request('session.sendCompact', { key: `antigravity:${chatId}` })
+    const manualRes = await worker.request('session.sendCompact', { key: `claude:${native}` })
     assert.equal(manualRes.ok, true)
-    assert.equal(manualRes.entry.trigger, 'manual')
-    assert.equal(manualRes.entry.channel, 'chat')
+    assert.equal(manualRes.entry?.trigger, 'manual')
+    assert.equal(manualRes.entry?.channel, 'chat')
+    assert.deepEqual(kernel.sentChats, [expected, expected])
 
     const guard = await worker.request('guard.getState')
     assert.ok(guard.onlineSessions.length >= 2)
@@ -822,55 +853,288 @@ test('serves the local kernel immediately and persists incremental sync with mod
   }
 })
 
-test('deep links focus live and background panes, resume history, and fall back only to verified workspaces', async () => {
+test('links native transcript and Orca Chat through the session-domain WAL without exposing records', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'omtc-sessions-'))
+  const db = new DatabaseSync(join(home, 'agent-session-domain.db'))
+  const native = '1baa5199-4160-46e0-910c-ee111c855ba4'
+  const orcaId = 'e851435c-1588-4e0b-9def-c910ffc21413'
+  const tabId = 'structured-agent-session-' + orcaId
+  try {
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE agent_session_records(session_id, record_json); CREATE TABLE agent_session_tabs(session_id, tab_id)')
+    const insert = db.prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+    insert.run(orcaId, JSON.stringify({
+      provider: 'claude',
+      providerHandleChain: [{ handle: { provider: 'claude', sessionId: native.toUpperCase(), leafUuid: 'synthetic-leaf' } }],
+      location: { workspaceId: 'local', workspaceKind: 'folder' },
+      conversationName: '数据库会话标题',
+      lastTurn: { prompt: 'synthetic-private-record' }
+    }))
+    insert.run('bad-record', '{')
+    insert.run('another-codex', JSON.stringify({
+      providerHandleChain: [{ handle: { provider: 'codex', threadId: 'native-codex' } }]
+    }))
+    for (const agent of ['antigravity', 'dsh']) {
+      insert.run('orca-' + agent, JSON.stringify({ providerHandleChain: [{ handle: { agent, nativeId: 'native-' + agent } }] }))
+    }
+    db.prepare('INSERT INTO agent_session_tabs VALUES (?, ?)').run(orcaId, tabId)
+    const links = await readSessionLinks(home)
+    assert.deepEqual(links.get(native), {
+      ...chatLink(orcaId, native, { title: '数据库会话标题' }),
+      nativeIds: [native.toUpperCase(), 'synthetic-leaf']
+    })
+    assert.equal(links.get('synthetic-leaf')?.orcaSessionId, orcaId)
+    for (const agent of ['codex', 'antigravity', 'dsh']) assert.ok(links.has('native-' + agent))
+
+    const { worker, host, kernel } = await createFixture({
+      raw: [measured(native, { agent: 'claude' })],
+      links,
+      liveAgents: [liveChat(orcaId, 'claude')],
+      results: {
+        'agents.list': { agents: [
+          { agent: 'claude', terminalId: 'stale-tui', sessionId: native, state: 'done', stateStartedAt: 1 },
+          { agent: 'codex', terminalId: null, sessionId: 'unmapped-native', state: 'working', stateStartedAt: 1 }
+        ] },
+        'workspace.open': { opened: true }
+      }
+    })
+    try {
+      const page = await worker.request('dispatch.get')
+      assert.equal(page.sessions.length, 1)
+      const [row] = page.sessions
+      assert.equal(row.sessionId, native)
+      assert.equal(row.key, 'claude:' + native)
+      assert.equal(row.orcaSessionId, orcaId)
+      assert.equal(row.liveKind, 'chat')
+      assert.equal(row.terminalId, null)
+      assert.equal(row.chatTabId, tabId)
+      assert.equal(row.title, '数据库会话标题')
+      assert.equal(row.currentContext, 45_000)
+      assert.ok(!JSON.stringify(page).includes('synthetic-private-record'))
+      assert.equal((await worker.request('session.sendCompact', { key: row.key })).ok, true)
+      assert.deepEqual(kernel.sentChats, [{ id: 'orca_session_id:' + orcaId, text: CLAUDE_COMPACT_INSTRUCTION }])
+      assert.equal(host.callsOf('terminal.sendText').length, 0)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    db.close()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('deep links focus active terminals and open verified Chat or historical workspaces without agent.resume', async () => {
   const activeId = 'active-deep-link'
-  const lookupId = 'lookup-deep-link'
-  const backgroundAgent = (sessionId: string, terminalId: string) => ({
-    agent: 'codex', terminalId, sessionId, title: null, state: 'done', stateStartedAt: 1
-  })
+  const nativeChat = 'native-chat'
+  const chatId = 'native-chat-orca'
   const { worker, host } = await createFixture({
     extraHistory: [
-      history(activeId), history(lookupId),
-      history('background', { running: false }),
-      history('resume', { running: false, workspaceId: 'f:\\PROJECT\\' }),
-      history('workspace-only', { running: false }),
-      history('unsupported', { running: false }),
+      history(activeId),
+      history(nativeChat),
+      history('history', { running: false, workspaceId: 'f:\\PROJECT\\' }),
       history('missing-workspace', { running: false, workspaceId: 'F:/missing' })
     ],
+    links: new Map([[nativeChat, chatLink(chatId, nativeChat)]]),
+    liveAgents: [liveChat(chatId, 'codex')],
     results: {
-      'agents.list': (params?: { workspaceId: string }) => ({
-        agents: params?.workspaceId === 'local'
-          ? [backgroundAgent(lookupId, 't-lookup'), backgroundAgent('background', 't-background')]
-          : [backgroundAgent(activeId, 't-active')]
-      }),
-      'terminal.list': { terminals: [{ id: 't-background' }], truncated: false },
       'terminal.focus': { focused: true },
       'workspace.open': { opened: true },
-      'agent.resume': ({ sessionId }: { sessionId: string }) => {
-        if (sessionId === 'unsupported') throw new Error('unsupported')
-        return { terminalId: 't-resumed', started: true }
-      }
+      'agent.resume': { terminalId: 'must-not-open', started: true }
     }
   })
   try {
-    const open = (id: string, mode?: DispatchConfig['deepLinkHistoryMode']) =>
-      worker.request('dispatch.openSession', { key: 'codex:' + id, ...(mode ? { mode } : {}) })
+    const open = (id: string) => worker.request('dispatch.openSession', { key: 'codex:' + id })
     assert.equal((await open(activeId)).mode, 'focused_terminal')
-    assert.equal((await open(lookupId)).mode, 'focused_terminal')
-    assert.equal((await open('background')).mode, 'focused_terminal')
-    assert.equal(host.callsOf('workspace.open').length, 0)
-    assert.equal((await open('resume')).mode, 'resumed_session')
-    assert.deepEqual(host.callsOf('agent.resume')[0], { workspaceId: 'local', agent: 'codex', sessionId: 'resume' })
-    assert.equal((await open('workspace-only', 'workspace_only')).mode, 'opened_workspace')
-    assert.equal(host.callsOf('agent.resume').length, 1)
-    assert.equal((await open('unsupported')).mode, 'opened_workspace')
+    assert.equal((await open(nativeChat)).mode, 'opened_workspace')
+    assert.equal((await worker.request('dispatch.openSession', { key: 'codex:history', mode: 'resume' })).mode, 'opened_workspace')
     assert.equal((await open('missing-workspace')).reason, 'no_workspace')
     assert.equal((await open('missing-row')).reason, 'not_found')
-    assert.deepEqual(host.callsOf('terminal.focus'), [
-      { terminalId: 't-active' }, { terminalId: 't-lookup' }, { terminalId: 't-background' }, { terminalId: 't-resumed' }
-    ])
-    assert.deepEqual(host.callsOf('workspace.open'), Array.from({ length: 3 }, () => ({ workspaceId: 'local' })))
+    assert.equal(host.callsOf('agent.resume').length, 0)
+    assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 't-' + activeId }])
+    assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'local' }, { workspaceId: 'local' }])
     assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Bot Chat opens its native tab, falls back for closed and failed opens, and never resumes a terminal', async () => {
+  const botFolder = { ...workspaces[0], id: 'folder:bot', path: 'F:/isolated-bot-folder' }
+  const active = 'orca-bot-active'
+  const closed = 'orca-bot-closed'
+  const failed = 'orca-bot-failed'
+  const bots = new Map([active, closed, failed].map(id => [id, {
+    botName: 'bot-alpha', title: 'Bot 会话', closed: id === closed, home: false,
+    workspacePath: botFolder.path, agent: 'claude'
+  }]))
+  const { worker, host, kernel } = await createFixture({
+    raw: [measured('bot-native', { agent: 'claude' })],
+    links: new Map([['bot-native', chatLink(active, 'bot-native', { workspaceId: botFolder.id })]]),
+    botChats: bots,
+    botChatsOpen: async id => ({ ok: id !== failed, detail: id === failed ? '对话已关闭' : '已聚焦' }),
+    results: {
+      'workspace.list': { workspaces: [...workspaces, botFolder], truncated: false },
+      'workspace.open': { opened: true },
+      'agent.resume': { terminalId: 'must-not-open', started: true }
+    }
+  })
+  try {
+    const open = (id: string) => worker.request('dispatch.openSession', { key: 'claude:' + id })
+    assert.equal((await open('bot-native')).mode, 'focused_chat')
+    assert.equal((await open(closed)).mode, 'opened_workspace')
+    assert.equal((await open(failed)).mode, 'opened_workspace')
+    assert.deepEqual(kernel.openedChats, [active, failed].map(id => ({ id, botName: 'bot-alpha' })))
+    assert.deepEqual(host.callsOf('workspace.open'), [active, closed, failed].map(() => ({ workspaceId: botFolder.id })))
+    assert.equal(host.callsOf('agent.resume').length, 0)
+    assert.equal(host.callsOf('terminal.focus').length, 0)
+    assert.equal((await worker.request('session.sendCompact', { key: 'claude:bot-native' })).ok, true)
+    assert.deepEqual(kernel.sentChats, [{ id: 'orca_session_id:' + active, text: CLAUDE_COMPACT_INSTRUCTION }])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Codex and Antigravity Chat open the workspace and return a clipboard action without sending text', async () => {
+  const ids = ['codex', 'antigravity'] as const
+  const { worker, host, kernel } = await createFixture({
+    raw: ids.map(agent => measured(agent + '-native', { agent, currentContext: 170_000 })),
+    links: new Map(ids.map(agent => [agent + '-native', chatLink(agent + '-orca', agent + '-native')])),
+    liveAgents: ids.map(agent => liveChat(agent + '-orca', agent)),
+    results: { 'workspace.open': { opened: true } }
+  })
+  try {
+    for (const agent of ids) {
+      const result = await worker.request('session.sendCompact', { key: agent + ':' + agent + '-native' })
+      assert.equal(result.ok, false)
+      assert.equal(result.action, 'copy_and_paste')
+      assert.equal(result.copyText, '/compact')
+      assert.equal(result.entry, undefined)
+    }
+    const event = { workspaceId: 'local', paneKey: 'opaque-codex', sessionId: 'codex-native', receivedAt: 1000 }
+    for (let repeat = 0; repeat < 2; repeat++) {
+      await worker.emit('agent.status.changed', { ...event, state: 'working' })
+      await worker.emit('agent.status.changed', { ...event, state: 'done' })
+    }
+    assert.equal(host.callsOf('workspace.open').length, 2)
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    assert.equal(kernel.sentChats.length, 0)
+    const { compactLogs } = await worker.request('guard.getState')
+    assert.equal(compactLogs.length, 1)
+    assert.equal(compactLogs[0].ok, false)
+    assert.equal(compactLogs[0].action, 'copy_and_paste')
+    assert.equal(host.callsOf('notifications.show').length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('compact uses a shared per-session lock for concurrent manual requests', async () => {
+  let unlock!: () => void
+  let started!: () => void
+  const sendStarted = new Promise<void>(resolve => { started = resolve })
+  const sendPending = new Promise<void>(resolve => { unlock = resolve })
+  const { worker, kernel } = await createFixture({
+    liveAgents: [liveChat('busy-claude', 'claude')],
+    onChatSend: async () => {
+      started()
+      await sendPending
+      return { ok: true, detail: '已提交' }
+    }
+  })
+  const send = () => worker.request('session.sendCompact', { key: 'claude:busy-claude' })
+  const first = send()
+  try {
+    await Promise.race([sendStarted, first.then(() => { throw new Error('Expected pending Chat delivery') })])
+    assert.equal((await send()).ok, false)
+    assert.equal(kernel.sentChats.length, 1)
+  } finally {
+    unlock()
+    assert.equal((await first).ok, true)
+    await worker.deactivate()
+  }
+})
+
+test('kernel throttles verified Bot discovery and builds focus and queued chat CLI arguments', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'omtc-bots-'))
+  const botFolder = join(home, '.orca', 'bots', 'bot-folder')
+  const calls: string[][] = []
+  let clock = 0
+  try {
+    await mkdir(botFolder, { recursive: true })
+    await writeFile(join(botFolder, 'bot.json'), JSON.stringify({ id: 'bot-id', name: 'test-bot' }))
+    const kernel = createKernelBridge({
+      botHome: home,
+      now: () => clock,
+      execJson: async (_command, args) => {
+        calls.push(args)
+        if (args[1] === 'list') return { result: { bots: [{ id: 'bot-id', name: 'test-bot' }] } }
+        if (args[1] === 'chats' && args[2] === '--bot') return { result: {
+          chats: [{ id: 'chat-id', title: 'active', closed: false, home: true }]
+        } }
+        return { result: {} }
+      }
+    })
+    const [chats, concurrent] = await Promise.all([kernel.listBotChats(), kernel.listBotChats()])
+    assert.equal(chats, concurrent)
+    assert.deepEqual(chats.get('chat-id'), {
+      botName: 'test-bot', title: 'active', closed: false, home: true, workspacePath: botFolder
+    })
+    clock = 59_999
+    await kernel.listBotChats()
+    assert.equal(calls.length, 2)
+    clock++
+    await kernel.listBotChats()
+    assert.equal(calls.length, 4)
+    assert.ok((await kernel.botChatsOpen('chat-id', 'test-bot')).ok)
+    assert.ok((await kernel.sendChatMessage('chat-id', CLAUDE_COMPACT_INSTRUCTION)).ok)
+    assert.deepEqual(calls[4], ['bot', 'chats', 'open', 'chat-id', '--bot', 'test-bot', '--focus', '--environment', 'local', '--json'])
+    assert.deepEqual(calls[5], ['agent', 'send', 'orca_session_id:chat-id', CLAUDE_COMPACT_INSTRUCTION, '--environment', 'local', '--json'])
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('Orca CLI failures retain their structured message from stdout or stderr', async () => {
+  for (const [stream, exitCode] of [['stdout', 0], ['stdout', 1], ['stderr', 1]]) {
+    const message = 'Compaction is unavailable for this provider.'
+    const script = `process.${stream}.write(JSON.stringify({ok:false,error:{message:${JSON.stringify(message)}}}));process.exitCode=${exitCode}`
+    let received
+    try {
+      await runOrcaJson(process.execPath, ['-e', script])
+    } catch (error) {
+      received = error instanceof Error ? error.message : error
+    }
+    assert.equal(received, message)
+  }
+})
+
+test('StageFence config compiles four stages and persists across new and old route exports', async () => {
+  const { worker, host } = await createFixture()
+  try {
+    const config = await worker.request('dispatch.config.get')
+    assert.deepEqual(config.stageFenceConfig, defaultStageFenceConfig)
+    const text = compileOrchestrationPrompt(config.routingRules, config.stageFenceConfig)
+    for (const term of ['①', '②', '③', '④', 'static_only', 'tsc --noEmit', 'node --check', 'git diff --check']) {
+      assert.ok(text.includes(term), term)
+    }
+    const adjusted = { ...config.stageFenceConfig, selfCheckBoundary: 'code_only' as const, customRule: '完成编码后交给下一棒。' }
+    const saved = await worker.request('dispatch.config.save', { config: { ...config, stageFenceConfig: adjusted } })
+    assert.deepEqual(saved.stageFenceConfig, adjusted)
+    const original = await worker.request('routes.export')
+    assert.deepEqual(original.stageFenceConfig, adjusted)
+    const legacy = await worker.request('routes.import', { json: { format: original.format, rules: original.rules } })
+    assert.equal(legacy.saved, true)
+    assert.deepEqual((await worker.request('dispatch.config.get')).stageFenceConfig, adjusted)
+
+    const updated = { ...adjusted, selfCheckBoundary: 'unit_15s' as const, playbookEnabled: false }
+    const imported = await worker.request('routes.import', { json: { ...original, stageFenceConfig: updated } })
+    assert.deepEqual(imported.stageFenceConfig, updated)
+    assert.deepEqual(host.data().storage.stageFenceConfig, updated)
+    const launch = await worker.hooks.fire('agent.prompt.before', {
+      agent: 'codex', terminalId: 't-fence', inputKind: 'launch', prompt: '做本棒工作'
+    })
+    assert.ok(launch.kind === 'continue' && launch.event.prompt.includes('15 秒'))
+    assert.ok(launch.kind === 'continue' && launch.event.prompt.includes(updated.customRule))
+    assert.ok(launch.kind === 'continue' && !launch.event.prompt.includes('四棒拆单'))
   } finally {
     await worker.deactivate()
   }

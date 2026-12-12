@@ -13,7 +13,8 @@
           <div class="brand">
             <span class="brand-dot" id="scan-dot"></span>
             <span class="brand-title">orca My Token Cary</span>
-            <span class="brand-ver" aria-label="Omcz v0.3">v0.3</span>
+            <span class="brand-pill" aria-label="Omcz">Omcz</span>
+            <span class="brand-ver" aria-label="v0.3.0">v0.3.0</span>
           </div>
           <div class="topbar-actions">
             <span class="pill pill-muted" id="top-summary-badge">载入中…</span>
@@ -31,6 +32,7 @@
           </button>
           <button type="button" class="tab-btn" role="tab" data-tab="routing" aria-selected="false">
             <span>🧭 编排模型路由</span>
+            <span class="tab-badge hidden" id="routing-unmatched-tab-badge">0</span>
           </button>
           <button type="button" class="tab-btn" role="tab" data-tab="guard" aria-selected="false">
             <span>⚡ 自动压缩守卫</span>
@@ -39,10 +41,30 @@
         </nav>
       </header>
 
+      <!-- Agent Routes Detected Banner (visible across all tabs) -->
+      <div id="agent-routes-banner" class="agent-banner hidden" role="region" aria-label="Agent 路由更新提示">
+        <div class="agent-banner-main">
+          <span class="agent-banner-title">🤖 检测到 Agent 已更新编排路由方案</span>
+          <span class="agent-banner-meta muted-text" id="agent-banner-meta"></span>
+        </div>
+        <div class="agent-banner-actions">
+          <button type="button" class="btn btn-primary btn-xs" id="btn-apply-detected-routes">立即载入并校验</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-dismiss-detected-routes">忽略本次</button>
+        </div>
+      </div>
+
       <main class="main-scroll">
         <!-- Tab 1: 内容占用剖析 -->
         <section id="tab-anatomy" class="tab-panel active">
           <div id="global-overview" class="card overview-card"></div>
+
+          <div class="deeplink-pref-bar">
+            <span class="pref-label">🔗 历史会话深链</span>
+            <div class="segmented-ctrl" role="group" aria-label="历史会话打开方式">
+              <button type="button" class="seg-btn active" data-deeplink-mode="resume">直接恢复历史会话</button>
+              <button type="button" class="seg-btn" data-deeplink-mode="workspace_only">仅打开所属工作区</button>
+            </div>
+          </div>
 
           <div class="filter-bar">
             <div class="search-wrap">
@@ -69,7 +91,7 @@
             <div class="switch-row">
               <div class="switch-text">
                 <div class="card-title">编排 Hook 运行时注入</div>
-                <div class="muted-text">命中 orchestration 分派时，纯内存同步注入路由矩阵（&lt;1ms）</div>
+                <div class="muted-text">命中 orchestration 分派时，纯内存同步注入多级路由矩阵（&lt;1ms）</div>
               </div>
               <label class="toggle">
                 <input type="checkbox" id="cfg-enable-injection" />
@@ -79,19 +101,108 @@
             <div class="divider"></div>
             <div class="kernel-sync-row">
               <div class="kernel-sync-info">
-                <span class="sync-status" id="kernel-sync-label">正在同步 Orca 内核模型…</span>
+                <div class="kernel-sync-head">
+                  <span class="pill pill-muted" id="kernel-source-badge">读取中</span>
+                  <span class="sync-status" id="kernel-sync-label">正在同步 Orca 内核模型…</span>
+                </div>
                 <span class="sync-sub muted-text" id="kernel-sync-meta"></span>
               </div>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-sync-kernel">
-                <span class="btn-spin-icon">🔄</span>
-                <span>同步内核模型</span>
+                <span class="btn-spin-icon" id="kernel-sync-icon">⚡</span>
+                <span id="kernel-sync-btn-text">同步内核模型</span>
               </button>
             </div>
           </div>
 
-          <div class="section-header">
-            <span class="section-title">任务类型 → 客户端 / 模型 / 思考强度矩阵</span>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-add-rule">➕ 新增路由</button>
+          <div class="routing-toolbar-card">
+            <div class="section-header">
+              <div class="section-title-group">
+                <span class="section-title">主路由 + 多级备选矩阵</span>
+                <span class="pill pill-danger hidden" id="routing-unmatched-summary">⚠ 0 项未匹配</span>
+              </div>
+            </div>
+            <div class="routing-toolbar">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-add-rule">+ 新增路由</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-export-routes">📤 导出路由</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-import-routes">📥 导入路由</button>
+              <button type="button" class="btn btn-accent-soft btn-xs" id="btn-agent-analysis">🤖 调用 Agent 分析</button>
+            </div>
+          </div>
+
+          <!-- Export Drawer (user-gesture safe synchronous saveAs) -->
+          <div id="export-drawer" class="card tool-drawer hidden">
+            <div class="drawer-head-bar">
+              <span class="card-title">📤 导出可迁移路由（自动去除模型路由组前缀）</span>
+              <button type="button" class="rule-del-btn" data-close-drawer="export" title="关闭">✕</button>
+            </div>
+            <div class="muted-text">已生成 <span class="mono">omcz-routes.v1</span> 格式 JSON，可直接跨机导入并自动按本机模型目录匹配。</div>
+            <pre id="export-json-preview" class="code-preview drawer-code-box"></pre>
+            <div class="drawer-action-row">
+              <button type="button" class="btn btn-primary btn-xs" id="btn-export-save">💾 保存 JSON 文件</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-export-copy">📋 复制 JSON</button>
+            </div>
+          </div>
+
+          <!-- Import Drawer -->
+          <div id="import-drawer" class="card tool-drawer hidden">
+            <div class="drawer-head-bar">
+              <span class="card-title">📥 导入路由方案（三层智能匹配 + 未匹配标红空选）</span>
+              <button type="button" class="rule-del-btn" data-close-drawer="import" title="关闭">✕</button>
+            </div>
+            <div class="drawer-action-row">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-import-file">📁 选择 JSON 文件导入</button>
+              <input type="file" id="import-file-input" class="hidden" accept=".json,application/json" />
+              <span class="muted-text">支持 <span class="mono">omcz-routes.v1</span>、routes 对象或规则数组</span>
+            </div>
+            <div class="field">
+              <label class="field-label" for="import-json-input">📝 粘贴 JSON 导入</label>
+              <textarea id="import-json-input" class="textarea mono" rows="5" placeholder='{"format":"omcz-routes.v1","rules":[...]}'></textarea>
+            </div>
+            <div class="drawer-action-row">
+              <button type="button" class="btn btn-primary btn-xs" id="btn-import-paste">导入并校验匹配</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-close-drawer="import">取消</button>
+            </div>
+          </div>
+
+          <!-- Agent Analysis Loop Drawer -->
+          <div id="analysis-drawer" class="card tool-drawer hidden">
+            <div class="drawer-head-bar">
+              <span class="card-title">🤖 Agent 深度分析闭环</span>
+              <button type="button" class="rule-del-btn" data-close-drawer="analysis" title="关闭">✕</button>
+            </div>
+            <div class="analysis-status-box" id="analysis-status-text">正在生成本机历史会话聚合摘要与分析提示词…</div>
+
+            <div class="analysis-paths">
+              <div class="path-row">
+                <span class="path-k">数据摘要路径</span>
+                <code class="path-v mono" id="analysis-digest-path">~/.orca/omcz-session-digest.json</code>
+              </div>
+              <div class="path-row">
+                <span class="path-k">Agent 写回目标</span>
+                <code class="path-v mono" id="analysis-target-path">~/.orca/omcz-agent-routes.json</code>
+              </div>
+            </div>
+
+            <div class="drawer-action-row">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-analysis-prompt">📋 再次复制提示词</button>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-load-agent-routes">🔄 立即从 ~/.orca/omcz-agent-routes.json 载入</button>
+            </div>
+
+            <div class="ingest-mode-row">
+              <span class="pref-label">写回监听模式</span>
+              <div class="segmented-ctrl" role="group" aria-label="Agent 路由文件载入方式">
+                <button type="button" class="seg-btn active" data-ingest-mode="auto">监听到文件更新自动载入</button>
+                <button type="button" class="seg-btn" data-ingest-mode="confirm">顶部提示条确认后载入</button>
+              </div>
+            </div>
+
+            <details class="nested-details">
+              <summary class="nested-summary">
+                <span>展开查看完整分析提示词原文</span>
+                <span class="chevron">▾</span>
+              </summary>
+              <pre id="analysis-prompt-preview" class="code-preview drawer-code-box"></pre>
+            </details>
           </div>
 
           <div id="routing-list" class="routing-list"></div>
@@ -108,7 +219,7 @@
 
           <details class="card collapsible-card">
             <summary class="collapsible-summary">
-              <span>👁️ 实时预览生成的编排注入文本</span>
+              <span>👁️ 运行时热注入效果预览</span>
               <span class="chevron">▾</span>
             </summary>
             <div class="collapsible-body">
@@ -174,6 +285,12 @@
             <span class="pill pill-muted" id="online-count-badge">0 在线</span>
           </div>
           <div id="online-waterline-list" class="waterline-list"></div>
+
+          <div class="section-header">
+            <span class="section-title">高水位 / 超限历史会话</span>
+            <span class="pill pill-muted" id="history-waterline-badge">0 条</span>
+          </div>
+          <div id="history-waterline-list" class="waterline-list"></div>
 
           <div class="section-header">
             <span class="section-title">最近自动 / 手动 /compact 触发记录</span>

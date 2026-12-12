@@ -55,6 +55,7 @@ const state = {
   activeTab: 'anatomy',
   query: { search: '', depthTier: '', taskCategory: '', dominantOccupancy: '', page: 0 },
   ledger: null,
+  overviewPool: [],
   config: null,
   draftConfig: null,
   routingDirty: false,
@@ -62,7 +63,15 @@ const state = {
   guard: null,
   expandedKey: null,
   sendingCompactKey: null,
-  syncingKernel: false
+  syncingKernel: false,
+  activeDrawer: null, // 'export' | 'import' | 'analysis' | null
+  cachedExportJson: '',
+  exportLoading: false,
+  analysisLoading: false,
+  analysisResult: null,
+  pendingAgentRoutes: null,
+  lastRoutesNoticeSig: '',
+  lastRoutesNoticeAt: 0
 }
 
 let toastTimer = null
@@ -117,27 +126,102 @@ function showToast(msg, tone = 'ok') {
   el.textContent = msg
   el.className = `toast ${tone}`
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 2600)
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3000)
+}
+
+async function copyTextToClipboard(text) {
+  const payload = String(text ?? '')
+  if (!payload) return { ok: false, method: 'none' }
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(payload)
+      return { ok: true, method: 'clipboard' }
+    } catch {
+      // Fall through to hidden textarea execCommand fallback
+    }
+  }
+  const ta = document.createElement('textarea')
+  ta.value = payload
+  ta.setAttribute('readonly', '')
+  ta.style.position = 'fixed'
+  ta.style.left = '-9999px'
+  ta.style.top = '0'
+  ta.style.opacity = '0'
+  document.body.appendChild(ta)
+  ta.focus()
+  ta.select()
+  let copied = false
+  try {
+    copied = document.execCommand('copy')
+  } catch {
+    copied = false
+  } finally {
+    ta.remove()
+  }
+  return { ok: copied, method: copied ? 'execCommand' : 'none' }
+}
+
+function ensureTargetShape(target) {
+  if (!target || typeof target !== 'object') return { agent: '', model: '', effort: '' }
+  return {
+    agent: typeof target.agent === 'string' ? target.agent : '',
+    model: typeof target.model === 'string' ? target.model : '',
+    effort: typeof target.effort === 'string' ? target.effort : '',
+    ...(typeof target.unmatchedAgent === 'string' ? { unmatchedAgent: target.unmatchedAgent } : {}),
+    ...(typeof target.unmatchedModel === 'string' ? { unmatchedModel: target.unmatchedModel } : {})
+  }
+}
+
+function isAgentUnmatched(target) {
+  if (!target) return true
+  return !String(target.agent || '').trim() || Boolean(target.unmatchedAgent)
+}
+
+function isModelUnmatched(target) {
+  if (!target) return true
+  return !String(target.model || '').trim() || Boolean(target.unmatchedModel)
+}
+
+function isTargetUnmatched(target) {
+  return isAgentUnmatched(target) || isModelUnmatched(target)
+}
+
+function isRuleUnmatched(rule) {
+  if (!rule) return false
+  if (isTargetUnmatched(rule.primary)) return true
+  return (rule.fallbacks || []).some(isTargetUnmatched)
+}
+
+function countUnmatchedTargets(rules) {
+  let count = 0
+  for (const rule of rules || []) {
+    if (isTargetUnmatched(rule.primary)) count += 1
+    for (const fb of rule.fallbacks || []) {
+      if (isTargetUnmatched(fb)) count += 1
+    }
+  }
+  return count
 }
 
 function compilePreview(cfg) {
   if (!cfg) return ''
-  const valid = target => target.agent.trim() && target.model.trim()
-  const args = target => '--agent ' + target.agent.trim() + ' --model ' + target.model.trim() +
-    (target.effort.trim() ? ' --effort ' + target.effort.trim() : '')
-  const active = cfg.routingRules.filter(r => r.enabled === true && r.taskName.trim() && valid(r.primary))
+  const valid = (target) => target && target.agent.trim() && target.model.trim()
+  const args = (target) =>
+    '--agent ' + target.agent.trim() + ' --model ' + target.model.trim() +
+    (target.effort && target.effort.trim() ? ' --effort ' + target.effort.trim() : '')
+  const active = (cfg.routingRules || []).filter(r => r.enabled === true && r.taskName.trim() && valid(r.primary))
   const notes = (cfg.extraOrchestrationNotes || '').trim()
-  if (!active.length && !notes) return '（未启用任何路由规则，将跳过编排注入）'
+  if (!active.length && !notes) return '（未启用任何有效路由规则，将跳过编排注入）'
   const lines = ['【Orca 编排模型路由矩阵】']
   if (active.length) {
-    lines.push('请严格按以下任务类型路由分派子 Worker：')
+    lines.push('请严格按以下任务类型路由分派子 Worker，主路由不可用时按次级路由顺序尝试：')
     for (const r of active) {
-      const desc = r.taskDesc.trim() ? '?' + r.taskDesc.trim() + '?' : ''
+      const desc = r.taskDesc && r.taskDesc.trim() ? '（' + r.taskDesc.trim() + '）' : ''
       const icon = r.icon?.trim() ? r.icon.trim() + ' ' : ''
       lines.push('- ' + icon + r.taskName.trim() + desc)
-      lines.push('  ???: ' + args(r.primary))
-      r.fallbacks.filter(valid).forEach((target, index) => {
-        lines.push('  ???????' + (index + 1) + '?: ' + args(target))
+      lines.push('  主路由: ' + args(r.primary))
+      ;(r.fallbacks || []).filter(valid).forEach((target, index) => {
+        lines.push('  次级路由（备选' + (index + 1) + '）: ' + args(target))
       })
     }
   }
@@ -162,11 +246,23 @@ function initFilterOptions() {
     .map(k => `<option value="${k}">${OCC_META[k].icon} ${esc(OCC_META[k].short)}</option>`).join('')
 }
 
+function renderSessionLinkHtml(key, title, opts = {}) {
+  const smCls = opts.sm ? 'sm' : ''
+  const label = title || key || '未命名会话'
+  return `
+    <button type="button" class="session-link ${smCls}" data-open-session="${esc(key)}" title="点击在 Orca 打开此会话">
+      <span class="session-link-text">${esc(label)}</span>
+      <span class="session-link-icon" aria-hidden="true">↗</span>
+    </button>
+  `
+}
+
 function renderTopHeader() {
   const dot = $('#scan-dot')
   const refreshBtn = $('#btn-refresh')
   const badge = $('#top-summary-badge')
   const guardBadge = $('#guard-alert-count')
+  const unmatchedTabBadge = $('#routing-unmatched-tab-badge')
   const scanning = Boolean(state.ledger?.scanning || state.guard?.scanning)
 
   dot.classList.toggle('scanning', scanning)
@@ -182,6 +278,45 @@ function renderTopHeader() {
       guardBadge.classList.add('hidden')
     }
   }
+
+  const unmatched = countUnmatchedTargets(state.draftConfig?.routingRules || state.config?.routingRules || [])
+  if (unmatched > 0) {
+    unmatchedTabBadge.textContent = String(unmatched)
+    unmatchedTabBadge.classList.remove('hidden')
+  } else {
+    unmatchedTabBadge.classList.add('hidden')
+  }
+}
+
+function renderDeepLinkPref() {
+  const mode = state.draftConfig?.deepLinkHistoryMode || state.config?.deepLinkHistoryMode || 'resume'
+  document.querySelectorAll('[data-deeplink-mode]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.deeplinkMode === mode)
+  })
+}
+
+function renderIngestModePref() {
+  const mode = state.draftConfig?.agentRoutesIngestMode || state.config?.agentRoutesIngestMode || 'auto'
+  document.querySelectorAll('[data-ingest-mode]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.ingestMode === mode)
+  })
+}
+
+function renderAgentRoutesBanner() {
+  const banner = $('#agent-routes-banner')
+  const meta = $('#agent-banner-meta')
+  const pending = state.pendingAgentRoutes
+  if (!pending || !pending.found) {
+    banner.classList.add('hidden')
+    return
+  }
+  const ruleCount = Array.isArray(pending.rules) ? pending.rules.length : 0
+  const matched = pending.matchedTargets ?? 0
+  const unmatched = pending.unmatchedTargets ?? 0
+  meta.textContent = unmatched > 0
+    ? `${ruleCount} 条规则 · 可自动匹配 ${matched} 项 · ⚠ ${unmatched} 项待补全`
+    : `${ruleCount} 条规则 · ${matched} 项全部匹配本机模型`
+  banner.classList.remove('hidden')
 }
 
 function renderOccBarHtml(items, small = false) {
@@ -194,6 +329,18 @@ function renderOccBarHtml(items, small = false) {
     return `<div class="occ-seg" style="width:${i.share}%;background:${meta.color}" title="${esc(meta.icon + ' ' + meta.label + ' · ' + i.share + '% (' + fmtTokens(i.tokens) + ')')}"></div>`
   }).join('')
   return `<div class="occ-bar ${small ? 'sm' : ''}">${segs}</div>`
+}
+
+function getOverviewFocusSessions() {
+  const source = state.overviewPool.length ? state.overviewPool : (state.ledger?.sessions || [])
+  return [...source]
+    .filter(r => r.refetchMultiplier > 0 || r.totalTokens > 0 || r.needsCompact)
+    .sort((a, b) =>
+      (b.needsCompact ? 1 : 0) - (a.needsCompact ? 1 : 0) ||
+      (b.refetchMultiplier || 0) - (a.refetchMultiplier || 0) ||
+      (b.totalTokens || 0) - (a.totalTokens || 0)
+    )
+    .slice(0, 3)
 }
 
 function renderOverview() {
@@ -218,6 +365,36 @@ function renderOverview() {
       </button>
     `
   }).join('')
+
+  const focusRows = getOverviewFocusSessions()
+  const focusHtml = focusRows.length
+    ? `
+      <div class="overview-top-list">
+        <div class="overview-top-head">
+          <span>🔥 Top 高占 / 高重刷会话（点击直达）</span>
+          <span class="mono">重刷 · 总量</span>
+        </div>
+        ${focusRows.map(row => {
+          const liveCls = row.running ? (row.liveState || 'done') : ''
+          const domMeta = OCC_META[row.dominantOccupancy] || OCC_META.prompt_system
+          const multText = row.refetchMultiplier > 0 ? `×${row.refetchMultiplier.toFixed(1)}` : '—'
+          return `
+            <div class="overview-top-row">
+              <div class="overview-top-left">
+                <span class="live-dot ${liveCls}" title="${row.running ? '在线会话' : '历史会话'}"></span>
+                ${renderSessionLinkHtml(row.key, row.title, { sm: true })}
+              </div>
+              <div class="overview-top-metrics">
+                <span title="${esc(domMeta.label)}">${domMeta.icon}</span>
+                <span class="${row.refetchMultiplier >= 12 ? 'metric-v hot' : row.refetchMultiplier >= 6 ? 'metric-v warm' : ''}">${multText}</span>
+                <span>${fmtTokens(row.totalTokens)}</span>
+              </div>
+            </div>
+          `
+        }).join('')}
+      </div>
+    `
+    : ''
 
   el.innerHTML = `
     <div class="kpi-grid">
@@ -246,6 +423,7 @@ function renderOverview() {
       ${renderOccBarHtml(s.globalOccupancy, false)}
       <div class="occ-legend">${legendHtml}</div>
     </div>
+    ${focusHtml}
   `
 }
 
@@ -298,8 +476,28 @@ function renderSessionDrawer(row) {
     ? `<button type="button" class="btn btn-danger-soft btn-xs" data-send-compact="${esc(row.key)}" ${isSending ? 'disabled' : ''}>${isSending ? '发送中…' : '⚡ 立即发送 /compact'}</button>`
     : `<span class="muted-text">离线历史会话</span>`
 
+  const quickOpenBtns = !row.running
+    ? `
+      <div class="drawer-quick-links">
+        <button type="button" class="btn btn-ghost btn-xs" data-open-session="${esc(row.key)}" data-open-mode="workspace_only" title="仅打开此历史会话所属工作区">仅开工作区</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}" data-open-mode="resume" title="在所属工作区恢复该历史会话终端">恢复终端</button>
+      </div>
+    `
+    : `
+      <div class="drawer-quick-links">
+        <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}" title="切换到运行中会话终端">定位终端 ↗</button>
+      </div>
+    `
+
   return `
     <div class="session-drawer">
+      <div class="drawer-title-bar">
+        <div class="session-title-wrap">
+          <span aria-hidden="true">🔗</span>
+          ${renderSessionLinkHtml(row.key, row.title, { sm: true })}
+        </div>
+        ${quickOpenBtns}
+      </div>
       <div>
         <div class="drawer-section-title">7 类内容占用精确剖析</div>
         <div class="breakdown-grid">${breakdownHtml}</div>
@@ -352,7 +550,7 @@ function renderSessions() {
           <div class="session-head">
             <div class="session-title-wrap">
               <span class="live-dot ${liveCls}" title="${row.running ? '在线会话' : '历史会话'}"></span>
-              <span class="session-title" title="${esc(row.title)}">${esc(row.title)}</span>
+              ${renderSessionLinkHtml(row.key, row.title)}
             </div>
             <span class="session-time">${fmtRelTime(row.updatedAt)}</span>
           </div>
@@ -409,107 +607,309 @@ function getCatalogAgents() {
 }
 
 function findAgentInCatalog(agentId) {
+  if (!agentId) return null
   return getCatalogAgents().find(a => a.id === agentId) || null
 }
 
 function findModelInCatalog(agentId, modelId) {
+  if (!agentId || !modelId) return null
   const agent = findAgentInCatalog(agentId)
   if (!agent) return null
   return agent.models.find(m => m.id === modelId) || null
 }
 
 function renderKernelStatus() {
+  const sourceBadge = $('#kernel-source-badge')
   const label = $('#kernel-sync-label')
   const meta = $('#kernel-sync-meta')
   const btn = $('#btn-sync-kernel')
+  const icon = $('#kernel-sync-icon')
+  const btnText = $('#kernel-sync-btn-text')
+
   btn.classList.toggle('syncing', state.syncingKernel)
   btn.disabled = state.syncingKernel
+  icon.textContent = state.syncingKernel ? '🔄' : '⚡'
+  btnText.textContent = state.syncingKernel ? '同步中…' : '同步内核模型'
 
   if (!state.catalog) {
+    sourceBadge.className = 'pill pill-muted'
+    sourceBadge.textContent = '读取中'
     label.textContent = '正在同步 Orca 内核模型…'
     meta.textContent = ''
     return
   }
+
   const agents = state.catalog.agents || []
   const modelCount = agents.reduce((sum, a) => sum + (a.models?.length || 0), 0)
-  const sourceLabel = state.catalog.source === 'live' ? '内核实时' : state.catalog.source === 'cache' ? '本地缓存' : '默认回退'
-  label.textContent = `已同步 ${agents.length} 个客户端 · ${modelCount} 个模型`
-  meta.textContent = `${sourceLabel}${state.catalog.syncedAt ? ' · ' + fmtClock(state.catalog.syncedAt) : ''}${state.catalog.error ? ' · ' + state.catalog.error : ''}`
+  if (state.catalog.source === 'live') {
+    sourceBadge.className = 'pill pill-ok'
+    sourceBadge.textContent = '实时 CLI 校准'
+  } else if (state.catalog.source === 'cache') {
+    sourceBadge.className = 'pill pill-info'
+    sourceBadge.textContent = '本地直读缓存'
+  } else {
+    sourceBadge.className = 'pill pill-warning'
+    sourceBadge.textContent = '默认回退'
+  }
+  label.textContent = `${agents.length} 客户端 · ${modelCount} 模型`
+  meta.textContent = `${state.catalog.syncedAt ? '更新于 ' + fmtClock(state.catalog.syncedAt) : '待校准'}${state.catalog.error ? ' · ' + state.catalog.error : ''}`
+}
+
+function buildTargetSelectData(rawTarget) {
+  const target = ensureTargetShape(rawTarget)
+  const agents = getCatalogAgents()
+  const agentUnmatched = isAgentUnmatched(target)
+  const modelUnmatched = isModelUnmatched(target)
+
+  const matchedAgent = agentUnmatched ? null : findAgentInCatalog(target.agent)
+  const agentOptions = agentUnmatched
+    ? [
+        `<option value="" selected>未匹配客户端: ${esc(target.unmatchedAgent || '未指定')}（请手动选择）</option>`,
+        ...agents.map(a => `<option value="${esc(a.id)}">${esc(a.name)}${a.default ? ' ★' : ''}</option>`)
+      ].join('')
+    : [
+        ...agents.map(a => `<option value="${esc(a.id)}" ${a.id === target.agent ? 'selected' : ''}>${esc(a.name)}${a.default ? ' ★' : ''}</option>`),
+        ...(!matchedAgent && target.agent ? [`<option value="${esc(target.agent)}" selected>${esc(target.agent)} (自定义)</option>`] : [])
+      ].join('')
+
+  const models = matchedAgent?.models || []
+  const matchedModel = modelUnmatched ? null : models.find(m => m.id === target.model)
+  const modelOptions = modelUnmatched
+    ? [
+        `<option value="" selected>未匹配模型: ${esc(target.unmatchedModel || '空')}（请手动选择）</option>`,
+        ...models.map(m => `<option value="${esc(m.id)}">${esc(m.label)}${m.isDefault ? ' ★' : ''}</option>`)
+      ].join('')
+    : [
+        ...models.map(m => `<option value="${esc(m.id)}" ${m.id === target.model ? 'selected' : ''}>${esc(m.label)}${m.isDefault ? ' ★' : ''}</option>`),
+        ...(!matchedModel && target.model ? [`<option value="${esc(target.model)}" selected>${esc(target.model)}</option>`] : [])
+      ].join('')
+
+  const efforts = matchedModel?.efforts || []
+  const hasCustomEffort = target.effort && !efforts.some(e => e.value === target.effort)
+  const effortOptions = [
+    `<option value="" ${!target.effort ? 'selected' : ''}>默认</option>`,
+    ...efforts.map(e => `<option value="${esc(e.value)}" ${e.value === target.effort ? 'selected' : ''}>${esc(e.label)}</option>`),
+    ...(hasCustomEffort ? [`<option value="${esc(target.effort)}" selected>${esc(target.effort)}</option>`] : [])
+  ].join('')
+
+  const effortDisabled = modelUnmatched || (efforts.length === 0 && !target.effort)
+  const modelHintText = modelUnmatched
+    ? `⚠ 未匹配模型: ${target.unmatchedModel || '空'}（请手动选择）`
+    : (target.model || '未选择模型')
+
+  return {
+    agentUnmatched,
+    modelUnmatched,
+    agentOptions,
+    modelOptions,
+    effortOptions,
+    effortDisabled,
+    modelHintText
+  }
+}
+
+function renderTargetRowHtml(target, ruleIdx, slot, fallbackIdx = -1) {
+  const d = buildTargetSelectData(target)
+  const isFallback = slot === 'fallback'
+  const targetUnmatched = d.agentUnmatched || d.modelUnmatched
+  const slotAttrs = isFallback
+    ? `data-target-slot="fallback" data-fallback-idx="${fallbackIdx}"`
+    : `data-target-slot="primary"`
+
+  const headerRight = isFallback
+    ? `<button type="button" class="rule-del-btn" data-del-fallback="${ruleIdx}:${fallbackIdx}" title="移除该次级备选">×</button>`
+    : `<button type="button" class="btn btn-ghost btn-xs" data-add-fallback="${ruleIdx}" title="新增一条次级备选路由">+ 备选</button>`
+
+  return `
+    <div class="route-target-block ${isFallback ? 'is-fallback' : ''} ${targetUnmatched ? 'has-unmatched-target' : ''}" ${slotAttrs}>
+      <div class="route-target-head">
+        <span class="route-slot-tag ${isFallback ? 'fallback' : ''}">${isFallback ? `次级·备选 ${fallbackIdx + 1}` : '主路由'}</span>
+        ${headerRight}
+      </div>
+      <div class="rule-selectors">
+        <div class="sel-group">
+          <span class="sel-label">客户端</span>
+          <select class="select ${d.agentUnmatched ? 'is-unmatched' : ''}" data-target-field="agent" aria-label="客户端">${d.agentOptions}</select>
+        </div>
+        <div class="sel-group rule-sel-model">
+          <span class="sel-label">模型</span>
+          <select class="select ${d.modelUnmatched ? 'is-unmatched' : ''}" data-target-field="model" aria-label="模型">${d.modelOptions}</select>
+          <div class="model-id-hint ${d.modelUnmatched ? 'unmatched' : ''}" title="${esc(d.modelHintText)}">${esc(d.modelHintText)}</div>
+        </div>
+        <div class="sel-group">
+          <span class="sel-label">思考强度</span>
+          <select class="select" data-target-field="effort" aria-label="思考强度" ${d.effortDisabled ? 'disabled' : ''}>${d.effortOptions}</select>
+        </div>
+      </div>
+    </div>
+  `
+}
+
+function updateUnmatchedIndicators() {
+  const rules = state.draftConfig?.routingRules || []
+  const count = countUnmatchedTargets(rules)
+  const summaryPill = $('#routing-unmatched-summary')
+  if (count > 0) {
+    summaryPill.textContent = `⚠ ${count} 项未匹配`
+    summaryPill.classList.remove('hidden')
+  } else {
+    summaryPill.classList.add('hidden')
+  }
+  renderTopHeader()
+}
+
+function refreshRoutingSelectsInPlace() {
+  const cfg = state.draftConfig
+  const list = $('#routing-list')
+  if (!cfg || !list) return
+  const cards = list.querySelectorAll('.rule-card[data-rule-idx]')
+  if (cards.length !== (cfg.routingRules || []).length) {
+    renderRoutingTab()
+    return
+  }
+  cards.forEach(card => {
+    const idx = Number(card.dataset.ruleIdx)
+    const rule = cfg.routingRules[idx]
+    if (!rule) return
+    const blocks = card.querySelectorAll('.route-target-block')
+    blocks.forEach(block => {
+      const slot = block.dataset.targetSlot
+      const fIdx = Number(block.dataset.fallbackIdx)
+      const target = slot === 'fallback' ? rule.fallbacks?.[fIdx] : rule.primary
+      if (!target) return
+      const d = buildTargetSelectData(target)
+      const agentSel = block.querySelector('select[data-target-field="agent"]')
+      const modelSel = block.querySelector('select[data-target-field="model"]')
+      const effortSel = block.querySelector('select[data-target-field="effort"]')
+      const hint = block.querySelector('.model-id-hint')
+
+      if (agentSel && document.activeElement !== agentSel) {
+        agentSel.innerHTML = d.agentOptions
+        agentSel.classList.toggle('is-unmatched', d.agentUnmatched)
+        if (d.agentUnmatched) agentSel.value = ''
+      }
+      if (modelSel && document.activeElement !== modelSel) {
+        modelSel.innerHTML = d.modelOptions
+        modelSel.classList.toggle('is-unmatched', d.modelUnmatched)
+        if (d.modelUnmatched) modelSel.value = ''
+      }
+      if (effortSel && document.activeElement !== effortSel) {
+        effortSel.innerHTML = d.effortOptions
+        effortSel.disabled = d.effortDisabled
+      }
+      if (hint) {
+        hint.textContent = d.modelHintText
+        hint.title = d.modelHintText
+        hint.classList.toggle('unmatched', d.modelUnmatched)
+      }
+    })
+  })
+}
+
+function renderDrawers() {
+  $('#export-drawer').classList.toggle('hidden', state.activeDrawer !== 'export')
+  $('#import-drawer').classList.toggle('hidden', state.activeDrawer !== 'import')
+  $('#analysis-drawer').classList.toggle('hidden', state.activeDrawer !== 'analysis')
+
+  if (state.activeDrawer === 'export') {
+    const pre = $('#export-json-preview')
+    const saveBtn = $('#btn-export-save')
+    const copyBtn = $('#btn-export-copy')
+    if (state.exportLoading) {
+      pre.textContent = '正在导出并剥离模型路由组前缀…'
+      saveBtn.disabled = true
+      copyBtn.disabled = true
+    } else {
+      pre.textContent = state.cachedExportJson || '（暂无可导出的路由数据）'
+      saveBtn.disabled = !state.cachedExportJson
+      copyBtn.disabled = !state.cachedExportJson
+    }
+  }
+
+  if (state.activeDrawer === 'analysis') {
+    const statusBox = $('#analysis-status-text')
+    const digestEl = $('#analysis-digest-path')
+    const targetEl = $('#analysis-target-path')
+    const promptPre = $('#analysis-prompt-preview')
+    const copyBtn = $('#btn-copy-analysis-prompt')
+
+    if (state.analysisLoading) {
+      statusBox.className = 'analysis-status-box warn'
+      statusBox.textContent = '正在汇总本机历史会话并生成深度分析提示词…'
+      promptPre.textContent = '生成中…'
+      copyBtn.disabled = true
+    } else if (state.analysisResult) {
+      const r = state.analysisResult
+      statusBox.className = r.copied ? 'analysis-status-box' : 'analysis-status-box warn'
+      statusBox.textContent = r.copied
+        ? `✓ 提示词已生成并复制到剪贴板（基于 ${r.sessionCount} 场会话），直接粘贴给任意 Agent 运行即可`
+        : `⚠ 提示词已生成（基于 ${r.sessionCount} 场会话），请点击下方按钮手动复制`
+      digestEl.textContent = r.digestPath || '~/.orca/omcz-session-digest.json'
+      digestEl.title = digestEl.textContent
+      targetEl.textContent = r.routesTargetPath || '~/.orca/omcz-agent-routes.json'
+      targetEl.title = targetEl.textContent
+      promptPre.textContent = r.prompt || ''
+      copyBtn.disabled = !r.prompt
+    }
+    renderIngestModePref()
+  }
 }
 
 function renderRoutingTab() {
   renderKernelStatus()
+  renderDrawers()
+  renderIngestModePref()
   const cfg = state.draftConfig
   if (!cfg) return
 
   $('#cfg-enable-injection').checked = Boolean(cfg.enablePromptInjection)
-  $('#cfg-extra-notes').value = cfg.extraOrchestrationNotes || ''
+  if (document.activeElement !== $('#cfg-extra-notes')) {
+    $('#cfg-extra-notes').value = cfg.extraOrchestrationNotes || ''
+  }
   $('#routing-preview').textContent = compilePreview(cfg)
   $('#routing-dirty-dot').classList.toggle('hidden', !state.routingDirty)
+  updateUnmatchedIndicators()
 
-  const agents = getCatalogAgents()
   const list = $('#routing-list')
   if (!cfg.routingRules.length) {
-    list.innerHTML = `<div class="empty-state">暂无路由规则，点击右上角「➕ 新增路由」添加</div>`
+    list.innerHTML = `<div class="empty-state">暂无路由规则，点击上方「+ 新增路由」或「📥 导入路由」添加</div>`
     return
   }
 
   list.innerHTML = cfg.routingRules.map((rule, idx) => {
-    const matchedAgent = findAgentInCatalog(rule.primary.agent)
-    const agentOptions = [
-      ...(!rule.primary.agent ? ['<option value="" selected disabled>未选择客户端</option>'] : []),
-      ...agents.map(a => `<option value="${esc(a.id)}" ${a.id === rule.primary.agent ? 'selected' : ''}>${esc(a.name)}${a.default ? ' ★' : ''}</option>`),
-      ...(!matchedAgent && rule.primary.agent ? [`<option value="${esc(rule.primary.agent)}" selected>${esc(rule.primary.agent)} (自定义)</option>`] : [])
-    ].join('')
-
-    const models = matchedAgent?.models || []
-    const matchedModel = models.find(m => m.id === rule.primary.model)
-    const modelOptions = [
-      ...(!rule.primary.model ? ['<option value="" selected disabled>未选择模型</option>'] : []),
-      ...models.map(m => `<option value="${esc(m.id)}" ${m.id === rule.primary.model ? 'selected' : ''}>${esc(m.label)}${m.isDefault ? ' ★' : ''}</option>`),
-      ...(!matchedModel && rule.primary.model ? [`<option value="${esc(rule.primary.model)}" selected>${esc(rule.primary.model)}</option>`] : [])
-    ].join('')
-
-    const efforts = matchedModel?.efforts || []
-    const hasCustomEffort = rule.primary.effort && !efforts.some(e => e.value === rule.primary.effort)
-    const effortOptions = [
-      `<option value="" ${!rule.primary.effort ? 'selected' : ''}>默认</option>`,
-      ...efforts.map(e => `<option value="${esc(e.value)}" ${e.value === rule.primary.effort ? 'selected' : ''}>${esc(e.label)}</option>`),
-      ...(hasCustomEffort ? [`<option value="${esc(rule.primary.effort)}" selected>${esc(rule.primary.effort)}</option>`] : [])
-    ].join('')
+    const ruleUnmatched = isRuleUnmatched(rule)
+    const fallbacksHtml = (rule.fallbacks || [])
+      .map((fb, fIdx) => renderTargetRowHtml(fb, idx, 'fallback', fIdx))
+      .join('')
 
     return `
-      <div class="rule-card ${rule.enabled ? '' : 'disabled'}" data-rule-idx="${idx}">
+      <div class="rule-card ${rule.enabled ? '' : 'disabled'} ${ruleUnmatched ? 'has-unmatched' : ''}" data-rule-idx="${idx}">
         <div class="rule-top">
-          <label class="toggle sm" title="启用/停用该路由行">
+          <label class="toggle sm" title="启用/停用该路由规则">
             <input type="checkbox" data-rule-field="enabled" ${rule.enabled ? 'checked' : ''} />
             <span class="toggle-track"></span>
           </label>
-          <input type="text" class="input rule-icon-input" data-rule-field="icon" value="${esc(rule.icon)}" maxlength="8" aria-label="图标" />
-          <input type="text" class="input rule-name-input" data-rule-field="taskName" value="${esc(rule.taskName)}" maxlength="48" placeholder="任务类型名称" />
-          <button type="button" class="rule-del-btn" data-del-rule="${idx}" title="删除该行">✕</button>
+          <input type="text" class="input rule-icon-input" data-rule-field="icon" value="${esc(rule.icon || '')}" maxlength="8" aria-label="图标" />
+          <input type="text" class="input rule-name-input" data-rule-field="taskName" value="${esc(rule.taskName)}" maxlength="48" placeholder="任务名字" />
+          ${ruleUnmatched ? `<span class="pill pill-danger" title="该规则存在未匹配的客户端或模型，请手动选择">⚠ 含未匹配模型</span>` : ''}
+          <button type="button" class="rule-del-btn" data-del-rule="${idx}" title="删除该规则">✕</button>
         </div>
 
-        <input type="text" class="input rule-desc-input" data-rule-field="taskDesc" value="${esc(rule.taskDesc)}" maxlength="120" placeholder="适用场景说明（可选）" />
+        <input type="text" class="input rule-desc-input" data-rule-field="taskDesc" value="${esc(rule.taskDesc)}" maxlength="120" placeholder="任务描述（适用场景说明）" />
 
-        <div class="rule-selectors">
-          <div class="sel-group">
-            <span class="sel-label">客户端</span>
-            <select class="select" data-rule-field="agent" aria-label="客户端">${agentOptions}</select>
-          </div>
-          <div class="sel-group rule-sel-model">
-            <span class="sel-label">模型</span>
-            <select class="select" data-rule-field="model" aria-label="模型">${modelOptions}</select>
-            <div class="model-id-hint" title="${esc(rule.primary.model)}">${esc(rule.primary.model || '未选择模型')}</div>
-          </div>
-          <div class="sel-group">
-            <span class="sel-label">思考强度</span>
-            <select class="select" data-rule-field="effort" aria-label="思考强度" ${efforts.length === 0 && !rule.primary.effort ? 'disabled' : ''}>${effortOptions}</select>
-          </div>
-        </div>
+        ${renderTargetRowHtml(rule.primary, idx, 'primary')}
+        ${fallbacksHtml}
       </div>
     `
   }).join('')
+}
+
+function getHistoricalHighWaterlineSessions() {
+  const source = state.overviewPool.length ? state.overviewPool : (state.ledger?.sessions || [])
+  return source
+    .filter(row => !row.running && (row.needsCompact || (row.waterlineRatio || 0) >= 0.75))
+    .sort((a, b) => (b.waterlineRatio || 0) - (a.waterlineRatio || 0) || b.updatedAt - a.updatedAt)
+    .slice(0, 8)
 }
 
 function renderGuardTab() {
@@ -522,13 +922,13 @@ function renderGuardTab() {
     if (document.activeElement !== $('#cfg-compact-cmd')) $('#cfg-compact-cmd').value = cfg.compactCommand || '/compact'
   }
 
+  const maxCtx = cfg?.maxContextTokens || 150000
   const online = g?.onlineSessions || []
   $('#online-count-badge').textContent = `${online.length} 在线`
   const waterList = $('#online-waterline-list')
   if (!online.length) {
     waterList.innerHTML = `<div class="empty-state">当前无在线活跃会话</div>`
   } else {
-    const maxCtx = cfg?.maxContextTokens || 150000
     waterList.innerHTML = online.map(row => {
       const pct = Math.min(100, Math.round((row.waterlineRatio || 0) * 100))
       const tone = row.needsCompact || pct >= 100 ? 'over' : pct >= 70 ? 'warn' : 'ok'
@@ -541,7 +941,7 @@ function renderGuardTab() {
           <div class="waterline-head">
             <div class="session-title-wrap">
               <span class="live-dot ${row.liveState || 'done'}"></span>
-              <span class="session-title" title="${esc(row.title)}">${esc(row.title)}</span>
+              ${renderSessionLinkHtml(row.key, row.title)}
             </div>
             <div class="log-badges">
               <span class="pill pill-muted">${esc(channelLabel)}</span>
@@ -556,6 +956,39 @@ function renderGuardTab() {
             <button type="button" class="btn btn-danger-soft btn-xs" data-send-compact="${esc(row.key)}" ${sending ? 'disabled' : ''}>
               ${sending ? '发送中…' : '⚡ 立即压缩'}
             </button>
+          </div>
+        </div>
+      `
+    }).join('')
+  }
+
+  const historical = getHistoricalHighWaterlineSessions()
+  $('#history-waterline-badge').textContent = `${historical.length} 条`
+  const histList = $('#history-waterline-list')
+  if (!historical.length) {
+    histList.innerHTML = `<div class="empty-state">暂无超限或高水位历史会话</div>`
+  } else {
+    histList.innerHTML = historical.map(row => {
+      const pct = Math.min(100, Math.round((row.waterlineRatio || 0) * 100))
+      const tone = row.needsCompact || pct >= 100 ? 'over' : 'warn'
+      return `
+        <div class="waterline-card ${tone === 'over' ? 'over' : ''}">
+          <div class="waterline-head">
+            <div class="session-title-wrap">
+              <span class="live-dot" title="历史会话"></span>
+              ${renderSessionLinkHtml(row.key, row.title)}
+            </div>
+            <span class="pill ${tone === 'over' ? 'pill-danger' : 'pill-warning'}">${row.needsCompact ? '已超限' : `${pct}% 水位`}</span>
+          </div>
+          <div class="waterline-meter">
+            <div class="waterline-fill ${tone}" style="width:${Math.max(4, pct)}%"></div>
+          </div>
+          <div class="waterline-foot">
+            <span class="mono muted-text">${esc(row.workspace)} · ${fmtTokens(row.currentContext)} / ${fmtTokens(maxCtx)} · ${row.turns}轮</span>
+            <div class="waterline-actions">
+              <button type="button" class="btn btn-ghost btn-xs" data-open-session="${esc(row.key)}" data-open-mode="workspace_only" title="仅打开工作区">仅开工作区</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}" data-open-mode="resume" title="恢复历史终端会话">恢复终端</button>
+            </div>
           </div>
         </div>
       `
@@ -578,7 +1011,9 @@ function renderGuardTab() {
           </div>
           <span class="muted-text mono">${fmtClock(item.timestamp)}</span>
         </div>
-        <div class="session-title">${esc(item.sessionTitle)}</div>
+        <div class="session-title-wrap">
+          ${renderSessionLinkHtml(item.sessionKey, item.sessionTitle, { sm: true })}
+        </div>
         <div class="log-detail mono">${esc(item.workspace)} · ${item.turns}轮 · ${fmtTokens(item.contextTokens)} · ${esc(item.detail)}</div>
       </div>
     `).join('')
@@ -588,9 +1023,15 @@ function renderGuardTab() {
 async function fetchLedger() {
   try {
     state.ledger = await orca.plugin.request('dispatch.get', { ...state.query })
+    const unfiltered = !state.query.search && !state.query.depthTier && !state.query.taskCategory &&
+      !state.query.dominantOccupancy && state.query.page === 0
+    if (unfiltered) {
+      state.overviewPool = state.ledger.sessions || []
+    }
     renderTopHeader()
     renderOverview()
     renderSessions()
+    if (state.activeTab === 'guard') renderGuardTab()
   } catch (err) {
     showToast(`加载会话失败: ${err?.message || err}`, 'err')
   }
@@ -617,10 +1058,23 @@ async function fetchConfigAndModels() {
       state.draftConfig = structuredClone(cfg)
     }
     state.catalog = cat
+    renderDeepLinkPref()
+    renderIngestModePref()
     renderRoutingTab()
     renderGuardTab()
   } catch (err) {
     showToast(`读取配置失败: ${err?.message || err}`, 'err')
+  }
+}
+
+async function handleOpenSession(key, mode) {
+  if (!key) return
+  try {
+    const payload = mode ? { key, mode } : { key }
+    const res = await orca.plugin.request('dispatch.openSession', payload)
+    showToast(res?.hint || (res?.ok ? '已打开目标会话' : '未能打开目标会话'), res?.ok ? 'ok' : 'err')
+  } catch (err) {
+    showToast(`打开会话失败: ${err?.message || err}`, 'err')
   }
 }
 
@@ -642,20 +1096,179 @@ async function handleSendCompact(key) {
   }
 }
 
-async function saveConfig(partial, successMsg) {
-  const base = state.draftConfig || state.config
-  if (!base) return
+async function saveConfig(partial, successMsg, options = {}) {
+  const preserveRoutingDraft = Boolean(options.preserveRoutingDraft && state.routingDirty)
+  const base = preserveRoutingDraft ? (state.config || state.draftConfig) : (state.draftConfig || state.config)
+  if (!base) return null
   const next = { ...structuredClone(base), ...partial }
   try {
     const saved = await orca.plugin.request('dispatch.config.save', { config: next })
     state.config = saved
-    state.draftConfig = structuredClone(saved)
-    state.routingDirty = false
+    if (preserveRoutingDraft && state.draftConfig) {
+      for (const key of Object.keys(partial)) {
+        state.draftConfig[key] = structuredClone(saved[key])
+      }
+    } else {
+      state.draftConfig = structuredClone(saved)
+      state.routingDirty = false
+    }
+    renderDeepLinkPref()
+    renderIngestModePref()
     renderRoutingTab()
     renderGuardTab()
-    showToast(successMsg, 'ok')
+    if (successMsg) showToast(successMsg, 'ok')
+    return saved
   } catch (err) {
     showToast(`保存失败: ${err?.message || err}`, 'err')
+    return null
+  }
+}
+
+function applyRoutesImportResult(result, prefix = '已载入路由') {
+  if (!result || !Array.isArray(result.rules)) return
+  const base = state.config || state.draftConfig
+  if (base) {
+    const nextCfg = { ...structuredClone(base), routingRules: structuredClone(result.rules) }
+    state.config = nextCfg
+    state.draftConfig = structuredClone(nextCfg)
+  }
+  state.routingDirty = false
+  state.pendingAgentRoutes = null
+  renderAgentRoutesBanner()
+  renderRoutingTab()
+
+  const sig = `${result.rules.length}:${result.matchedTargets}:${result.unmatchedTargets}`
+  const now = Date.now()
+  if (sig === state.lastRoutesNoticeSig && now - state.lastRoutesNoticeAt < 800) return
+  state.lastRoutesNoticeSig = sig
+  state.lastRoutesNoticeAt = now
+
+  if (result.unmatchedTargets > 0) {
+    showToast(`${prefix}（${result.rules.length} 条）：匹配 ${result.matchedTargets} 项，⚠ ${result.unmatchedTargets} 项未匹配已标红`, 'warn')
+  } else {
+    showToast(`✓ ${prefix}（${result.rules.length} 条，${result.matchedTargets} 项全部匹配）`, 'ok')
+  }
+}
+
+async function openExportDrawer() {
+  if (state.activeDrawer === 'export') {
+    state.activeDrawer = null
+    renderDrawers()
+    return
+  }
+  state.activeDrawer = 'export'
+  state.exportLoading = true
+  state.cachedExportJson = ''
+  renderDrawers()
+  try {
+    const payload = await orca.plugin.request('routes.export')
+    state.cachedExportJson = JSON.stringify(payload, null, 2)
+  } catch (err) {
+    showToast(`导出准备失败: ${err?.message || err}`, 'err')
+    state.activeDrawer = null
+  } finally {
+    state.exportLoading = false
+    renderDrawers()
+  }
+}
+
+function handleSyncSaveExportJson() {
+  const data = state.cachedExportJson
+  if (!data) {
+    showToast('导出内容尚未就绪', 'warn')
+    return
+  }
+  // Must call orca.files.saveAs synchronously inside user click gesture (no preceding await!)
+  if (window.orca?.files && typeof window.orca.files.saveAs === 'function') {
+    window.orca.files.saveAs({
+      suggestedName: 'omcz-routes.json',
+      mimeType: 'application/json',
+      data
+    }).then(res => {
+      if (res?.status === 'saved') showToast('✓ 已保存 omcz-routes.json', 'ok')
+      else if (res?.status === 'cancelled') showToast('已取消保存', 'info')
+    }).catch(err => {
+      showToast(`保存失败: ${err?.message || err}`, 'err')
+    })
+    return
+  }
+  try {
+    const blob = new Blob([data], { type: 'application/json;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'omcz-routes.json'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    showToast('✓ 已触发浏览器下载 omcz-routes.json', 'ok')
+  } catch (err) {
+    showToast(`保存失败: ${err?.message || err}`, 'err')
+  }
+}
+
+async function submitImportedJsonText(rawText) {
+  const cleaned = String(rawText ?? '').replace(/^\uFEFF/, '').trim()
+  if (!cleaned) {
+    showToast('请先选择 JSON 文件或粘贴路由 JSON 内容', 'warn')
+    return
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(cleaned)
+  } catch {
+    showToast('JSON 格式解析失败，请检查语法是否完整', 'err')
+    return
+  }
+  try {
+    const res = await orca.plugin.request('routes.import', { json: parsed, persist: true })
+    state.activeDrawer = null
+    $('#import-json-input').value = ''
+    renderDrawers()
+    applyRoutesImportResult(res, '导入完成')
+  } catch (err) {
+    showToast(`导入失败: ${err?.message || err}`, 'err')
+  }
+}
+
+async function handlePrepareAgentAnalysis() {
+  state.activeDrawer = 'analysis'
+  state.analysisLoading = true
+  renderDrawers()
+  try {
+    const res = await orca.plugin.request('analysis.preparePrompt')
+    const copyRes = await copyTextToClipboard(res.prompt)
+    state.analysisResult = { ...res, copied: copyRes.ok }
+    if (copyRes.ok) {
+      showToast(`✓ 已生成并复制分析提示词（基于 ${res.sessionCount} 场会话）`, 'ok')
+    } else {
+      showToast('提示词已生成，剪贴板受限时请点击抽屉内复制按钮', 'warn')
+    }
+  } catch (err) {
+    showToast(`生成分析提示词失败: ${err?.message || err}`, 'err')
+    state.activeDrawer = null
+  } finally {
+    state.analysisLoading = false
+    renderDrawers()
+  }
+}
+
+async function handleLoadAgentRoutesFile(switchToRouting = false) {
+  try {
+    const res = await orca.plugin.request('analysis.loadRoutesFile', { apply: true })
+    if (!res?.found) {
+      showToast('尚未检测到 ~/.orca/omcz-agent-routes.json 文件', 'warn')
+      return
+    }
+    if (switchToRouting && state.activeTab !== 'routing') {
+      setActiveTab('routing')
+    }
+    if (res.saved && Array.isArray(res.rules)) {
+      applyRoutesImportResult(res, '已载入 Agent 分析路由')
+    } else {
+      showToast('已读取 Agent 路由文件，暂无新增变更', 'info')
+    }
+  } catch (err) {
+    showToast(`载入 Agent 路由失败: ${err?.message || err}`, 'err')
   }
 }
 
@@ -677,6 +1290,45 @@ function bindEvents() {
   // Tabs
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.addEventListener('click', () => setActiveTab(btn.dataset.tab))
+  })
+
+  // Top Agent Routes Detected Banner
+  $('#btn-apply-detected-routes').addEventListener('click', () => {
+    void handleLoadAgentRoutesFile(true)
+  })
+  $('#btn-dismiss-detected-routes').addEventListener('click', () => {
+    state.pendingAgentRoutes = null
+    renderAgentRoutesBanner()
+  })
+
+  // Global deep-link delegation (stopPropagation prevents card drawer toggle)
+  $('#app').addEventListener('click', (e) => {
+    const link = e.target.closest('[data-open-session]')
+    if (!link) return
+    e.stopPropagation()
+    const key = link.dataset.openSession
+    const mode = link.dataset.openMode || undefined
+    void handleOpenSession(key, mode)
+  })
+
+  // Deep-link history mode switch
+  document.querySelectorAll('[data-deeplink-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.deeplinkMode
+      if (!mode) return
+      const label = mode === 'workspace_only' ? '仅打开所属工作区' : '直接恢复历史会话'
+      void saveConfig({ deepLinkHistoryMode: mode }, `✓ 历史会话深链已切换为「${label}」`, { preserveRoutingDraft: true })
+    })
+  })
+
+  // Agent routes ingest mode switch
+  document.querySelectorAll('[data-ingest-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.ingestMode
+      if (!mode) return
+      const label = mode === 'confirm' ? '顶部提示条确认后载入' : '监听到文件更新自动载入'
+      void saveConfig({ agentRoutesIngestMode: mode }, `✓ Agent 路由写回监听已切换为「${label}」`, { preserveRoutingDraft: true })
+    })
   })
 
   // Top refresh
@@ -720,6 +1372,7 @@ function bindEvents() {
 
   // Overview clicks (KPI quick filter + legend filter)
   $('#global-overview').addEventListener('click', (e) => {
+    if (e.target.closest('[data-open-session]')) return
     const kpi = e.target.closest('[data-quick-depth]')
     if (kpi) {
       const next = kpi.dataset.quickDepth
@@ -741,6 +1394,7 @@ function bindEvents() {
 
   // Session card expand & compact button
   $('#session-list').addEventListener('click', (e) => {
+    if (e.target.closest('[data-open-session]')) return
     const compactBtn = e.target.closest('[data-send-compact]')
     if (compactBtn) {
       e.stopPropagation()
@@ -766,7 +1420,7 @@ function bindEvents() {
     }
   })
 
-  // Routing tab events
+  // Routing tab controls
   $('#cfg-enable-injection').addEventListener('change', (e) => {
     if (!state.draftConfig) return
     state.draftConfig.enablePromptInjection = e.target.checked
@@ -787,11 +1441,18 @@ function bindEvents() {
     state.syncingKernel = true
     renderKernelStatus()
     try {
-      state.catalog = await orca.plugin.request('kernel.refreshModels', undefined, { timeoutMs: 50_000 })
-      renderRoutingTab()
-      showToast(`已同步 ${state.catalog.agents.length} 个客户端模型`, 'ok')
+      const nextCat = await orca.plugin.request('kernel.refreshModels', undefined, { timeoutMs: 50_000 })
+      state.catalog = nextCat
+      renderKernelStatus()
+      refreshRoutingSelectsInPlace()
+      const modelCount = (nextCat.agents || []).reduce((sum, a) => sum + (a.models?.length || 0), 0)
+      if (nextCat.error) {
+        showToast(`部分同步完成（${nextCat.agents.length} 客户端 · ${modelCount} 模型）：${nextCat.error}`, 'warn')
+      } else {
+        showToast(`✓ 已实时校准 ${nextCat.agents.length} 个客户端 · ${modelCount} 个模型`, 'ok')
+      }
     } catch (err) {
-      showToast(`同步失败: ${err?.message || err}`, 'err')
+      showToast(`内核模型同步失败: ${err?.message || err}`, 'err')
     } finally {
       state.syncingKernel = false
       renderKernelStatus()
@@ -819,6 +1480,69 @@ function bindEvents() {
     renderRoutingTab()
   })
 
+  // Export / Import / Analysis toolbar buttons
+  $('#btn-export-routes').addEventListener('click', () => {
+    void openExportDrawer()
+  })
+
+  $('#btn-export-save').addEventListener('click', () => {
+    handleSyncSaveExportJson()
+  })
+
+  $('#btn-export-copy').addEventListener('click', async () => {
+    const res = await copyTextToClipboard(state.cachedExportJson)
+    showToast(res.ok ? '✓ 已复制路由 JSON 到剪贴板' : '复制失败，请手动选中文本框复制', res.ok ? 'ok' : 'err')
+  })
+
+  $('#btn-import-routes').addEventListener('click', () => {
+    state.activeDrawer = state.activeDrawer === 'import' ? null : 'import'
+    renderDrawers()
+  })
+
+  $('#btn-import-file').addEventListener('click', () => {
+    const input = $('#import-file-input')
+    input.value = ''
+    input.click()
+  })
+
+  $('#import-file-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    try {
+      const text = await file.text()
+      await submitImportedJsonText(text)
+    } catch (err) {
+      showToast(`读取文件失败: ${err?.message || err}`, 'err')
+    } finally {
+      e.target.value = ''
+    }
+  })
+
+  $('#btn-import-paste').addEventListener('click', () => {
+    void submitImportedJsonText($('#import-json-input').value)
+  })
+
+  $('#btn-agent-analysis').addEventListener('click', () => {
+    void handlePrepareAgentAnalysis()
+  })
+
+  $('#btn-copy-analysis-prompt').addEventListener('click', async () => {
+    if (!state.analysisResult?.prompt) return
+    const res = await copyTextToClipboard(state.analysisResult.prompt)
+    showToast(res.ok ? '✓ 已再次复制分析提示词' : '复制失败，请展开原文手动复制', res.ok ? 'ok' : 'err')
+  })
+
+  $('#btn-load-agent-routes').addEventListener('click', () => {
+    void handleLoadAgentRoutesFile(false)
+  })
+
+  document.querySelectorAll('[data-close-drawer]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.activeDrawer = null
+      renderDrawers()
+    })
+  })
+
   $('#btn-reset-rules').addEventListener('click', () => {
     if (!state.draftConfig) return
     state.draftConfig.routingRules = structuredClone(DEFAULT_RULES)
@@ -831,48 +1555,94 @@ function bindEvents() {
     void saveConfig({}, '✓ 编排模型路由已保存并内存热生效')
   })
 
-  // Delegation on routing matrix inputs
+  // Delegation on routing matrix inputs (primary + fallbacks)
   const onRuleEdit = (e) => {
     const card = e.target.closest('[data-rule-idx]')
     if (!card || !state.draftConfig) return
     const idx = Number(card.dataset.ruleIdx)
     const rule = state.draftConfig.routingRules[idx]
     if (!rule) return
+
+    const targetField = e.target.dataset.targetField
+    if (targetField) {
+      if (e.type !== 'change') return
+      const block = e.target.closest('[data-target-slot]')
+      if (!block) return
+      const slot = block.dataset.targetSlot
+      const fIdx = Number(block.dataset.fallbackIdx)
+      const target = slot === 'fallback' ? rule.fallbacks?.[fIdx] : rule.primary
+      if (!target) return
+
+      if (targetField === 'agent') {
+        const nextAgent = e.target.value
+        if (!nextAgent) return
+        const wasUnmatched = isAgentUnmatched(target)
+        const modelWasUnmatched = isModelUnmatched(target)
+        target.agent = nextAgent
+        delete target.unmatchedAgent
+        if (wasUnmatched || modelWasUnmatched) {
+          // Strict rule: do NOT auto-pick model #1 when resolving an unmatched target; keep empty until user selects
+          target.model = ''
+          target.effort = ''
+        } else {
+          delete target.unmatchedModel
+          const agent = findAgentInCatalog(target.agent)
+          const defModel = agent?.models?.find(m => m.isDefault) || agent?.models?.[0]
+          if (defModel) {
+            target.model = defModel.id
+            target.effort = defModel.defaultEffort || ''
+          } else {
+            target.model = ''
+            target.effort = ''
+          }
+        }
+        if (wasUnmatched) {
+          renderRoutingTab()
+          void saveConfig({}, '✓ 已补全未匹配客户端并实时保存')
+        } else {
+          state.routingDirty = true
+          renderRoutingTab()
+        }
+        return
+      }
+
+      if (targetField === 'model') {
+        const nextModel = e.target.value
+        if (!nextModel) return
+        const wasUnmatched = isModelUnmatched(target)
+        target.model = nextModel
+        delete target.unmatchedModel
+        const modelObj = findModelInCatalog(target.agent, target.model)
+        if (modelObj && (!target.effort || !modelObj.efforts.some(ef => ef.value === target.effort))) {
+          target.effort = modelObj.defaultEffort || ''
+        }
+        if (wasUnmatched) {
+          renderRoutingTab()
+          void saveConfig({}, '✓ 已补全未匹配模型并实时保存')
+        } else {
+          state.routingDirty = true
+          renderRoutingTab()
+        }
+        return
+      }
+
+      if (targetField === 'effort') {
+        target.effort = e.target.value
+        state.routingDirty = true
+        $('#routing-preview').textContent = compilePreview(state.draftConfig)
+        $('#routing-dirty-dot').classList.remove('hidden')
+        return
+      }
+    }
+
     const field = e.target.dataset.ruleField
     if (!field) return
-
     if (field === 'enabled') {
+      if (e.type !== 'change') return
       rule.enabled = e.target.checked
       card.classList.toggle('disabled', !rule.enabled)
-    } else if (field === 'agent') {
-      rule.primary.agent = e.target.value
-      delete rule.primary.unmatchedAgent
-      delete rule.primary.unmatchedModel
-      const agent = findAgentInCatalog(rule.primary.agent)
-      const defModel = agent?.models?.find(m => m.isDefault) || agent?.models?.[0]
-      if (defModel) {
-        rule.primary.model = defModel.id
-        rule.primary.effort = defModel.defaultEffort || ''
-      } else {
-        rule.primary.model = ''
-        rule.primary.effort = ''
-      }
-      state.routingDirty = true
-      renderRoutingTab()
-      return
-    } else if (field === 'model') {
-      rule.primary.model = e.target.value
-      delete rule.primary.unmatchedModel
-      const modelObj = findModelInCatalog(rule.primary.agent, rule.primary.model)
-      if (modelObj && rule.primary.effort && !modelObj.efforts.some(ef => ef.value === rule.primary.effort)) {
-        rule.primary.effort = modelObj.defaultEffort || ''
-      }
-      state.routingDirty = true
-      renderRoutingTab()
-      return
-    } else if (field === 'effort') {
-      rule.primary.effort = e.target.value
     } else {
+      if (e.type !== 'input') return
       rule[field] = e.target.value
     }
 
@@ -884,12 +1654,42 @@ function bindEvents() {
   $('#routing-list').addEventListener('input', onRuleEdit)
   $('#routing-list').addEventListener('change', onRuleEdit)
   $('#routing-list').addEventListener('click', (e) => {
-    const delBtn = e.target.closest('[data-del-rule]')
-    if (!delBtn || !state.draftConfig) return
-    const idx = Number(delBtn.dataset.delRule)
-    state.draftConfig.routingRules.splice(idx, 1)
-    state.routingDirty = true
-    renderRoutingTab()
+    if (!state.draftConfig) return
+    const delRuleBtn = e.target.closest('[data-del-rule]')
+    if (delRuleBtn) {
+      const idx = Number(delRuleBtn.dataset.delRule)
+      state.draftConfig.routingRules.splice(idx, 1)
+      state.routingDirty = true
+      renderRoutingTab()
+      return
+    }
+    const addFbBtn = e.target.closest('[data-add-fallback]')
+    if (addFbBtn) {
+      const idx = Number(addFbBtn.dataset.addFallback)
+      const rule = state.draftConfig.routingRules[idx]
+      if (!rule) return
+      const agents = getCatalogAgents()
+      const altAgent = agents.find(a => a.id !== rule.primary?.agent) || agents[0]
+      const defModel = altAgent?.models?.find(m => m.isDefault) || altAgent?.models?.[0]
+      if (!Array.isArray(rule.fallbacks)) rule.fallbacks = []
+      rule.fallbacks.push({
+        agent: altAgent?.id || 'codex',
+        model: defModel?.id || 'gpt-6.2-sol',
+        effort: defModel?.defaultEffort || ''
+      })
+      state.routingDirty = true
+      renderRoutingTab()
+      return
+    }
+    const delFbBtn = e.target.closest('[data-del-fallback]')
+    if (delFbBtn) {
+      const [rIdxStr, fIdxStr] = delFbBtn.dataset.delFallback.split(':')
+      const rule = state.draftConfig.routingRules[Number(rIdxStr)]
+      if (!rule || !Array.isArray(rule.fallbacks)) return
+      rule.fallbacks.splice(Number(fIdxStr), 1)
+      state.routingDirty = true
+      renderRoutingTab()
+    }
   })
 
   // Guard tab events
@@ -906,11 +1706,13 @@ function bindEvents() {
     const autoCompactEnabled = $('#cfg-auto-compact').checked
     void saveConfig(
       { autoCompactEnabled, maxContextTokens, maxTurnsInterval, compactCommand },
-      '✓ 自动压缩守卫阈值已保存生效'
+      '✓ 自动压缩守卫阈值已保存生效',
+      { preserveRoutingDraft: true }
     )
   })
 
   $('#online-waterline-list').addEventListener('click', (e) => {
+    if (e.target.closest('[data-open-session]')) return
     const btn = e.target.closest('[data-send-compact]')
     if (btn) void handleSendCompact(btn.dataset.sendCompact)
   })
@@ -937,11 +1739,21 @@ function subscribeWorker() {
       state.draftConfig = structuredClone(nextCfg)
       renderRoutingTab()
     }
+    renderDeepLinkPref()
+    renderIngestModePref()
     renderGuardTab()
+  })
+  orca.plugin.on('dispatch.routes.updated', (result) => {
+    applyRoutesImportResult(result, '🤖 已更新编排路由')
+  })
+  orca.plugin.on('dispatch.agentRoutes.detected', (result) => {
+    state.pendingAgentRoutes = result
+    renderAgentRoutesBanner()
   })
   orca.plugin.on('kernel.models.changed', (nextCatalog) => {
     state.catalog = nextCatalog
-    renderRoutingTab()
+    renderKernelStatus()
+    refreshRoutingSelectsInPlace()
   })
   orca.on('theme', ({ colorScheme }) => {
     document.documentElement.classList.toggle('light', colorScheme === 'light')

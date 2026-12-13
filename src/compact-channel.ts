@@ -17,6 +17,14 @@ export function planCompact({ agent, liveKind, botName, terminalId, orcaSessionI
       text: CLAUDE_COMPACT_INSTRUCTION
     } as const
   }
+  if (agent === 'antigravity' && orcaSessionId) {
+    return {
+      transport: 'chat',
+      target: 'orca_session_id:' + orcaSessionId,
+      now: false,
+      text: '/compact'
+    } as const
+  }
   return {
     transport: 'assist_copy_and_open',
     copyText: '/compact',

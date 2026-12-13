@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "token-dispatch-console",
   "name": "omtc",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "omtc (orca My Token Cary) — 会话内容占用解剖、原生窗口深链、排队压缩与全链路运行时拆单防越界编排",
   "engines": {
     "orca": ">=1.4.291"
@@ -114,6 +114,12 @@
         "enumLabels": ["自动应用", "确认后应用"],
         "default": "auto",
         "title": "加载 Agent 分析路由时"
+      },
+      {
+        "key": "syncCodexAutoCompactLimit",
+        "type": "boolean",
+        "default": true,
+        "title": "同步阈值至 Codex 引擎 (config.toml)"
       }
     ]
   },

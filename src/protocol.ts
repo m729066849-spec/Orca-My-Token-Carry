@@ -149,6 +149,7 @@ export interface StageFenceConfig {
 export type DispatchConfig = {
   enablePromptInjection: boolean
   autoCompactEnabled: boolean
+  syncCodexAutoCompactLimit: boolean
   guardShowWaiting?: boolean
   maxContextTokens: number
   maxTurnsInterval: number
@@ -162,6 +163,7 @@ export type DispatchConfig = {
 export const configDefaults: DispatchConfig = {
   enablePromptInjection: true,
   autoCompactEnabled: true,
+  syncCodexAutoCompactLimit: true,
   guardShowWaiting: false,
   maxContextTokens: 150_000,
   maxTurnsInterval: 40,
@@ -280,7 +282,7 @@ export type SessionRow = {
   topConsumers: TopConsumer[]
   needsCompact: boolean
   compactReason: string | null
-  compactCapability: 'auto_supported' | 'manual_slash_only'
+  compactCapability: 'auto_supported' | 'engine_native_auto' | 'manual_slash_only'
   compactStatus: 'waterline_ok' | 'pending_turn_end' | 'dispatched' | 'manual_required'
   compactStatusDetail?: string
   waterlineRatio: number
@@ -340,7 +342,14 @@ export type CompactLogEntry = CompactAssist & {
 export type CompactDailyStat = { day: string; autoOk: number; manualRemind: number }
 
 export type GuardState = {
-  config: Pick<DispatchConfig, 'autoCompactEnabled' | 'maxContextTokens' | 'maxTurnsInterval' | 'compactCommand' | 'guardShowWaiting'>
+  config: Pick<DispatchConfig, 'autoCompactEnabled' | 'maxContextTokens' | 'maxTurnsInterval' | 'compactCommand' | 'guardShowWaiting' | 'syncCodexAutoCompactLimit'>
+  codexEngineSync: {
+    enabled: boolean
+    synced: boolean
+    configuredLimit: number | null
+    configPath: string
+    error?: string
+  }
   onlineSessions: SessionRow[]
   hiddenIdleCount: number
   waitingCount: number

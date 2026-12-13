@@ -1,0 +1,120 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { TextDecoder } from 'node:util'
+
+export type CodexSyncResult = { synced: boolean; configuredLimit: number | null; error?: string }
+
+const key = 'model_auto_compact_token_limit'
+const keyPattern = new RegExp("^[ \\t]*([\"']?)" + key + "\\1[ \\t]*=[ \\t]*")
+const integerPattern = /^([+-]?[0-9][0-9_]*|0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+)[ \t]*(?:#.*)?$/
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+export function defaultCodexConfigPath(): string {
+  return join(homedir(), '.codex', 'config.toml')
+}
+
+function scanTopLevel(body: string): {
+  topEnd: number
+  existing: { valueStart: number; valueEnd: number } | null
+} {
+  let offset = 0
+  let depth = 0
+  let quote = ''
+  for (const line of body.split(/(?<=\n)/)) {
+    const content = line.replace(/\r?\n$/, '')
+    if (depth === 0 && !quote) {
+      if (content.trimStart().startsWith('[')) return { topEnd: offset, existing: null }
+      const assignment = keyPattern.exec(content)
+      if (assignment) {
+        const valueStart = assignment[0].length
+        const value = integerPattern.exec(content.slice(valueStart))
+        if (!value) throw new Error(key + ' must be a TOML integer')
+        return {
+          topEnd: body.length,
+          existing: { valueStart: offset + valueStart, valueEnd: offset + valueStart + value[1].length }
+        }
+      }
+    }
+
+    // Multiline strings and arrays can contain lines that look like table headers or assignments.
+    for (let index = 0; index < content.length; index++) {
+      const char = content[index]
+      if (quote) {
+        if (char === '\\' && quote[0] === '"') {
+          index++
+        } else if (content.startsWith(quote, index)) {
+          index += quote.length - 1
+          if (quote.length === 3) {
+            while (content[index + 1] === char) index++
+          }
+          quote = ''
+        }
+      } else if (char === '#') {
+        break
+      } else if (char === '"' || char === "'") {
+        const triple = char.repeat(3)
+        quote = content.startsWith(triple, index) ? triple : char
+        index += quote.length - 1
+      } else if (char === '[') {
+        depth++
+      } else if (char === ']') {
+        depth--
+      }
+    }
+    offset += line.length
+  }
+  return { topEnd: body.length, existing: null }
+}
+
+export async function writeCodexAutoCompactLimit(path: string, limit: number): Promise<CodexSyncResult> {
+  try {
+    const configuredLimit = Math.max(1, Math.round(limit))
+    if (!Number.isSafeInteger(configuredLimit)) throw new Error(key + ' must be a safe integer')
+    const assignment = key + ' = ' + configuredLimit
+    const original = await readFile(path).catch(error => {
+      if (error.code === 'ENOENT') return null
+      throw error
+    })
+    if (original === null) {
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, assignment + '\n', { encoding: 'utf8', flag: 'wx' })
+      return { synced: true, configuredLimit }
+    }
+
+    const raw = utf8.decode(original)
+    const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : ''
+    const body = raw.slice(bom.length)
+    const { topEnd, existing } = scanTopLevel(body)
+    const eol = body.includes('\r\n') ? '\r\n' : '\n'
+    let next: string
+    if (existing) {
+      next = body.slice(0, existing.valueStart) + configuredLimit + body.slice(existing.valueEnd)
+    } else if (!body.length) {
+      next = assignment + '\n'
+    } else if (topEnd === 0) {
+      next = assignment + eol + eol + body
+    } else if (topEnd === body.length) {
+      const separator = body.endsWith('\n') ? '' : eol
+      next = body + separator + assignment + eol
+    } else {
+      let at = topEnd
+      while (at > 0 && (body[at - 1] === '\r' || body[at - 1] === '\n')) at--
+      next = body.slice(0, at) + eol + assignment + body.slice(at)
+    }
+    if (next !== body) await writeFile(path, bom + next, 'utf8')
+    return { synced: true, configuredLimit }
+  } catch (error) {
+    return { synced: false, configuredLimit: null, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+export async function readCodexAutoCompactLimit(path: string): Promise<number | null> {
+  try {
+    const body = utf8.decode(await readFile(path)).replace(/^\uFEFF/, '')
+    const { existing } = scanTopLevel(body)
+    return existing ? Number(body.slice(existing.valueStart, existing.valueEnd).replace(/_/g, '')) : null
+  } catch {
+    return null
+  }
+}

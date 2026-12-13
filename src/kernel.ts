@@ -630,7 +630,7 @@ export function createKernelBridge(deps: KernelDeps = {}): KernelBridge {
       try {
         const payload = await execute(cli, ['agent', 'send', target, text, '--environment', 'local', '--json'], 12_000, signal)
         if (payload.ok === false) return { ok: false, detail: cliError(payload) ?? 'Orca 未接受压缩指令' }
-        return { ok: true, detail: '已提交 Claude 压缩指令，忙碌时在当前轮结束后执行' }
+        return { ok: true, detail: '已提交压缩指令，忙碌时在当前轮结束后执行' }
       } catch (err) {
         return { ok: false, detail: err instanceof Error ? err.message : String(err) }
       }

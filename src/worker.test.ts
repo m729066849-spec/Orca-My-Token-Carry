@@ -1,7 +1,8 @@
 ﻿import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca/host'
@@ -42,9 +43,21 @@ import {
   type KernelCatalog,
   type OccupancyCategory
 } from './protocol'
-import { CLAUDE_COMPACT_INSTRUCTION } from './compact-channel'
+import { defaultCodexConfigPath, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
+import { CLAUDE_COMPACT_INSTRUCTION, planCompact } from './compact-channel'
 import { readSessionLinks, type SessionLink } from './session-links'
 import * as main from './worker'
+
+function snapshotHostCodexConfig(): string | null {
+  try {
+    return createHash('sha256').update(readFileSync(defaultCodexConfigPath())).digest('hex')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+const hostCodexConfigBeforeTests = snapshotHostCodexConfig()
 
 const workspaces: Workspace[] = [
   { id: 'local', hostId: 'local', path: 'F:/project', kind: 'folder', branch: null, name: 'local-app' },
@@ -180,6 +193,7 @@ async function createFixture(options?: {
   results?: Record<string, unknown>
   storage?: Record<string, JsonValue>
   settings?: Record<string, JsonValue>
+  codexConfigPath?: string
 }) {
   const rawList = options?.raw ?? []
   const historyRows = [...rawList.map(row => history(row.id, { agent: row.agent, title: row.title ?? row.id })), ...(options?.extraHistory ?? [])]
@@ -211,6 +225,7 @@ async function createFixture(options?: {
     settings: {
       enablePromptInjection: configDefaults.enablePromptInjection,
       autoCompactEnabled: configDefaults.autoCompactEnabled,
+      syncCodexAutoCompactLimit: configDefaults.syncCodexAutoCompactLimit,
       maxContextTokens: configDefaults.maxContextTokens,
       maxTurnsInterval: configDefaults.maxTurnsInterval,
       compactCommand: configDefaults.compactCommand,
@@ -222,6 +237,13 @@ async function createFixture(options?: {
 
   const kernel = createMockKernel(options)
   const analysisHome = await mkdtemp(join(tmpdir(), 'omcz-worker-'))
+  const ownsCodexDir = options?.codexConfigPath === undefined
+  const codexConfigPath = options?.codexConfigPath ?? join(await mkdtemp(join(tmpdir(), 'omtc-codex-')), 'config.toml')
+  const cleanup = async () => {
+    main.deactivate()
+    await rm(analysisHome, { recursive: true, force: true })
+    if (ownsCodexDir) await rm(dirname(codexConfigPath), { recursive: true, force: true })
+  }
   const worker = await mountWorker({
     default: (orca: OrcaWorkerApi) =>
       main.default(orca, {
@@ -234,15 +256,12 @@ async function createFixture(options?: {
         kernel,
         readSessionLinks: async () => options?.links ?? new Map(),
         now: options?.now,
-        analysisHome
+        analysisHome,
+        codexConfigPath
       }),
-    async deactivate() {
-      main.deactivate()
-      await rm(analysisHome, { recursive: true, force: true })
-    }
+    deactivate: cleanup
   }, { host }).catch(async error => {
-    main.deactivate()
-    await rm(analysisHome, { recursive: true, force: true })
+    await cleanup()
     throw error
   })
 
@@ -250,7 +269,7 @@ async function createFixture(options?: {
   if (rawList.length || options?.onScan) {
     await worker.request('dispatch.refresh')
   }
-  return { worker, host, kernel, analysisHome }
+  return { worker, host, kernel, analysisHome, codexConfigPath }
 }
 
 test('contains zero deprecated billing, pool, gateway, handoff, or launch-override concepts', () => {
@@ -288,7 +307,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.3.2')
+  assert.equal(manifest.version, '0.3.3')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -298,6 +317,68 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   assert.equal(mcp.name, 'omtc-orchestration')
   assert.equal(mcp.command, 'node')
   assert.deepEqual(Object.keys(mcp).sort(), ['args', 'command', 'name'])
+})
+
+test('updates only the underscored Codex TOML value and preserves BOM, comments, tables, and mixed line endings', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'omtc-codex-toml-'))
+  const path = join(dir, 'config.toml')
+  const original = '\uFEFF# magpie: 保留\r\n\r\n  model_auto_compact_token_limit\t= 150_000 \t# pinned\r\n\n[desktop]\r\nmode = "on"'
+  try {
+    await writeFile(path, original)
+    assert.equal(await readCodexAutoCompactLimit(path), 150_000)
+    assert.deepEqual(await writeCodexAutoCompactLimit(path, 200_000.4), { synced: true, configuredLimit: 200_000 })
+    assert.equal(await readCodexAutoCompactLimit(path), 200_000)
+    assert.deepEqual(await readFile(path), Buffer.from(original.replace('150_000', '200000')))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('inserts the Codex TOML key at top-level boundaries and skips multiline arrays and quoted text', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'omtc-codex-toml-'))
+  const path = join(dir, 'config.toml')
+  const assignment = 'model_auto_compact_token_limit = 1'
+  const desktop = '[desktop]\r\n' + 'model_auto_compact_token_limit = 99000\r\n'
+  const multiline = [
+    'notify = [ # [ ignored in comment',
+    '  ["C:\\\\Users\\\\Admin\\\\", "["],',
+    "  ['C:\\Users\\Admin\\', ']'], # [ comment after Windows paths",
+    ']',
+    'basic = """Escaped \\"quote and [ bracket',
+    '[fake-table]',
+    'model_auto_compact_token_limit = 2',
+    'ends with quotes"""""',
+    "literal = '''C:\\Users\\Admin\\",
+    '[fake-table]',
+    "ends with a backslash\\'''"
+  ].join('\r\n')
+  const cases = [
+    { input: 'model = "codex"\r\n\r\n' + desktop, expected: 'model = "codex"\r\n' + assignment + '\r\n\r\n' + desktop },
+    { input: desktop, expected: assignment + '\r\n\r\n' + desktop },
+    { input: multiline + '\r\n\n' + desktop, expected: multiline + '\r\n' + assignment + '\r\n\n' + desktop },
+    { input: '', expected: assignment + '\n' },
+    { input: '\uFEFF', expected: '\uFEFF' + assignment + '\n' },
+    { input: 'model = "codex"', expected: 'model = "codex"\n' + assignment + '\n' },
+    { input: 'model = "codex"\r\n', expected: 'model = "codex"\r\n' + assignment + '\r\n' }
+  ]
+  try {
+    for (const { input, expected } of cases) {
+      await writeFile(path, input)
+      assert.equal(await readCodexAutoCompactLimit(path), null)
+      assert.deepEqual(await writeCodexAutoCompactLimit(path, -3), { synced: true, configuredLimit: 1 })
+      assert.deepEqual(await readFile(path), Buffer.from(expected))
+      assert.equal(await readCodexAutoCompactLimit(path), 1)
+    }
+    const missing = join(dir, 'nested', 'config.toml')
+    assert.deepEqual(await writeCodexAutoCompactLimit(missing, 1), { synced: true, configuredLimit: 1 })
+    assert.equal(await readFile(missing, 'utf8'), assignment + '\n')
+    const blocked = await writeCodexAutoCompactLimit(path, Number.NaN)
+    assert.equal(blocked.synced, false)
+    assert.equal(blocked.configuredLimit, null)
+    assert.ok(blocked.error)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('parses 7-category occupancy breakdown, top 5 consumers, and deduplicates Claude/Codex/Antigravity', () => {
@@ -996,28 +1077,166 @@ test('Bot Chat opens its native tab, falls back for closed and failed opens, and
   }
 })
 
-test('Codex and Antigravity Chat open the workspace and return a clipboard action without sending text', async () => {
-  const ids = ['codex', 'antigravity'] as const
-  const { worker, host, kernel } = await createFixture({
-    raw: ids.map(agent => measured(agent + '-native', { agent, currentContext: 170_000 })),
-    links: new Map(ids.map(agent => [agent + '-native', chatLink(agent + '-orca', agent + '-native')])),
-    liveAgents: ids.map(agent => liveChat(agent + '-orca', agent)),
+test('Codex engine sync publishes the saved threshold and skips duplicate safe-point dispatch', async () => {
+  const { worker, host, kernel, codexConfigPath } = await createFixture({
+    raw: [measured('engine-native', { currentContext: 185_000, turns: 50 })],
+    links: new Map([['engine-native', chatLink('engine-chat', 'engine-native')]]),
+    liveAgents: [liveChat('engine-chat', 'codex')],
     results: { 'workspace.open': { opened: true } }
   })
   try {
-    for (const agent of ids) {
-      const result = await worker.request('session.sendCompact', { key: agent + ':' + agent + '-native' })
-      assert.equal(result.ok, false)
-      assert.equal(result.action, 'copy_and_paste')
-      assert.equal(result.copyText, '/compact')
-      assert.equal(result.entry, undefined)
+    const key = 'codex:engine-native'
+    const initial = await worker.request('guard.getState')
+    const row = initial.onlineSessions.find(session => session.key === key)
+    assert.ok(row?.needsCompact)
+    assert.equal(row.currentContext, 185_000)
+    assert.equal(row.compactCapability, 'engine_native_auto')
+    assert.equal(row.compactStatus, 'waterline_ok')
+    assert.equal(row.compactStatusDetail, 'Codex 引擎原生自动压缩已按 config.toml 托管')
+    assert.deepEqual(initial.codexEngineSync, { enabled: true, synced: true, configuredLimit: 150_000, configPath: codexConfigPath })
+    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 150_000)
+
+    const config = await worker.request('dispatch.config.get')
+    const saveLimit = (maxContextTokens: number) => worker.request('dispatch.config.save', { config: { ...config, maxContextTokens } })
+    const [first, second] = await Promise.all([saveLimit(160_000), saveLimit(170_000)])
+    assert.equal(first.maxContextTokens, 160_000)
+    assert.equal(second.maxContextTokens, 170_000)
+    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 170_000)
+    const updated = await worker.request('guard.getState')
+    assert.equal(updated.config.maxContextTokens, 170_000)
+    assert.equal(updated.config.syncCodexAutoCompactLimit, true)
+    assert.deepEqual(updated.codexEngineSync, { ...initial.codexEngineSync, configuredLimit: 170_000 })
+
+    const event = { workspaceId: 'local', paneKey: 'opaque-engine', sessionId: 'engine-native', receivedAt: 3000 }
+    await worker.emit('agent.status.changed', { ...event, state: 'working' })
+    await worker.emit('agent.status.changed', { ...event, state: 'done' })
+    const idle = (await worker.request('dispatch.get')).sessions.find(session => session.key === key)
+    assert.equal(idle?.liveState, 'done')
+    assert.equal(idle?.compactCapability, 'engine_native_auto')
+    assert.deepEqual(kernel.sentChats, [])
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    assert.equal(host.callsOf('notifications.show').length, 0)
+    assert.deepEqual((await worker.request('guard.getState')).compactLogs, [])
+
+    const manual = await worker.request('session.sendCompact', { key })
+    assert.equal(manual.action, 'copy_and_paste')
+    assert.equal(manual.copyText, '/compact')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('disabling Codex engine sync preserves an externally supplied higher limit and falls back to manual compact', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'omtc-codex-disabled-'))
+  const codexConfigPath = join(dir, 'config.toml')
+  const original = '# magpie: preserve\r\nmodel_auto_compact_token_limit = 300_000\r\n'
+  try {
+    await writeFile(codexConfigPath, original)
+    const { worker } = await createFixture({
+      codexConfigPath,
+      raw: [measured('disabled-native', { currentContext: 185_000 })],
+      links: new Map([['disabled-native', chatLink('disabled-chat', 'disabled-native')]]),
+      liveAgents: [liveChat('disabled-chat', 'codex')],
+      settings: { syncCodexAutoCompactLimit: false }
+    })
+    try {
+      const initial = await worker.request('guard.getState')
+      assert.equal(initial.onlineSessions[0].compactCapability, 'manual_slash_only')
+      assert.deepEqual(initial.codexEngineSync, { enabled: false, synced: false, configuredLimit: null, configPath: codexConfigPath })
+      const config = await worker.request('dispatch.config.get')
+      await worker.request('dispatch.config.save', { config: { ...config, maxContextTokens: 160_000 } })
+      assert.deepEqual((await worker.request('guard.getState')).codexEngineSync, initial.codexEngineSync)
+      assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 300_000)
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
     }
+    assert.equal(await readFile(codexConfigPath, 'utf8'), original)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('reports Codex TOML filesystem errors in guard state and preserves manual fallback', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'omtc-codex-error-'))
+  try {
+    const { worker } = await createFixture({
+      codexConfigPath: dir,
+      liveAgents: [liveChat('unwritable-chat', 'codex')]
+    })
+    try {
+      const { codexEngineSync, onlineSessions } = await worker.request('guard.getState')
+      assert.equal(codexEngineSync.enabled, true)
+      assert.equal(codexEngineSync.synced, false)
+      assert.equal(codexEngineSync.configuredLimit, null)
+      assert.equal(codexEngineSync.configPath, dir)
+      assert.ok(codexEngineSync.error)
+      assert.equal(onlineSessions[0].compactCapability, 'manual_slash_only')
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Antigravity sends the bare slash command on both the safe point and manual Chat paths', async () => {
+  const agent = 'antigravity'
+  const orcaSessionId = 'agy-chat'
+  const native = 'agy-native'
+  const key = agent + ':' + native
+  const { worker, host, kernel } = await createFixture({
+    raw: [measured(native, { agent, currentContext: 175_000 })],
+    links: new Map([[native, chatLink(orcaSessionId, native)]]),
+    liveAgents: [liveChat(orcaSessionId, agent)]
+  })
+  try {
+    const target = 'orca_session_id:' + orcaSessionId
+    const row = (await worker.request('guard.getState')).onlineSessions.find(row => row.key === key)
+    assert.ok(row?.needsCompact)
+    assert.equal(row.compactCapability, 'auto_supported')
+    assert.deepEqual(planCompact(row), { transport: 'chat', target, now: false, text: '/compact' })
+
+    const event = { workspaceId: 'local', paneKey: 'opaque-agy', sessionId: native, receivedAt: 3000 }
+    await worker.emit('agent.status.changed', { ...event, state: 'working' })
+    await worker.emit('agent.status.changed', { ...event, state: 'done' })
+    assert.deepEqual(kernel.sentChats, [{ id: target, text: '/compact' }])
+    assert.equal((await worker.request('session.sendCompact', { key })).ok, true)
+    assert.deepEqual(kernel.sentChats, [{ id: target, text: '/compact' }, { id: target, text: '/compact' }])
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    const { compactLogs } = await worker.request('guard.getState')
+    assert.deepEqual(compactLogs.map(({ trigger, channel, command, ok }) => ({ trigger, channel, command, ok })), [
+      { trigger: 'manual', channel: 'chat', command: '/compact', ok: true },
+      { trigger: 'auto', channel: 'chat', command: '/compact', ok: true }
+    ])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Codex Chat with engine sync disabled opens the workspace and returns a clipboard action', async () => {
+  const { worker, host, kernel } = await createFixture({
+    raw: [measured('codex-native', { currentContext: 170_000 })],
+    links: new Map([['codex-native', chatLink('codex-orca', 'codex-native')]]),
+    liveAgents: [liveChat('codex-orca', 'codex')],
+    settings: { syncCodexAutoCompactLimit: false },
+    results: { 'workspace.open': { opened: true } }
+  })
+  try {
+    const result = await worker.request('session.sendCompact', { key: 'codex:codex-native' })
+    assert.equal(result.ok, false)
+    assert.equal(result.action, 'copy_and_paste')
+    assert.equal(result.copyText, '/compact')
+    assert.equal(result.entry, undefined)
     const event = { workspaceId: 'local', paneKey: 'opaque-codex', sessionId: 'codex-native', receivedAt: 3000 }
     for (let repeat = 0; repeat < 2; repeat++) {
       await worker.emit('agent.status.changed', { ...event, state: 'working' })
       await worker.emit('agent.status.changed', { ...event, state: 'done' })
     }
-    assert.equal(host.callsOf('workspace.open').length, 2)
+    assert.equal(host.callsOf('workspace.open').length, 1)
     assert.equal(host.callsOf('terminal.sendText').length, 0)
     assert.equal(kernel.sentChats.length, 0)
     const { compactLogs } = await worker.request('guard.getState')
@@ -1157,7 +1376,8 @@ test('persists and deduplicates automatic manual-slash reminders independently o
     now: () => clock,
     onScan: () => [measured('assist-native', { turns, currentContext: contextTokens })],
     links: new Map([['assist-native', chatLink('assist-orca', 'assist-native')]]),
-    liveAgents: [{ ...liveChat('assist-orca', 'codex'), state: 'done' as const }]
+    liveAgents: [{ ...liveChat('assist-orca', 'codex'), state: 'done' as const }],
+    settings: { syncCodexAutoCompactLimit: false }
   }
   const emitTurn = async (worker: Awaited<ReturnType<typeof createFixture>>['worker']) => {
     const event = { workspaceId: 'local', paneKey: 'opaque-assist', sessionId: 'assist-native', receivedAt: clock }
@@ -1229,7 +1449,8 @@ test('derives pending, manual, and dispatched guard statuses from channel and co
     raw: raw(),
     onScan: raw,
     links: new Map([['auto', chatLink('auto-chat', 'auto')], ['manual', chatLink('manual-chat', 'manual')]]),
-    liveAgents: [liveChat('auto-chat', 'claude'), liveChat('manual-chat', 'codex')]
+    liveAgents: [liveChat('auto-chat', 'claude'), liveChat('manual-chat', 'codex')],
+    settings: { syncCodexAutoCompactLimit: false }
   })
   try {
     const initial = await worker.request('guard.getState')
@@ -1355,8 +1576,10 @@ test('kernel throttles verified Bot discovery and builds focus and queued chat C
     assert.equal(calls.length, 4)
     assert.ok((await kernel.botChatsOpen('chat-id', 'test-bot')).ok)
     assert.ok((await kernel.sendChatMessage('chat-id', CLAUDE_COMPACT_INSTRUCTION)).ok)
+    assert.ok((await kernel.sendChatMessage('orca_session_id:agy-chat', '/compact')).ok)
     assert.deepEqual(calls[4], ['bot', 'chats', 'open', 'chat-id', '--bot', 'test-bot', '--focus', '--environment', 'local', '--json'])
     assert.deepEqual(calls[5], ['agent', 'send', 'orca_session_id:chat-id', CLAUDE_COMPACT_INSTRUCTION, '--environment', 'local', '--json'])
+    assert.deepEqual(calls[6], ['agent', 'send', 'orca_session_id:agy-chat', '/compact', '--environment', 'local', '--json'])
   } finally {
     await rm(home, { recursive: true, force: true })
   }
@@ -1474,4 +1697,8 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   } finally {
     await worker.deactivate()
   }
+})
+
+test('leaves the host Codex config byte-for-byte unchanged across worker tests', () => {
+  assert.equal(snapshotHostCodexConfig(), hostCodexConfigBeforeTests)
 })

@@ -1,5 +1,18 @@
-import { defaultRoutingRules, defaultStageFenceConfig } from './orchestration.mjs'
-export { compileOrchestrationPrompt, defaultRoutingRules, defaultStageFenceConfig, migrateRoutingRule, normalizeStageFence, RULE_MARKER } from './orchestration.mjs'
+import { defaultPrompts, defaultRoutingRules, defaultStageFenceConfig, PROMPT_BOX_MAX } from './orchestration.mjs'
+export {
+  compileOrchestrationPrompt,
+  compilePrompts,
+  defaultPrompts,
+  defaultRelayPromptText,
+  defaultRoutingRules,
+  defaultStageFenceConfig,
+  defaultWorkerFencePromptText,
+  migrateRoutingRule,
+  normalizePrompts,
+  normalizeStageFence,
+  PROMPT_BOX_MAX,
+  RULE_MARKER
+} from './orchestration.mjs'
 
 export const depthTiers = [
   'short_light',
@@ -146,6 +159,16 @@ export interface StageFenceConfig {
   customRule: string
 }
 
+export interface PromptBox {
+  enabled: boolean
+  text: string
+}
+
+export interface PromptsConfig {
+  relayPrompt: PromptBox
+  workerFencePrompt: PromptBox
+}
+
 export type DispatchConfig = {
   enablePromptInjection: boolean
   autoCompactEnabled: boolean
@@ -158,6 +181,7 @@ export type DispatchConfig = {
   agentRoutesIngestMode: AgentRoutesIngestMode
   routingRules: RoutingRule[]
   stageFenceConfig: StageFenceConfig
+  prompts: PromptsConfig
 }
 
 export const configDefaults: DispatchConfig = {
@@ -171,7 +195,8 @@ export const configDefaults: DispatchConfig = {
   extraOrchestrationNotes: '大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。',
   agentRoutesIngestMode: 'auto',
   routingRules: defaultRoutingRules,
-  stageFenceConfig: defaultStageFenceConfig
+  stageFenceConfig: defaultStageFenceConfig,
+  prompts: defaultPrompts
 }
 
 export const limits = {
@@ -179,6 +204,7 @@ export const limits = {
   maxContextTokens: { min: 20_000, max: 1_000_000 },
   compactCommandMax: 120,
   extraNotesMax: 4000,
+  promptBoxMax: PROMPT_BOX_MAX,
   maxRules: 32,
   minTurnsContextFloor: 50_000,
   cooldownTurns: 8,
@@ -367,13 +393,19 @@ export type CompactActionResult = CompactAssist & {
 
 export type OpenSessionResult = { ok: boolean; mode?: 'focused_chat' | 'focused_terminal' | 'opened_workspace'; reason?: string; hint: string }
 
-export type OmczRoutesExportPayload = { format: 'omcz-routes.v1'; rules: RoutingRule[]; stageFenceConfig?: StageFenceConfig }
+export type OmczRoutesExportPayload = {
+  format: 'omcz-routes.v1'
+  rules: RoutingRule[]
+  stageFenceConfig?: StageFenceConfig
+  prompts?: PromptsConfig
+}
 
 export type RoutesImportResult = {
   rules: RoutingRule[]
   matchedTargets: number
   unmatchedTargets: number
   stageFenceConfig?: StageFenceConfig
+  prompts?: PromptsConfig
   saved: boolean
 }
 
@@ -395,7 +427,7 @@ declare module 'orca' {
     'dispatch.get': { input: LedgerQuery | undefined; output: LedgerPage }
     'dispatch.refresh': { output: { scanning: boolean } }
     'dispatch.config.get': { output: DispatchConfig }
-    'dispatch.config.save': { input: { config: DispatchConfig }; output: DispatchConfig }
+    'dispatch.config.save': { input: { config: Omit<DispatchConfig, 'prompts'> & { prompts?: PromptsConfig } }; output: DispatchConfig }
     'dispatch.openSession': { input: { key: string; mode?: DeepLinkHistoryMode }; output: OpenSessionResult }
     'routes.export': { output: OmczRoutesExportPayload }
     'routes.import': { input: { json: unknown; persist?: boolean }; output: RoutesImportResult }

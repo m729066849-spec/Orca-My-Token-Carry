@@ -1,12 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  compileOrchestrationPrompt,
+  compilePrompts,
   compileRoutingMatrix,
-  compileStagePlaybook,
-  compileWorkerFence,
   defaultRoutingRules,
   migrateRoutingRule,
+  normalizePrompts,
   normalizeStageFence
 } from '../src/orchestration.mjs'
 
@@ -23,8 +22,12 @@ function readPolicy() {
   const rules = Array.isArray(storage?.routingRules)
     ? storage.routingRules.map(migrateRoutingRule).filter(Boolean).slice(0, 32)
     : defaultRoutingRules
-  const fence = normalizeStageFence(storage?.stageFenceConfig)
-  return { rules, fence }
+  const rawPrompts = storage?.promptBoxes ?? ((storage?.relayPrompt || storage?.workerFencePrompt)
+    ? { relayPrompt: storage.relayPrompt, workerFencePrompt: storage.workerFencePrompt }
+    : undefined)
+  const stageFenceConfig = normalizeStageFence(storage?.stageFenceConfig)
+  const prompts = normalizePrompts(rawPrompts, storage?.stageFenceConfig)
+  return { rules, prompts, stageFenceConfig }
 }
 
 const tools = [
@@ -43,13 +46,13 @@ const tools = [
     name: 'omtc_stage_playbook',
     summary: '读取协调层长程四棒拆单教案。',
     properties: {},
-    render: ({ fence }) => compileStagePlaybook(fence) || '四棒拆单教案已停用。'
+    render: ({ prompts: { relayPrompt } }) => (relayPrompt.enabled && relayPrompt.text) || '四棒拆单教案已停用。'
   },
   {
     name: 'omtc_worker_fence',
     summary: '读取当前 Worker 的职责与自检边界。',
     properties: {},
-    render: ({ fence }) => compileWorkerFence(fence) || 'Worker 职责围栏已停用。'
+    render: ({ prompts: { workerFencePrompt } }) => (workerFencePrompt.enabled && workerFencePrompt.text) || 'Worker 职责围栏已停用。'
   }
 ]
 
@@ -86,12 +89,12 @@ function handleFrame(frame) {
   let result
   switch (method) {
     case 'initialize': {
-      const { rules, fence } = readPolicy()
+      const { rules, prompts } = readPolicy()
       result = {
         protocolVersion: protocolVersions.has(params?.protocolVersion) ? params.protocolVersion : '2025-11-25',
         capabilities: { tools: {} },
         serverInfo: { name: 'omtc-orchestration', version: '0.3.1' },
-        instructions: compileOrchestrationPrompt(rules, fence)
+        instructions: compilePrompts(prompts, rules)
       }
       break
     }

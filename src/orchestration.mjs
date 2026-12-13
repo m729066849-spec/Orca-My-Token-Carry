@@ -74,11 +74,59 @@ export function compileWorkerFence(config) {
   ].filter(Boolean).join('\n')
 }
 
-export function compileOrchestrationPrompt(rules, config, notes = '') {
+export const PROMPT_BOX_MAX = 16000
+export const defaultRelayPromptText = compileStagePlaybook(defaultStageFenceConfig)
+export const defaultWorkerFencePromptText = compileWorkerFence(defaultStageFenceConfig)
+export const defaultPrompts = {
+  relayPrompt: { enabled: true, text: defaultRelayPromptText },
+  workerFencePrompt: { enabled: true, text: defaultWorkerFencePromptText }
+}
+
+function normalizePromptBox(node, defaultText) {
+  return {
+    enabled: typeof node?.enabled === 'boolean' ? node.enabled : true,
+    text: typeof node?.text === 'string' ? node.text.trim().slice(0, PROMPT_BOX_MAX) : defaultText
+  }
+}
+
+export function normalizePrompts(raw, legacyFence, legacyNotes, defaultLegacyNotes = '') {
+  const boxes = record(raw)
+  const prototype = boxes && Object.getPrototypeOf(boxes)
+  if (boxes && (prototype === Object.prototype || prototype === null) &&
+      (Object.hasOwn(boxes, 'relayPrompt') || Object.hasOwn(boxes, 'workerFencePrompt'))) {
+    return {
+      relayPrompt: normalizePromptBox(boxes.relayPrompt, defaultRelayPromptText),
+      workerFencePrompt: normalizePromptBox(boxes.workerFencePrompt, defaultWorkerFencePromptText)
+    }
+  }
+
+  const fence = normalizeStageFence(legacyFence)
+  const trimmedNotes = typeof legacyNotes === 'string' ? legacyNotes.trim() : ''
+  const notes = trimmedNotes === defaultLegacyNotes.trim() ? '' : trimmedNotes
+  const relay = [compileStagePlaybook(fence), notes].filter(Boolean).join('\n\n')
+  const workerFence = compileWorkerFence({ ...fence, workerFenceEnabled: true })
+  return {
+    relayPrompt: { enabled: Boolean(relay), text: (relay || defaultRelayPromptText).slice(0, PROMPT_BOX_MAX) },
+    workerFencePrompt: {
+      enabled: fence.workerFenceEnabled !== false,
+      text: (workerFence || defaultWorkerFencePromptText).slice(0, PROMPT_BOX_MAX)
+    }
+  }
+}
+
+export function compilePrompts(prompts, rules) {
   const matrix = compileRoutingMatrix(rules)
-  const sections = [matrix, compileStagePlaybook(config), compileWorkerFence(config), notes.trim()].filter(Boolean)
+  const body = [
+    prompts?.relayPrompt?.enabled && prompts.relayPrompt.text?.trim(),
+    prompts?.workerFencePrompt?.enabled && prompts.workerFencePrompt.text?.trim()
+  ].filter(Boolean).join('\n\n')
+  const sections = [matrix, body].filter(Boolean)
   if (sections.length && !matrix) sections.unshift(RULE_MARKER)
   return sections.join('\n\n')
+}
+
+export function compileOrchestrationPrompt(rules, fence, notes = '') {
+  return compilePrompts(normalizePrompts(null, fence, notes), rules)
 }
 
 export const defaultRoutingRules = [

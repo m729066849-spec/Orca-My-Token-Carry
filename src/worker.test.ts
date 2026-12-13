@@ -31,12 +31,16 @@ import {
 import {
   canonicalModelStem,
   compileOrchestrationPrompt,
+  compilePrompts,
   configDefaults,
+  defaultPrompts,
+  defaultRelayPromptText,
   defaultStageFenceConfig,
   defaultRoutingRules,
   limits,
   matchImportedRouteTarget,
   migrateRoutingRule,
+  normalizePrompts,
   occupancyCategories,
   RULE_MARKER,
   stripModelRouteGroupPrefix,
@@ -307,7 +311,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.3.3')
+  assert.equal(manifest.version, '0.3.4')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -610,8 +614,9 @@ test('parses kernel CLI payloads and compiles UI routing matrix synchronously in
         enabled: true
       }
     ]
+    const { prompts: _prompts, ...legacyConfig } = configDefaults
     await worker.request('dispatch.config.save', {
-      config: { ...configDefaults, routingRules: customRules, extraOrchestrationNotes: '优先跑单测。' }
+      config: { ...legacyConfig, routingRules: customRules, extraOrchestrationNotes: '优先跑单测。' }
     })
     const updated = await worker.hooks.fire('agent.prompt.before', {
       agent: 'codex',
@@ -1599,34 +1604,154 @@ test('Orca CLI failures retain their structured message from stdout or stderr', 
   }
 })
 
-test('StageFence config compiles four stages and persists across new and old route exports', async () => {
+test('prompt boxes save and hot-inject independently, with priority over legacy fields', async () => {
   const { worker, host } = await createFixture()
   try {
     const config = await worker.request('dispatch.config.get')
     assert.deepEqual(config.stageFenceConfig, defaultStageFenceConfig)
-    const text = compileOrchestrationPrompt(config.routingRules, config.stageFenceConfig)
-    for (const term of ['①', '②', '③', '④', 'static_only', 'tsc --noEmit', 'node --check', 'git diff --check']) {
-      assert.ok(text.includes(term), term)
+    assert.deepEqual(config.prompts, defaultPrompts)
+    for (const term of ['长程四棒拆单铁律', '①', '②', '③', '④']) {
+      assert.ok(config.prompts.relayPrompt.text.includes(term), term)
     }
-    const adjusted = { ...config.stageFenceConfig, selfCheckBoundary: 'code_only' as const, customRule: '完成编码后交给下一棒。' }
-    const saved = await worker.request('dispatch.config.save', { config: { ...config, stageFenceConfig: adjusted } })
-    assert.deepEqual(saved.stageFenceConfig, adjusted)
-    const original = await worker.request('routes.export')
-    assert.deepEqual(original.stageFenceConfig, adjusted)
-    const legacy = await worker.request('routes.import', { json: { format: original.format, rules: original.rules } })
-    assert.equal(legacy.saved, true)
-    assert.deepEqual((await worker.request('dispatch.config.get')).stageFenceConfig, adjusted)
+    for (const term of ['static_only', 'tsc --noEmit', 'node --check', 'git diff --check']) {
+      assert.ok(config.prompts.workerFencePrompt.text.includes(term), term)
+    }
 
-    const updated = { ...adjusted, selfCheckBoundary: 'unit_15s' as const, playbookEnabled: false }
-    const imported = await worker.request('routes.import', { json: { ...original, stageFenceConfig: updated } })
-    assert.deepEqual(imported.stageFenceConfig, updated)
-    assert.deepEqual(host.data().storage.stageFenceConfig, updated)
-    const launch = await worker.hooks.fire('agent.prompt.before', {
-      agent: 'codex', terminalId: 't-fence', inputKind: 'launch', prompt: '做本棒工作'
+    const relayText = '自定义协调段落\n  保留内部缩进。'
+    const workerText = '自定义执行段落\n  保留内部缩进。'
+    const save = (relayEnabled: boolean, workerEnabled: boolean) => worker.request('dispatch.config.save', {
+      config: {
+        ...config,
+        routingRules: [],
+        extraOrchestrationNotes: '旧版备注',
+        stageFenceConfig: { ...config.stageFenceConfig, customRule: '旧版围栏' },
+        prompts: {
+          relayPrompt: { enabled: relayEnabled, text: relayText },
+          workerFencePrompt: { enabled: workerEnabled, text: workerText }
+        }
+      }
     })
-    assert.ok(launch.kind === 'continue' && launch.event.prompt.includes('15 秒'))
-    assert.ok(launch.kind === 'continue' && launch.event.prompt.includes(updated.customRule))
-    assert.ok(launch.kind === 'continue' && !launch.event.prompt.includes('四棒拆单'))
+    const prompt = '做本棒工作'
+    const launch = () => worker.hooks.fire('agent.prompt.before', {
+      agent: 'codex', terminalId: 't-fence', inputKind: 'launch', prompt
+    })
+    const saved = await save(true, true)
+    assert.deepEqual(host.data().storage.promptBoxes, saved.prompts)
+    const both = await launch()
+    assert.equal(both.kind === 'continue' && both.event.prompt, [RULE_MARKER, relayText, workerText, prompt].join('\n\n'))
+    await save(false, true)
+    const fenceOnly = await launch()
+    assert.equal(fenceOnly.kind === 'continue' && fenceOnly.event.prompt, [RULE_MARKER, workerText, prompt].join('\n\n'))
+    await save(true, false)
+    const relayOnly = await launch()
+    assert.equal(relayOnly.kind === 'continue' && relayOnly.event.prompt, [RULE_MARKER, relayText, prompt].join('\n\n'))
+    const disabled = await save(false, false)
+    assert.equal(compilePrompts(disabled.prompts, disabled.routingRules), '')
+    const unchanged = await launch()
+    assert.equal(unchanged.kind === 'continue' && unchanged.event.prompt, prompt)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('normalizes partial prompt boxes without consulting legacy fields', () => {
+  const text = '自'.repeat(limits.promptBoxMax)
+  const fenceOff = { ...defaultStageFenceConfig, playbookEnabled: false, workerFenceEnabled: false }
+  assert.deepEqual(normalizePrompts({ relayPrompt: { enabled: false, text: `  ${text}截断  ` } }, fenceOff, '旧备注'), {
+    relayPrompt: { enabled: false, text },
+    workerFencePrompt: defaultPrompts.workerFencePrompt
+  })
+  assert.deepEqual(normalizePrompts({ workerFencePrompt: { text: '  ' } }, fenceOff, '旧备注'), {
+    relayPrompt: defaultPrompts.relayPrompt,
+    workerFencePrompt: { enabled: true, text: '' }
+  })
+})
+
+test('hydrate migrates legacy settings once and keeps later edits across restarts', async () => {
+  const stageFenceConfig = {
+    ...defaultStageFenceConfig,
+    selfCheckBoundary: 'unit_15s',
+    playbookEnabled: false,
+    workerFenceEnabled: false,
+    customRule: '围栏自定义规则'
+  }
+  const notes = '自定义备注第一行\n  自定义备注第二行'
+  const settings = { extraOrchestrationNotes: `  ${notes}\n` }
+  const first = await createFixture({ storage: { stageFenceConfig, routingRules: [] }, settings })
+  let editedStorage: Record<string, JsonValue>
+  try {
+    const config = await first.worker.request('dispatch.config.get')
+    assert.deepEqual(config.prompts.relayPrompt, { enabled: true, text: notes })
+    assert.equal(config.prompts.workerFencePrompt.enabled, false)
+    assert.ok(config.prompts.workerFencePrompt.text.includes('15 秒'))
+    assert.ok(config.prompts.workerFencePrompt.text.endsWith(stageFenceConfig.customRule))
+    assert.deepEqual(first.host.data().storage.promptBoxes, config.prompts)
+    assert.equal(compilePrompts(config.prompts, config.routingRules), `${RULE_MARKER}\n\n${notes}`)
+    await first.worker.request('dispatch.config.save', {
+      config: {
+        ...config,
+        prompts: {
+          relayPrompt: { enabled: false, text: '修改后的协调提示词' },
+          workerFencePrompt: { enabled: true, text: '修改后的执行提示词' }
+        }
+      }
+    })
+    editedStorage = first.host.data().storage
+  } finally {
+    await first.worker.deactivate()
+  }
+  const restarted = await createFixture({ storage: editedStorage, settings })
+  try {
+    const config = await restarted.worker.request('dispatch.config.get')
+    assert.deepEqual(config.prompts, {
+      relayPrompt: { enabled: false, text: '修改后的协调提示词' },
+      workerFencePrompt: { enabled: true, text: '修改后的执行提示词' }
+    })
+    assert.deepEqual(restarted.host.data().storage.promptBoxes, editedStorage.promptBoxes)
+  } finally {
+    await restarted.worker.deactivate()
+  }
+})
+
+test('route packages round-trip prompt boxes and migrate legacy-only packages', async () => {
+  const { worker, host } = await createFixture()
+  try {
+    const config = await worker.request('dispatch.config.get')
+    const prompts = {
+      relayPrompt: { enabled: false, text: '导出的协调提示词' },
+      workerFencePrompt: { enabled: true, text: '导出的执行提示词' }
+    }
+    await worker.request('dispatch.config.save', { config: { ...config, routingRules: [], prompts } })
+    const exported = await worker.request('routes.export')
+    assert.deepEqual(exported.prompts, prompts)
+    assert.deepEqual(exported.stageFenceConfig, config.stageFenceConfig)
+
+    const stageFenceConfig = {
+      ...defaultStageFenceConfig, selfCheckBoundary: 'unit_15s', playbookEnabled: false, workerFenceEnabled: false
+    }
+    const legacy = await worker.request('routes.import', {
+      json: { format: exported.format, rules: [], stageFenceConfig }
+    })
+    assert.equal(legacy.saved, true)
+    assert.deepEqual(legacy.stageFenceConfig, stageFenceConfig)
+    assert.deepEqual(host.data().storage.stageFenceConfig, stageFenceConfig)
+    assert.deepEqual(legacy.prompts?.relayPrompt, { enabled: false, text: defaultRelayPromptText })
+    assert.equal(legacy.prompts?.workerFencePrompt.enabled, false)
+    assert.ok(legacy.prompts?.workerFencePrompt.text.includes('15 秒'))
+    assert.deepEqual(host.data().storage.promptBoxes, legacy.prompts)
+    assert.equal(compilePrompts(legacy.prompts, legacy.rules), '')
+
+    const preview = await worker.request('routes.import', {
+      json: { format: exported.format, rules: [], ...prompts }, persist: false
+    })
+    assert.deepEqual(preview.prompts, prompts)
+    assert.deepEqual(host.data().storage.promptBoxes, legacy.prompts)
+    const restored = await worker.request('routes.import', { json: exported })
+    assert.deepEqual(restored.prompts, prompts)
+    assert.deepEqual(host.data().storage.promptBoxes, prompts)
+    assert.deepEqual(await worker.request('routes.export'), exported)
+    assert.deepEqual(worker.posts.filter(post => post.event === 'dispatch.routes.updated').at(-1)?.payload, restored)
   } finally {
     await worker.deactivate()
   }
@@ -1699,13 +1824,14 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   }
 })
 
-test('panel UI exposes v0.3.3 Codex config.toml sync controls, capability badges, and unique DOM IDs', () => {
+test('panel UI exposes v0.3.4 Codex config.toml sync controls, capability badges, and unique DOM IDs', () => {
   const root = process.cwd()
   const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
   const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
   const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
 
-  assert.ok(html.includes('v0.3.3'))
+  assert.ok(html.includes('v0.3.4'))
+  assert.equal(html.includes('0.3.3'), false)
   assert.equal(html.includes('0.3.2'), false)
   assert.equal(js.includes('0.3.2'), false)
 

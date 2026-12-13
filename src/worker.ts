@@ -20,12 +20,13 @@ import { planCompact } from './compact-channel'
 import { catalogFromSessions, createKernelBridge, mergeKernelAgents, normalizeCatalog, type BotChatInfo, type KernelBridge, type KernelDeps } from './kernel'
 import { readSessionLinks, type SessionLink } from './session-links'
 import {
-  compileOrchestrationPrompt,
+  compilePrompts,
   configDefaults,
   defaultRoutingRules,
   limits,
   matchImportedRouteTarget,
   migrateRoutingRule,
+  normalizePrompts,
   normalizeStageFence,
   RULE_MARKER,
   stripModelRouteGroupPrefix,
@@ -41,6 +42,7 @@ import {
   type LedgerQuery,
   type OmczRoutesExportPayload,
   type OpenSessionResult,
+  type PromptsConfig,
   type RoutesImportResult,
   type RoutingRule,
   type RouteTarget,
@@ -53,6 +55,7 @@ const PAGE_SIZE = 24
 const MAX_COMPACT_LOGS = 20
 const STORAGE_RULES = 'routingRules'
 const STORAGE_STAGE_FENCE = 'stageFenceConfig'
+const STORAGE_PROMPTS = 'promptBoxes'
 const STORAGE_KERNEL = 'kernelCatalog'
 const STORAGE_LOGS = 'compactLogs'
 const STORAGE_COOLDOWNS = 'compactCooldowns'
@@ -123,9 +126,16 @@ function mapImportedRoutes(json: unknown, catalog: KernelCatalog): RoutesImportR
     else unmatchedTargets++
     return target
   }
+  const hasPrompts = Object.hasOwn(payload, 'prompts')
+  const hasTopLevelPrompts = Object.hasOwn(payload, 'relayPrompt') || Object.hasOwn(payload, 'workerFencePrompt')
+  const stageFence = payload.stageFenceConfig === undefined ? undefined : normalizeStageFence(payload.stageFenceConfig)
+  const prompts = hasPrompts || hasTopLevelPrompts
+    ? normalizePrompts(hasPrompts ? payload.prompts : payload)
+    : stageFence && normalizePrompts(undefined, payload.stageFenceConfig)
   return {
     rules: rules.map(rule => ({ ...rule, primary: match(rule.primary), fallbacks: rule.fallbacks.map(match) })),
-    ...(payload.stageFenceConfig === undefined ? {} : { stageFenceConfig: normalizeStageFence(payload.stageFenceConfig) }),
+    ...(stageFence ? { stageFenceConfig: stageFence } : {}),
+    ...(prompts ? { prompts } : {}),
     matchedTargets,
     unmatchedTargets,
     saved: false
@@ -135,7 +145,8 @@ function mapImportedRoutes(json: unknown, catalog: KernelCatalog): RoutesImportR
 function normalizeConfig(
   settings: Partial<Record<SettingKey, unknown>>,
   rules?: unknown,
-  stageFence?: unknown
+  stageFence?: unknown,
+  storedPrompts?: unknown
 ): DispatchConfig {
   const bool = (v: unknown, fb: boolean) => typeof v === 'boolean' ? v : fb
   const integer = (v: unknown, range: { min: number; max: number }, fb: number) =>
@@ -158,7 +169,8 @@ function normalizeConfig(
     extraOrchestrationNotes: notes,
     agentRoutesIngestMode: settings.agentRoutesIngestMode === 'confirm' ? 'confirm' : 'auto',
     routingRules: normalizeRules(rules),
-    stageFenceConfig: normalizeStageFence(stageFence)
+    stageFenceConfig: normalizeStageFence(stageFence),
+    prompts: normalizePrompts(storedPrompts, stageFence, notes, configDefaults.extraOrchestrationNotes)
   }
 }
 
@@ -250,7 +262,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   let config: DispatchConfig = { ...configDefaults, routingRules: structuredClone(defaultRoutingRules) }
   let codexSync: CodexSyncResult = { synced: false, configuredLimit: null }
-  const compile = () => compileOrchestrationPrompt(config.routingRules, config.stageFenceConfig, config.extraOrchestrationNotes)
+  const compile = () => compilePrompts(config.prompts, config.routingRules)
   let compiledPrompt = compile()
   let catalog: KernelCatalog = { agents: [], syncedAt: now(), source: 'cache' }
   let catalogSync: Promise<KernelCatalog> | undefined
@@ -457,29 +469,40 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }
 
   async function reloadConfig(): Promise<void> {
-    const [settings, rules, stageFence] = await Promise.all([
+    const [settings, rules, stageFence, storedPrompts] = await Promise.all([
       orca.settings.get().catch(() => config),
       orca.storage.get(STORAGE_RULES).catch(() => config.routingRules),
-      orca.storage.get(STORAGE_STAGE_FENCE).catch(() => config.stageFenceConfig)
+      orca.storage.get(STORAGE_STAGE_FENCE).catch(() => config.stageFenceConfig),
+      orca.storage.get(STORAGE_PROMPTS).catch(() => config.prompts)
     ])
-    await applySettingsConfig(normalizeConfig(settings, rules, stageFence))
+    await applySettingsConfig(normalizeConfig(settings, rules, stageFence, storedPrompts))
   }
 
-  async function storeRoutingConfig(rules: RoutingRule[], stageFence?: DispatchConfig['stageFenceConfig']): Promise<void> {
+  async function storeRoutingConfig(
+    rules: RoutingRule[],
+    stageFence?: DispatchConfig['stageFenceConfig'],
+    prompts?: PromptsConfig
+  ): Promise<void> {
     await orca.storage.set(STORAGE_RULES, rules as unknown as JsonValue)
     if (stageFence && JSON.stringify(stageFence) !== JSON.stringify(config.stageFenceConfig)) {
       await orca.storage.set(STORAGE_STAGE_FENCE, stageFence as unknown as JsonValue)
     }
+    if (prompts) await orca.storage.set(STORAGE_PROMPTS, prompts as unknown as JsonValue)
   }
 
   async function saveImportedRoutes(result: RoutesImportResult): Promise<RoutesImportResult> {
     try {
-      await storeRoutingConfig(result.rules, result.stageFenceConfig)
+      await storeRoutingConfig(result.rules, result.stageFenceConfig, result.prompts)
     } catch (error) {
       await reloadConfig()
       throw error
     }
-    applyConfig({ ...config, routingRules: result.rules, stageFenceConfig: result.stageFenceConfig ?? config.stageFenceConfig })
+    applyConfig({
+      ...config,
+      routingRules: result.rules,
+      stageFenceConfig: result.stageFenceConfig ?? config.stageFenceConfig,
+      prompts: result.prompts ?? config.prompts
+    })
     const saved = { ...result, saved: true }
     orca.panels.post('dispatch.routes.updated', saved)
     return saved
@@ -1007,7 +1030,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       void queueSettings(async () => {
         const current = await orca.settings.get().catch(() => undefined)
         if (current && !signal.aborted) {
-          await applySettingsConfig(normalizeConfig(current, config.routingRules, config.stageFenceConfig))
+          await applySettingsConfig(normalizeConfig(current, config.routingRules, config.stageFenceConfig, config.prompts))
         }
       }).catch(() => {})
     }, 25)
@@ -1029,7 +1052,10 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const localCatalogReady = orca.storage.get(STORAGE_KERNEL).catch(() => null)
     .then(raw => refreshLocalCatalog(normalizeCatalog(raw)))
   const hydrate = queueSettings(async () => {
-    const [storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime, storedStageFence] = await Promise.all([
+    const [
+      storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime,
+      storedStageFence, storedPrompts
+    ] = await Promise.all([
       orca.settings.get().catch(() => ({})),
       orca.storage.get(STORAGE_RULES).catch(() => null),
       orca.storage.get(STORAGE_LOGS).catch(() => null),
@@ -1037,7 +1063,8 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       orca.storage.get(STORAGE_ASSIST_AT).catch(() => null),
       orca.storage.get(STORAGE_DAILY_STAT).catch(() => null),
       orca.storage.get(STORAGE_ROUTES_MTIME).catch(() => null),
-      orca.storage.get(STORAGE_STAGE_FENCE).catch(() => null)
+      orca.storage.get(STORAGE_STAGE_FENCE).catch(() => null),
+      orca.storage.get(STORAGE_PROMPTS).catch(() => config.prompts)
     ])
     if (signal.aborted) return
     compactLogs = normalizeCompactLogs(storedLogs)
@@ -1045,7 +1072,10 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     compactAssistAt = normalizeCooldowns(storedAssistAt)
     compactDailyStat = normalizeCompactDailyStat(storedDailyStat, now())
     if (typeof storedMtime === 'number' && Number.isFinite(storedMtime)) lastAgentRoutesMtimeMs = storedMtime
-    await applySettingsConfig(normalizeConfig(storedSettings, storedRules, storedStageFence), true)
+    await applySettingsConfig(normalizeConfig(storedSettings, storedRules, storedStageFence, storedPrompts), true)
+    if (storedPrompts == null) {
+      await orca.storage.set(STORAGE_PROMPTS, config.prompts as unknown as JsonValue).catch(() => {})
+    }
     if (Array.isArray(storedLogs) && storedLogs.length !== compactLogs.length) await persistLogsAndCooldowns()
     if (Array.isArray(storedRules) && storedRules.some(rule => typeof object(rule).agent === 'string')) {
       await orca.storage.set(STORAGE_RULES, config.routingRules as unknown as JsonValue).catch(() => {})
@@ -1104,11 +1134,12 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const raw = input?.config
     if (!raw || typeof raw !== 'object') throw new Error('配置载荷无效')
     return queueSettings(async () => {
+      const stageFence = raw.stageFenceConfig ?? config.stageFenceConfig
       const next = normalizeConfig({
         ...raw,
         guardShowWaiting: raw.guardShowWaiting ?? config.guardShowWaiting,
         syncCodexAutoCompactLimit: raw.syncCodexAutoCompactLimit ?? config.syncCodexAutoCompactLimit
-      }, raw.routingRules, raw.stageFenceConfig ?? config.stageFenceConfig)
+      }, raw.routingRules, stageFence, config.prompts)
       if (
         next.maxContextTokens !== raw.maxContextTokens ||
         next.maxTurnsInterval !== raw.maxTurnsInterval ||
@@ -1116,13 +1147,21 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       ) {
         throw new Error('阈值或压缩指令不在允许范围内')
       }
+      if (raw.prompts !== undefined) {
+        next.prompts = normalizePrompts(raw.prompts)
+      } else if (raw.stageFenceConfig !== undefined || raw.extraOrchestrationNotes !== undefined) {
+        next.prompts = normalizePrompts(undefined, stageFence,
+          typeof raw.extraOrchestrationNotes === 'string' ? raw.extraOrchestrationNotes : '')
+      } else {
+        next.prompts = config.prompts
+      }
       try {
         for (const key of settingKeys) {
           if (next[key] !== config[key]) {
             await orca.settings.set(key, next[key] ?? false)
           }
         }
-        await storeRoutingConfig(next.routingRules, next.stageFenceConfig)
+        await storeRoutingConfig(next.routingRules, next.stageFenceConfig, next.prompts)
         await applySettingsConfig(next, true)
       } catch (error) {
         await reloadConfig()
@@ -1147,6 +1186,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return {
       format: 'omcz-routes.v1',
       stageFenceConfig: config.stageFenceConfig,
+      prompts: config.prompts,
       rules: config.routingRules.map(rule => ({
         ...rule,
         primary: exportTarget(rule.primary),

@@ -5,6 +5,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { defaultPrompts, RULE_MARKER } from '../src/orchestration.mjs'
 
 const repo = process.cwd()
 const server = 'mcp/omtc-orchestration.mjs'
@@ -99,6 +100,7 @@ test('MCP newline frames initialize, list and call tools using live storage and 
       const listed = await call('tools/list')
       assert.deepEqual(listed.tools.map(tool => tool.name),
         ['omtc_route_lookup', 'omtc_stage_playbook', 'omtc_worker_fence'])
+      assert.ok(listed.tools.every(tool => tool.annotations.readOnlyHint === true))
       assert.match(listed.tools[0].description, /录入路由/)
       assert.match(listed.tools[1].description, /③/)
       assert.match(listed.tools[2].description, /初始围栏规则/)
@@ -108,12 +110,41 @@ test('MCP newline frames initialize, list and call tools using live storage and 
       assert.match(route.content[0].text, /热更路由/)
       const fence = await call('tools/call', { name: 'omtc_worker_fence' })
       assert.match(fence.content[0].text, /热更围栏规则/)
+
+      const relayPrompt = { enabled: true, text: '定制协调指令\n  保留内部缩进' }
+      const workerFencePrompt = { enabled: true, text: '定制执行指令\n  保留内部缩进' }
+      const state = { routingRules: [], stageFenceConfig: { customRule: '旧围栏规则' } }
+      const toolText = async (name: string) => (await call('tools/call', { name })).content[0].text
+      const instructions = async () => (await call('initialize', { protocolVersion: '2025-06-18' })).instructions
+      await writeFile(storage, JSON.stringify({ ...state, promptBoxes: { relayPrompt, workerFencePrompt } }))
+      assert.equal(await instructions(), [RULE_MARKER, relayPrompt.text, workerFencePrompt.text].join('\n\n'))
+      assert.equal(await toolText('omtc_stage_playbook'), relayPrompt.text)
+      assert.equal(await toolText('omtc_worker_fence'), workerFencePrompt.text)
+
+      await writeFile(storage, JSON.stringify({
+        ...state,
+        promptBoxes: {
+          relayPrompt: { ...relayPrompt, enabled: false },
+          workerFencePrompt: { ...workerFencePrompt, enabled: false }
+        }
+      }))
+      assert.equal(await instructions(), '')
+      assert.equal(await toolText('omtc_stage_playbook'), '四棒拆单教案已停用。')
+      assert.equal(await toolText('omtc_worker_fence'), 'Worker 职责围栏已停用。')
+
+      await writeFile(storage, JSON.stringify({ ...state, relayPrompt, workerFencePrompt: { enabled: true, text: ' ' } }))
+      assert.equal(await instructions(), [RULE_MARKER, relayPrompt.text].join('\n\n'))
+      assert.equal(await toolText('omtc_stage_playbook'), relayPrompt.text)
+      assert.equal(await toolText('omtc_worker_fence'), 'Worker 职责围栏已停用。')
+
       await rm(storage)
       const fallback = await call('tools/call', { name: 'omtc_route_lookup' })
       assert.match(fallback.content[0].text, /检索调研/)
       const initAfterRemoval = await call('initialize', { protocolVersion: '2024-11-05' })
       assert.match(initAfterRemoval.instructions, /static_only/)
       assert.doesNotMatch(initAfterRemoval.instructions, /热更/)
+      assert.equal(await toolText('omtc_stage_playbook'), defaultPrompts.relayPrompt.text)
+      assert.equal(await toolText('omtc_worker_fence'), defaultPrompts.workerFencePrompt.text)
     })
   } finally {
     await rm(temp, { recursive: true, force: true })

@@ -344,11 +344,13 @@ function canCompactSession(row) {
   return Boolean(row.terminalId || row.orcaSessionId || row.botName)
 }
 
-function getCompactActionMeta(row) {
+function getCompactActionMeta(row, opts = {}) {
   if (!canCompactSession(row)) return null
-  const isTerminal = Boolean(row.terminalId && !row.botName && row.liveKind !== 'chat')
-  const isClaudeChat = Boolean(!isTerminal && row.agent === 'claude' && row.orcaSessionId)
-  if (isTerminal || isClaudeChat) {
+  const isAutoSupported = row.compactCapability
+    ? row.compactCapability === 'auto_supported'
+    : (Boolean(row.terminalId && !row.botName && row.liveKind !== 'chat') ||
+       Boolean(row.agent === 'claude' && row.orcaSessionId))
+  if (isAutoSupported) {
     return {
       mode: 'direct',
       label: '🗜️ 立即压缩',
@@ -357,17 +359,18 @@ function getCompactActionMeta(row) {
       btnClass: 'btn-danger-soft'
     }
   }
+  const isManualCta = Boolean(opts.emphasizeManual || row.compactStatus === 'manual_required')
   return {
     mode: 'assist',
-    label: '📋 复制 /compact 并开窗',
+    label: isManualCta ? '📋 复制 /compact 并打开窗口' : '📋 复制 /compact 并开窗',
     busyLabel: '处理中…',
     title: 'Orca 未开放该客户端后台压缩 RPC，点击将自动复制 /compact 并打开所属窗口',
-    btnClass: 'btn-warn-soft'
+    btnClass: isManualCta ? 'btn-warn-cta' : 'btn-warn-soft'
   }
 }
 
-function renderCompactBtnHtml(row) {
-  const meta = getCompactActionMeta(row)
+function renderCompactBtnHtml(row, opts = {}) {
+  const meta = getCompactActionMeta(row, opts)
   if (!meta) return ''
   const isSending = state.sendingCompactKey === row.key
   return `
@@ -1065,43 +1068,115 @@ function renderRoutingTab() {
   }).join('')
 }
 
-function getHistoricalHighWaterlineSessions() {
-  const source = state.overviewPool.length ? state.overviewPool : (state.ledger?.sessions || [])
-  return source
-    .filter(row => !row.running && (row.needsCompact || (row.waterlineRatio || 0) >= 0.75))
-    .sort((a, b) => (b.waterlineRatio || 0) - (a.waterlineRatio || 0) || b.updatedAt - a.updatedAt)
-    .slice(0, 8)
+function getGuardStatusMeta(row) {
+  const status = row?.compactStatus || (row?.needsCompact ? 'pending_turn_end' : 'waterline_ok')
+  if (status === 'dispatched') {
+    return {
+      status,
+      label: '✅ 已自动下发 /compact',
+      pillClass: 'pill-ok',
+      detail: row?.compactStatusDetail || ''
+    }
+  }
+  if (status === 'manual_required') {
+    return {
+      status,
+      label: '🔔 超限需手动 · 复制 /compact 并跳转',
+      pillClass: 'pill-warning',
+      detail: row?.compactStatusDetail || '请在原生 Chat 输入框粘贴 /compact 并回车执行压缩'
+    }
+  }
+  if (status === 'pending_turn_end') {
+    return {
+      status,
+      label: '⏳ 运行中超限 · 待本轮结束自动下发',
+      pillClass: 'pill-warning',
+      detail: row?.compactStatusDetail || '等待本轮结束后在安全点下发 /compact'
+    }
+  }
+  return {
+    status: 'waterline_ok',
+    label: '🟢 水位正常',
+    pillClass: 'pill-ok',
+    detail: row?.compactStatusDetail || ''
+  }
+}
+
+function renderCapabilityBadgeHtml(row) {
+  const cap = row?.compactCapability
+  if (cap === 'manual_slash_only') {
+    return `<span class="pill pill-compact pill-cap-manual" title="Orca 未开放该客户端后台压缩 RPC，需在原生 Chat 输入框粘贴 /compact">需原生框粘贴 /compact</span>`
+  }
+  return `<span class="pill pill-compact pill-cap-auto" title="支持由 omtc 在空闲安全点自动下发 /compact">支持后台自动 /compact</span>`
 }
 
 function renderGuardTab() {
   const g = state.guard
   const cfg = state.draftConfig || g?.config
+  const showWaiting = Boolean(g?.config?.guardShowWaiting)
+  const toggleShowWaiting = Boolean(cfg?.guardShowWaiting ?? g?.config?.guardShowWaiting)
+  const hiddenIdleCount = g?.hiddenIdleCount ?? 0
+  const waitingCount = g?.waitingCount ?? 0
+
   if (cfg) {
     $('#cfg-auto-compact').checked = Boolean(cfg.autoCompactEnabled)
+    const showWaitingEl = $('#cfg-guard-show-waiting')
+    if (showWaitingEl) showWaitingEl.checked = toggleShowWaiting
     if (document.activeElement !== $('#cfg-max-context')) $('#cfg-max-context').value = String(cfg.maxContextTokens ?? 150000)
     if (document.activeElement !== $('#cfg-max-turns')) $('#cfg-max-turns').value = String(cfg.maxTurnsInterval ?? 40)
     if (document.activeElement !== $('#cfg-compact-cmd')) $('#cfg-compact-cmd').value = cfg.compactCommand || '/compact'
   }
 
+  const waitingHintEl = $('#guard-waiting-hint')
+  if (waitingHintEl) {
+    waitingHintEl.textContent = waitingCount > 0
+      ? `当前有 ${waitingCount} 个等待输入会话（已隐藏 ${hiddenIdleCount} 个闲置/历史会话）`
+      : `默认仅展示运行中会话，已自动隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+  }
+
   const maxCtx = cfg?.maxContextTokens || 150000
-  const online = g?.onlineSessions || []
-  $('#online-count-badge').textContent = `${online.length} 在线`
+  const maxTurns = cfg?.maxTurnsInterval || 40
+  const online = (g?.onlineSessions || []).filter(row =>
+    row.isActivelyRunning || (showWaiting && (row.liveState === 'waiting' || row.liveState === 'blocked'))
+  )
+  const shownWaitingCount = showWaiting
+    ? online.filter(row => !row.isActivelyRunning && (row.liveState === 'waiting' || row.liveState === 'blocked')).length
+    : 0
+  $('#online-count-badge').textContent = shownWaitingCount > 0
+    ? `运行中 ${online.length}（含 ${shownWaitingCount} 等待）· 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+    : `运行中 ${online.length} · 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+
   const waterList = $('#online-waterline-list')
   if (!online.length) {
-    waterList.innerHTML = `<div class="empty-state">当前无在线活跃会话</div>`
+    const waitingExtra = !showWaiting && waitingCount > 0
+      ? `（另有 ${waitingCount} 个等待输入会话未展开）`
+      : ''
+    waterList.innerHTML = `
+      <div class="empty-state guard-empty-state">
+        <div class="guard-empty-title">当前无运行中会话</div>
+        <div class="muted-text">已隐藏 ${hiddenIdleCount} 个闲置/历史会话${waitingExtra}；历史会话账单可在「📊 内容占用剖析」查看</div>
+      </div>
+    `
   } else {
     waterList.innerHTML = online.map(row => {
       const pct = Math.min(100, Math.round((row.waterlineRatio || 0) * 100))
       const tone = row.needsCompact || pct >= 100 ? 'over' : pct >= 70 ? 'warn' : 'ok'
-      const stateLabel = row.liveState === 'working' ? '运行中' : row.liveState === 'waiting' || row.liveState === 'blocked' ? '等待中' : '空闲'
+      const stateLabel = row.liveState === 'working' ? '运行中' : row.liveState === 'waiting' || row.liveState === 'blocked' ? '等待中' : '运行中'
       const stateTone = row.liveState === 'working' ? 'info' : 'ok'
       const openLabel = getOpenSessionLabel(row)
-      const compactBtn = renderCompactBtnHtml(row)
+      const statusMeta = getGuardStatusMeta(row)
+      const isManualRequired = statusMeta.status === 'manual_required'
+      const compactBtn = renderCompactBtnHtml(row, { emphasizeManual: isManualRequired })
+      const toolStepsSuffix = Number(row.toolSteps) > 0 ? ` · ${row.toolSteps} 工具步` : ''
+      const cardCls = isManualRequired ? 'manual-required' : tone === 'over' ? 'over' : ''
+      const detailHtml = statusMeta.detail
+        ? `<div class="waterline-status-detail ${isManualRequired || statusMeta.status === 'pending_turn_end' ? 'is-warn' : ''}">${esc(statusMeta.detail)}</div>`
+        : ''
       return `
-        <div class="waterline-card ${tone === 'over' ? 'over' : ''}">
+        <div class="waterline-card ${cardCls}">
           <div class="waterline-head">
             <div class="session-title-wrap">
-              <span class="live-dot ${row.liveState || 'done'}"></span>
+              <span class="live-dot ${row.liveState || 'working'}"></span>
               ${renderSessionLinkHtml(row.key, row.title, { title: openLabel })}
             </div>
             <div class="log-badges">
@@ -1109,49 +1184,26 @@ function renderGuardTab() {
               <span class="pill pill-${stateTone}">${stateLabel}</span>
             </div>
           </div>
+          <div class="waterline-status-bar">
+            <span class="pill ${statusMeta.pillClass}" title="${esc(statusMeta.detail || statusMeta.label)}">${esc(statusMeta.label)}</span>
+            ${renderCapabilityBadgeHtml(row)}
+          </div>
+          ${detailHtml}
           <div class="waterline-meter">
             <div class="waterline-fill ${tone}" style="width:${Math.max(4, pct)}%"></div>
           </div>
-          <div class="waterline-foot">
-            <span class="mono muted-text">${esc(row.workspace)} · ${fmtTokens(row.currentContext)} / ${fmtTokens(maxCtx)} · ${row.turns}轮</span>
-            <div class="waterline-actions">
-              <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${openLabel}</button>
-              ${compactBtn}
+          <div class="waterline-metrics">
+            <div class="waterline-metric-line">
+              <span class="waterline-metric-k">当前单次窗口</span>
+              <span class="waterline-metric-v mono ${tone === 'over' ? 'hot' : tone === 'warn' ? 'warm' : ''}">${fmtTokens(row.currentContext)} / ${fmtTokens(maxCtx)} · ${row.turns} / ${maxTurns} 轮${toolStepsSuffix}</span>
             </div>
-          </div>
-        </div>
-      `
-    }).join('')
-  }
-
-  const historical = getHistoricalHighWaterlineSessions()
-  $('#history-waterline-badge').textContent = `${historical.length} 条`
-  const histList = $('#history-waterline-list')
-  if (!historical.length) {
-    histList.innerHTML = `<div class="empty-state">暂无超限或高水位历史会话</div>`
-  } else {
-    histList.innerHTML = historical.map(row => {
-      const pct = Math.min(100, Math.round((row.waterlineRatio || 0) * 100))
-      const tone = row.needsCompact || pct >= 100 ? 'over' : 'warn'
-      const openLabel = getOpenSessionLabel(row)
-      const compactBtn = renderCompactBtnHtml(row)
-      return `
-        <div class="waterline-card ${tone === 'over' ? 'over' : ''}">
-          <div class="waterline-head">
-            <div class="session-title-wrap">
-              <span class="live-dot" title="历史会话"></span>
-              ${renderSessionLinkHtml(row.key, row.title, { title: openLabel })}
+            <div class="waterline-metric-line">
+              <span class="waterline-metric-k">累计工作量</span>
+              <span class="waterline-metric-v mono">${fmtTokens(row.totalInputTokens)}<span class="waterline-metric-note">仅计账单/审计，不参与单轮水位超限</span></span>
             </div>
-            <div class="log-badges">
-              ${renderSessionMorphBadges(row, { compact: true })}
-              <span class="pill ${tone === 'over' ? 'pill-danger' : 'pill-warning'}">${row.needsCompact ? '已超限' : `${pct}% 水位`}</span>
-            </div>
-          </div>
-          <div class="waterline-meter">
-            <div class="waterline-fill ${tone}" style="width:${Math.max(4, pct)}%"></div>
           </div>
           <div class="waterline-foot">
-            <span class="mono muted-text">${esc(row.workspace)} · ${fmtTokens(row.currentContext)} / ${fmtTokens(maxCtx)} · ${row.turns}轮</span>
+            <span class="mono muted-text">${esc(row.workspace)} · ${esc(row.agent)}</span>
             <div class="waterline-actions">
               <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${openLabel}</button>
               ${compactBtn}
@@ -1164,26 +1216,60 @@ function renderGuardTab() {
 
   const logs = g?.compactLogs || []
   $('#log-count-badge').textContent = `${logs.length} 条`
+  const dailyStat = g?.compactDailyStat
+  const autoOk = typeof dailyStat?.autoOk === 'number'
+    ? dailyStat.autoOk
+    : logs.filter(item => item.ok && item.trigger === 'auto').length
+  const dedupManualLogCount = new Set(
+    logs.filter(item => !item.ok && item.action === 'copy_and_paste').map(item => item.sessionKey)
+  ).size
+  const dailyManualRemind = typeof dailyStat?.manualRemind === 'number' ? dailyStat.manualRemind : 0
+  const manualCount = dedupManualLogCount > 0 ? dedupManualLogCount : dailyManualRemind
+
+  const kpiHtml = `
+    <div class="guard-kpi-strip" role="region" aria-label="守卫生效自检摘要">
+      <span class="guard-kpi-pill ok" title="统计日期：${esc(dailyStat?.day || '今日')}（CLI / Claude 渠道已接收的自动 /compact 下发次数）">✅ 今日自动下发: <strong>${autoOk}</strong> 次（CLI / Claude 渠道已接收）</span>
+      <span class="guard-kpi-pill warn" title="今日累计去重提醒 ${dailyManualRemind} 次 · 当前列表去重 ${dedupManualLogCount} 个会话">🔔 待手动压缩提醒: <strong>${manualCount}</strong> 个会话（冷却去重，零刷屏）</span>
+    </div>
+  `
+
   const logList = $('#compact-log-list')
   if (!logs.length) {
-    logList.innerHTML = `<div class="empty-state">暂无 /compact 触发记录（超限空闲时将自动记录）</div>`
+    logList.innerHTML = `${kpiHtml}<div class="empty-state">暂无 /compact 触发记录（超限空闲安全点将自动记录）</div>`
   } else {
-    logList.innerHTML = logs.map(item => `
-      <div class="log-row">
-        <div class="log-head">
-          <div class="log-badges">
-            <span class="pill ${item.trigger === 'auto' ? 'pill-accent' : 'pill-info'}">${item.trigger === 'auto' ? '自动' : '手动'}</span>
-            <span class="pill pill-muted">${item.channel === 'chat' ? '💬 Chat' : '⌨️ CLI'}</span>
-            <span class="pill ${item.ok ? 'pill-ok' : item.action === 'copy_and_paste' ? 'pill-warning' : 'pill-danger'}">${item.ok ? '✓ 已提交' : item.action === 'copy_and_paste' ? '📋 需手动粘贴' : '✗ 失败'}</span>
+    const rowsHtml = logs.map(item => {
+      const isRemind = !item.ok && item.action === 'copy_and_paste'
+      const statusCls = item.ok ? 'pill-ok' : isRemind ? 'pill-remind' : 'pill-danger'
+      const statusLabel = item.ok
+        ? '✅ 已自动下发'
+        : isRemind
+          ? '🔔 待手动 /compact（已去重）'
+          : '✗ 下发失败'
+      const copyCmd = item.copyText || '/compact'
+      const quickCopyHtml = isRemind
+        ? `<div class="log-quick-actions"><button type="button" class="btn btn-warn-soft btn-xs" data-copy-compact="${esc(copyCmd)}" title="复制 ${esc(copyCmd)}，随后点击左侧会话跳转粘贴执行">📋 复制 /compact</button></div>`
+        : ''
+      return `
+        <div class="log-row ${isRemind ? 'is-remind' : ''}">
+          <div class="log-head">
+            <div class="log-badges">
+              <span class="pill ${item.trigger === 'auto' ? 'pill-accent' : 'pill-info'}">${item.trigger === 'auto' ? '自动' : '手动'}</span>
+              <span class="pill pill-muted">${item.channel === 'chat' ? '💬 Chat' : '⌨️ CLI'}</span>
+              <span class="pill ${statusCls}">${statusLabel}</span>
+            </div>
+            <span class="muted-text mono">${fmtClock(item.timestamp)}</span>
           </div>
-          <span class="muted-text mono">${fmtClock(item.timestamp)}</span>
+          <div class="log-session-row">
+            <div class="session-title-wrap">
+              ${renderSessionLinkHtml(item.sessionKey, item.sessionTitle, { sm: true })}
+            </div>
+            ${quickCopyHtml}
+          </div>
+          <div class="log-detail mono">${esc(item.workspace)} · ${item.turns}轮 · ${fmtTokens(item.contextTokens)} · ${esc(item.detail)}</div>
         </div>
-        <div class="session-title-wrap">
-          ${renderSessionLinkHtml(item.sessionKey, item.sessionTitle, { sm: true })}
-        </div>
-        <div class="log-detail mono">${esc(item.workspace)} · ${item.turns}轮 · ${fmtTokens(item.contextTokens)} · ${esc(item.detail)}</div>
-      </div>
-    `).join('')
+      `
+    }).join('')
+    logList.innerHTML = `${kpiHtml}${rowsHtml}`
   }
 }
 
@@ -1259,7 +1345,7 @@ async function handleSendCompact(key) {
         copied.ok ? 'info' : 'warn'
       )
     } else if (res?.ok) {
-      const detail = res.hint || res.detail || res.entry?.detail || '已提交压缩'
+      const detail = res.hint || res.detail || res.entry?.detail || '已自动下发 /compact 指令（渠道已接收）'
       showToast(`✓ ${detail}`, 'ok')
     } else {
       const detail = res?.hint || res?.detail || res?.entry?.detail || '压缩提交失败'
@@ -1489,6 +1575,18 @@ function bindEvents() {
     if (link) {
       e.stopPropagation()
       void handleOpenSession(link.dataset.openSession)
+      return
+    }
+    const copyCompactBtn = e.target.closest('[data-copy-compact]')
+    if (copyCompactBtn) {
+      e.stopPropagation()
+      const copyText = copyCompactBtn.dataset.copyCompact || '/compact'
+      void copyTextToClipboard(copyText).then(res => {
+        showToast(
+          res.ok ? `📋 已复制 ${copyText}，点击会话标题跳转后粘贴回车即可执行压缩` : `剪贴板复制失败，请手动输入 ${copyText}`,
+          res.ok ? 'info' : 'warn'
+        )
+      })
       return
     }
     const compactBtn = e.target.closest('[data-send-compact]')
@@ -1967,16 +2065,29 @@ function bindEvents() {
     })
   })
 
+  $('#cfg-guard-show-waiting')?.addEventListener('change', async (e) => {
+    const guardShowWaiting = e.target.checked
+    const saved = await saveConfig(
+      { guardShowWaiting },
+      guardShowWaiting ? '✓ 水位榜已包含等待输入会话' : '✓ 水位榜已切回仅展示运行中会话',
+      { preserveRoutingDraft: true }
+    )
+    if (saved) await fetchGuard()
+  })
+
   $('#btn-save-guard').addEventListener('click', () => {
     const maxContextTokens = Number.parseInt($('#cfg-max-context').value, 10)
     const maxTurnsInterval = Number.parseInt($('#cfg-max-turns').value, 10)
     const compactCommand = $('#cfg-compact-cmd').value.trim() || '/compact'
     const autoCompactEnabled = $('#cfg-auto-compact').checked
+    const guardShowWaiting = Boolean($('#cfg-guard-show-waiting')?.checked)
     void saveConfig(
-      { autoCompactEnabled, maxContextTokens, maxTurnsInterval, compactCommand },
+      { autoCompactEnabled, guardShowWaiting, maxContextTokens, maxTurnsInterval, compactCommand },
       '✓ 自动压缩守卫阈值已保存生效',
       { preserveRoutingDraft: true }
-    )
+    ).then(saved => {
+      if (saved) void fetchGuard()
+    })
   })
 }
 

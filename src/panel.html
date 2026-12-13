@@ -13,7 +13,7 @@
           <div class="brand">
             <span class="brand-dot" id="scan-dot"></span>
             <span class="brand-title">omtc</span>
-            <span class="brand-ver" aria-label="omtc v0.3.1">v0.3.1</span>
+            <span class="brand-ver" aria-label="omtc v0.3.2">v0.3.2</span>
           </div>
           <div class="topbar-actions">
             <span class="pill pill-muted" id="top-summary-badge">载入中…</span>
@@ -350,6 +350,17 @@
               </label>
             </div>
 
+            <div class="switch-row compact-switch-row">
+              <div class="switch-text">
+                <div class="fence-sub-title">同时展示等待输入会话</div>
+                <div class="muted-text" id="guard-waiting-hint">默认仅展示运行中会话，自动隐藏闲置/历史会话</div>
+              </div>
+              <label class="toggle sm" title="开启后在水位榜中一并展示 waiting / blocked 会话">
+                <input type="checkbox" id="cfg-guard-show-waiting" />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
             <div class="divider"></div>
 
             <div class="form-grid">
@@ -380,17 +391,11 @@
             </div>
           </div>
 
-          <div class="section-header">
-            <span class="section-title">当前在线会话实时上下文水位榜</span>
-            <span class="pill pill-muted" id="online-count-badge">0 在线</span>
+          <div class="section-header section-header-wrap">
+            <span class="section-title">运行中会话实时上下文水位榜</span>
+            <span class="pill pill-muted" id="online-count-badge">运行中 0 · 已隐藏 0 个闲置/历史会话</span>
           </div>
           <div id="online-waterline-list" class="waterline-list"></div>
-
-          <div class="section-header">
-            <span class="section-title">高水位 / 超限历史会话</span>
-            <span class="pill pill-muted" id="history-waterline-badge">0 条</span>
-          </div>
-          <div id="history-waterline-list" class="waterline-list"></div>
 
           <div class="section-header">
             <span class="section-title">最近自动 / 手动 /compact 触发记录</span>

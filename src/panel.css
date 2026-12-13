@@ -1379,12 +1379,44 @@ html.light .waterline-card.manual-required {
   background: var(--tone-ok-bg);
   color: var(--tone-ok);
   border-color: rgba(16, 185, 129, 0.24);
+  max-width: none;
+}
+
+.pill-cap-engine {
+  background: var(--tone-info-bg);
+  color: var(--tone-info);
+  border-color: rgba(56, 189, 248, 0.3);
+  max-width: none;
+}
+
+html.light .pill-cap-engine {
+  border-color: rgba(2, 132, 199, 0.28);
 }
 
 .pill-cap-manual {
   background: var(--muted);
   color: var(--muted-fg);
   border-color: var(--input-border);
+  max-width: none;
+}
+
+#codex-sync-status-row {
+  margin-bottom: 10px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--muted);
+  border: 1px solid var(--border);
+}
+
+#codex-sync-status-row .kernel-sync-info {
+  gap: 3px;
+  width: 100%;
+}
+
+#codex-sync-status-row .sync-sub {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
 }
 
 .waterline-metrics {

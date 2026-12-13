@@ -1699,6 +1699,42 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   }
 })
 
+test('panel UI exposes v0.3.3 Codex config.toml sync controls, capability badges, and unique DOM IDs', () => {
+  const root = process.cwd()
+  const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
+  const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
+  const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
+
+  assert.ok(html.includes('v0.3.3'))
+  assert.equal(html.includes('0.3.2'), false)
+  assert.equal(js.includes('0.3.2'), false)
+
+  for (const id of ['cfg-sync-codex', 'codex-sync-status-row', 'codex-sync-badge', 'codex-sync-label', 'codex-sync-meta']) {
+    assert.ok(html.includes(`id="${id}"`), `Missing #${id} in src/panel.html`)
+  }
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
+  assert.equal(new Set(ids).size, ids.length, 'Duplicate DOM id found in src/panel.html')
+
+  for (const token of [
+    'engine_native_auto',
+    '⚡ 引擎自动压缩（手动兜底）',
+    '⚡ Codex 引擎原生自动压缩已托管',
+    '⚡ 引擎原生自动压缩',
+    '⚡ 原生 /compact 通道',
+    'codexEngineSync',
+    'syncCodexAutoCompactLimit',
+    '#cfg-sync-codex',
+    '#codex-sync-badge',
+    '#codex-sync-label',
+    '#codex-sync-meta'
+  ]) {
+    assert.ok(js.includes(token), `Missing "${token}" in src/panel-ui.js`)
+  }
+
+  assert.ok(css.includes('.pill-cap-engine'))
+  assert.ok(css.includes('#codex-sync-status-row'))
+})
+
 test('leaves the host Codex config byte-for-byte unchanged across worker tests', () => {
   assert.equal(snapshotHostCodexConfig(), hostCodexConfigBeforeTests)
 })

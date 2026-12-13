@@ -13,7 +13,7 @@
           <div class="brand">
             <span class="brand-dot" id="scan-dot"></span>
             <span class="brand-title">omtc</span>
-            <span class="brand-ver" aria-label="omtc v0.3.2">v0.3.2</span>
+            <span class="brand-ver" aria-label="omtc v0.3.3">v0.3.3</span>
           </div>
           <div class="topbar-actions">
             <span class="pill pill-muted" id="top-summary-badge">载入中…</span>
@@ -342,7 +342,7 @@
             <div class="switch-row">
               <div class="switch-text">
                 <div class="card-title">超限自动发送 /compact 守卫</div>
-                <div class="muted-text">仅在活跃会话 working → done/waiting 空闲安全点触发，含 ≥8 轮 &amp; ≥180 秒冷却锁</div>
+                <div class="muted-text">CLI 终端与 Antigravity / Claude Chat 在 working → done/waiting 空闲安全点自动下发（含 ≥8 轮 &amp; ≥180 秒冷却锁）；Codex 同步 config.toml 后由引擎原生自动压缩</div>
               </div>
               <label class="toggle">
                 <input type="checkbox" id="cfg-auto-compact" />
@@ -361,7 +361,28 @@
               </label>
             </div>
 
+            <div class="switch-row compact-switch-row">
+              <div class="switch-text">
+                <div class="fence-sub-title">同步阈值至 Codex 引擎 (config.toml)</div>
+                <div class="muted-text" id="codex-sync-hint">把单轮红线写入 ~/.codex/config.toml 的 model_auto_compact_token_limit</div>
+              </div>
+              <label class="toggle sm" title="启用后 Codex 走引擎原生自动压缩，不再提示手动 /compact">
+                <input type="checkbox" id="cfg-sync-codex" />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+
             <div class="divider"></div>
+
+            <div class="kernel-sync-row" id="codex-sync-status-row">
+              <div class="kernel-sync-info">
+                <div class="kernel-sync-head">
+                  <span class="pill pill-muted" id="codex-sync-badge">读取中</span>
+                  <span class="sync-status" id="codex-sync-label">Codex config.toml 同步状态</span>
+                </div>
+                <span class="sync-sub muted-text" id="codex-sync-meta"></span>
+              </div>
+            </div>
 
             <div class="form-grid">
               <div class="field">

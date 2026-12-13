@@ -346,16 +346,26 @@ function canCompactSession(row) {
 
 function getCompactActionMeta(row, opts = {}) {
   if (!canCompactSession(row)) return null
+  const isEngineNative = row.compactCapability === 'engine_native_auto'
   const isAutoSupported = row.compactCapability
-    ? row.compactCapability === 'auto_supported'
+    ? (row.compactCapability === 'auto_supported' || isEngineNative)
     : (Boolean(row.terminalId && !row.botName && row.liveKind !== 'chat') ||
-       Boolean(row.agent === 'claude' && row.orcaSessionId))
+       Boolean((row.agent === 'claude' || row.agent === 'antigravity') && row.orcaSessionId))
+  if (isEngineNative) {
+    return {
+      mode: 'direct',
+      label: '⚡ 引擎自动压缩（手动兜底）',
+      busyLabel: '提交中…',
+      title: 'Codex 已同步 ~/.codex/config.toml 原生自动压缩；点击可手动兜底触发 /compact',
+      btnClass: 'btn-accent-soft'
+    }
+  }
   if (isAutoSupported) {
     return {
       mode: 'direct',
       label: '🗜️ 立即压缩',
       busyLabel: '提交中…',
-      title: '运行中自动排队在本轮结束后压缩，手动无视冷却锁',
+      title: '运行中自动排队在本轮结束后压缩（CLI 终端 / Antigravity & Claude Chat），手动无视冷却锁',
       btnClass: 'btn-danger-soft'
     }
   }
@@ -364,7 +374,7 @@ function getCompactActionMeta(row, opts = {}) {
     mode: 'assist',
     label: isManualCta ? '📋 复制 /compact 并打开窗口' : '📋 复制 /compact 并开窗',
     busyLabel: '处理中…',
-    title: 'Orca 未开放该客户端后台压缩 RPC，点击将自动复制 /compact 并打开所属窗口',
+    title: '当前未启用自动压缩通道（Codex 可开启 config.toml 同步），点击将复制 /compact 并打开所属窗口',
     btnClass: isManualCta ? 'btn-warn-cta' : 'btn-warn-soft'
   }
 }
@@ -1078,6 +1088,14 @@ function getGuardStatusMeta(row) {
       detail: row?.compactStatusDetail || ''
     }
   }
+  if (row?.compactCapability === 'engine_native_auto') {
+    return {
+      status: 'waterline_ok',
+      label: '⚡ Codex 引擎原生自动压缩已托管',
+      pillClass: 'pill-ok',
+      detail: row?.compactStatusDetail || 'config.toml 已同步阈值，超限由 Codex 引擎自动压缩'
+    }
+  }
   if (status === 'manual_required') {
     return {
       status,
@@ -1104,10 +1122,16 @@ function getGuardStatusMeta(row) {
 
 function renderCapabilityBadgeHtml(row) {
   const cap = row?.compactCapability
-  if (cap === 'manual_slash_only') {
-    return `<span class="pill pill-compact pill-cap-manual" title="Orca 未开放该客户端后台压缩 RPC，需在原生 Chat 输入框粘贴 /compact">需原生框粘贴 /compact</span>`
+  if (cap === 'engine_native_auto') {
+    return `<span class="pill pill-compact pill-cap-engine" title="Codex 引擎按 config.toml 原生自动压缩">⚡ 引擎原生自动压缩</span>`
   }
-  return `<span class="pill pill-compact pill-cap-auto" title="支持由 omtc 在空闲安全点自动下发 /compact">支持后台自动 /compact</span>`
+  if (cap === 'manual_slash_only') {
+    return `<span class="pill pill-compact pill-cap-manual" title="当前未启用自动压缩通道（Codex 可开启 config.toml 同步），需在原生 Chat 输入框粘贴 /compact">需原生框粘贴 /compact</span>`
+  }
+  if (cap === 'auto_supported' && row?.agent === 'antigravity') {
+    return `<span class="pill pill-compact pill-cap-auto" title="Antigravity 原生 /compact 通道，实测直接触发系统 CHECKPOINT">⚡ 原生 /compact 通道</span>`
+  }
+  return `<span class="pill pill-compact pill-cap-auto" title="支持由 omtc 在空闲安全点自动下发 /compact（CLI 终端 / Claude Chat 排队通道）">支持后台自动 /compact</span>`
 }
 
 function renderGuardTab() {
@@ -1122,9 +1146,41 @@ function renderGuardTab() {
     $('#cfg-auto-compact').checked = Boolean(cfg.autoCompactEnabled)
     const showWaitingEl = $('#cfg-guard-show-waiting')
     if (showWaitingEl) showWaitingEl.checked = toggleShowWaiting
+    const syncEl = $('#cfg-sync-codex')
+    if (syncEl) syncEl.checked = Boolean(cfg?.syncCodexAutoCompactLimit)
     if (document.activeElement !== $('#cfg-max-context')) $('#cfg-max-context').value = String(cfg.maxContextTokens ?? 150000)
     if (document.activeElement !== $('#cfg-max-turns')) $('#cfg-max-turns').value = String(cfg.maxTurnsInterval ?? 40)
     if (document.activeElement !== $('#cfg-compact-cmd')) $('#cfg-compact-cmd').value = cfg.compactCommand || '/compact'
+  }
+
+  const cs = g?.codexEngineSync
+  const syncBadge = $('#codex-sync-badge')
+  const syncLabel = $('#codex-sync-label')
+  const syncMeta = $('#codex-sync-meta')
+  if (cs && syncBadge && syncLabel && syncMeta) {
+    if (!cs.enabled) {
+      syncBadge.className = 'pill pill-muted'
+      syncBadge.textContent = '已关闭'
+      syncLabel.textContent = '未启用 Codex config.toml 自动同步'
+      syncMeta.textContent = cs.configPath || '~/.codex/config.toml'
+    } else if (cs.error) {
+      syncBadge.className = 'pill pill-danger'
+      syncBadge.textContent = '写入失败'
+      syncLabel.textContent = '⚠ Codex config.toml 同步失败'
+      syncMeta.textContent = `${cs.error} · ${cs.configPath || ''}`
+    } else if (cs.synced) {
+      const limit = Number(cs.configuredLimit ?? cfg?.maxContextTokens ?? 150000)
+      syncBadge.className = 'pill pill-ok'
+      syncBadge.textContent = '已同步'
+      syncLabel.textContent = `⚡ Codex config.toml 已同步 ${limit.toLocaleString()}`
+      syncMeta.textContent = `model_auto_compact_token_limit = ${cs.configuredLimit} · ${cs.configPath}`
+    } else {
+      syncBadge.className = 'pill pill-muted'
+      syncBadge.textContent = '待同步'
+      syncLabel.textContent = '等待同步 Codex config.toml'
+      syncMeta.textContent = cs.configPath || ''
+    }
+    syncMeta.title = syncMeta.textContent
   }
 
   const waitingHintEl = $('#guard-waiting-hint')
@@ -1228,7 +1284,7 @@ function renderGuardTab() {
 
   const kpiHtml = `
     <div class="guard-kpi-strip" role="region" aria-label="守卫生效自检摘要">
-      <span class="guard-kpi-pill ok" title="统计日期：${esc(dailyStat?.day || '今日')}（CLI / Claude 渠道已接收的自动 /compact 下发次数）">✅ 今日自动下发: <strong>${autoOk}</strong> 次（CLI / Claude 渠道已接收）</span>
+      <span class="guard-kpi-pill ok" title="统计日期：${esc(dailyStat?.day || '今日')}（CLI 终端与 Antigravity / Claude Chat 渠道已接收的自动 /compact 下发次数；Codex 同步后由引擎原生处理）">✅ 今日自动下发: <strong>${autoOk}</strong> 次（CLI / Antigravity / Claude 渠道）</span>
       <span class="guard-kpi-pill warn" title="今日累计去重提醒 ${dailyManualRemind} 次 · 当前列表去重 ${dedupManualLogCount} 个会话">🔔 待手动压缩提醒: <strong>${manualCount}</strong> 个会话（冷却去重，零刷屏）</span>
     </div>
   `
@@ -2081,8 +2137,9 @@ function bindEvents() {
     const compactCommand = $('#cfg-compact-cmd').value.trim() || '/compact'
     const autoCompactEnabled = $('#cfg-auto-compact').checked
     const guardShowWaiting = Boolean($('#cfg-guard-show-waiting')?.checked)
+    const syncCodexAutoCompactLimit = Boolean($('#cfg-sync-codex')?.checked)
     void saveConfig(
-      { autoCompactEnabled, guardShowWaiting, maxContextTokens, maxTurnsInterval, compactCommand },
+      { autoCompactEnabled, guardShowWaiting, syncCodexAutoCompactLimit, maxContextTokens, maxTurnsInterval, compactCommand },
       '✓ 自动压缩守卫阈值已保存生效',
       { preserveRoutingDraft: true }
     ).then(saved => {
@@ -2113,6 +2170,7 @@ function subscribeWorker() {
       renderRoutingTab()
     } else if (state.draftConfig) {
       state.draftConfig.stageFenceConfig = normalizeStageFence(nextCfg.stageFenceConfig)
+      state.draftConfig.syncCodexAutoCompactLimit = nextCfg.syncCodexAutoCompactLimit
       renderStageFenceCard()
       $('#routing-preview').textContent = compilePreview(state.draftConfig)
     }

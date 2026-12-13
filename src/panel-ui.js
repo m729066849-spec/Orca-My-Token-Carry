@@ -42,6 +42,32 @@ const TASK_META = {
 
 const RULE_MARKER = '【Orca 编排模型路由矩阵】'
 
+const PROMPT_BOX_MAX = 16000
+
+const DEFAULT_RELAY_PROMPT = [
+  '【协调层 · 长程四棒拆单铁律】',
+  '① 免费层只读探路，核对事实、边界与行号，交付可执行的手术单。',
+  '② 主力按手术单纯编码，完成获准的自检后停手，交付改动和验证入口。',
+  '③ 免费层独立运行测试或压测，过滤和汇总日志，报告失败与复现入口。',
+  '④ 构建、发布和上线由独立阶段承接，取得明确授权后执行。'
+].join('\n')
+
+const DEFAULT_WORKER_FENCE_PROMPT = [
+  '【执行层 · Worker 单棒职责围栏】',
+  '只执行明确分派的阶段和文件范围，完成本棒即停手，报告改动、证据与接棒点。',
+  '编码棒自检（static_only）只许跑 tsc --noEmit、node --check、git diff --check 等秒级静态检查。严禁运行测试套件、压测、启动常驻服务或打包。',
+  '重型测试、全量测试套件和压测由独立验证棒承接。',
+  '严禁自行发布、部署或 SSH 上线。',
+  '未经用户明确要求，严禁推送分支或提交。'
+].join('\n')
+
+const DEFAULT_PROMPTS = {
+  relayPrompt: { enabled: true, text: DEFAULT_RELAY_PROMPT },
+  workerFencePrompt: { enabled: true, text: DEFAULT_WORKER_FENCE_PROMPT }
+}
+
+const DEFAULT_EXTRA_NOTES = '大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。'
+
 const DEFAULT_STAGE_FENCE = {
   playbookEnabled: true,
   workerFenceEnabled: true,
@@ -74,9 +100,10 @@ const state = {
   query: { search: '', depthTier: '', taskCategory: '', dominantOccupancy: '', page: 0 },
   ledger: null,
   overviewPool: [],
-  config: null,
-  draftConfig: null,
+  config: createDefaultConfig(),
+  draftConfig: createDefaultConfig(),
   routingDirty: false,
+  promptsDirty: false,
   catalog: null,
   guard: null,
   expandedKey: null,
@@ -95,7 +122,6 @@ const state = {
 let toastTimer = null
 let searchTimer = null
 let reloadTimer = null
-let customRuleSaveTimer = null
 
 const $ = (sel) => document.querySelector(sel)
 
@@ -238,26 +264,6 @@ function normalizeStageFence(raw) {
   }
 }
 
-function compileRoutingMatrix(rules) {
-  const valid = (target) => target && target.agent.trim() && target.model.trim()
-  const active = (rules || []).filter(r => r.enabled === true && r.taskName.trim() && valid(r.primary))
-  if (!active.length) return ''
-  const lines = [RULE_MARKER, '按任务类型分派 Worker，主路由不可用时按次级路由顺序尝试。']
-  const args = (target) =>
-    '--agent ' + target.agent.trim() + ' --model ' + target.model.trim() +
-    (target.effort && target.effort.trim() ? ' --effort ' + target.effort.trim() : '')
-  for (const r of active) {
-    const desc = r.taskDesc && r.taskDesc.trim() ? '（' + r.taskDesc.trim() + '）' : ''
-    const icon = r.icon?.trim() ? r.icon.trim() + ' ' : ''
-    lines.push('- ' + icon + r.taskName.trim() + desc)
-    lines.push('  主路由: ' + args(r.primary))
-    ;(r.fallbacks || []).filter(valid).forEach((target, index) => {
-      lines.push('  次级路由（备选' + (index + 1) + '）: ' + args(target))
-    })
-  }
-  return lines.join('\n')
-}
-
 function compileStagePlaybook(fence) {
   if (!fence.playbookEnabled) return ''
   return [
@@ -282,18 +288,89 @@ function compileWorkerFence(fence) {
   ].filter(Boolean).join('\n')
 }
 
-function compileOrchestrationPrompt(rules, stageFenceConfig, notes = '') {
-  const fence = normalizeStageFence(stageFenceConfig)
-  const matrix = compileRoutingMatrix(rules)
-  const sections = [matrix, compileStagePlaybook(fence), compileWorkerFence(fence), String(notes ?? '').trim()].filter(Boolean)
-  if (sections.length && !matrix) sections.unshift(RULE_MARKER)
-  return sections.join('\n\n')
+function normalizePromptBox(node, defaultText) {
+  return {
+    enabled: typeof node?.enabled === 'boolean' ? node.enabled : true,
+    text: typeof node?.text === 'string' ? node.text.trim().slice(0, PROMPT_BOX_MAX) : defaultText
+  }
 }
 
-function compilePreview(cfg) {
-  if (!cfg) return ''
-  const compiled = compileOrchestrationPrompt(cfg.routingRules || [], cfg.stageFenceConfig, cfg.extraOrchestrationNotes || '')
-  return compiled || '（未启用任何路由或拆单防越界规则，将跳过编排注入）'
+function normalizePrompts(raw, legacyFence, legacyNotes, defaultLegacyNotes = '') {
+  const boxes = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null
+  const prototype = boxes && Object.getPrototypeOf(boxes)
+  if (boxes && (prototype === Object.prototype || prototype === null) &&
+      (Object.hasOwn(boxes, 'relayPrompt') || Object.hasOwn(boxes, 'workerFencePrompt'))) {
+    return {
+      relayPrompt: normalizePromptBox(boxes.relayPrompt, DEFAULT_RELAY_PROMPT),
+      workerFencePrompt: normalizePromptBox(boxes.workerFencePrompt, DEFAULT_WORKER_FENCE_PROMPT)
+    }
+  }
+
+  const fence = normalizeStageFence(legacyFence)
+  const trimmedNotes = typeof legacyNotes === 'string' ? legacyNotes.trim() : ''
+  const notes = trimmedNotes === String(defaultLegacyNotes ?? '').trim() ? '' : trimmedNotes
+  const relay = [compileStagePlaybook(fence), notes].filter(Boolean).join('\n\n')
+  const workerFence = compileWorkerFence({ ...fence, workerFenceEnabled: true })
+  return {
+    relayPrompt: { enabled: Boolean(relay), text: (relay || DEFAULT_RELAY_PROMPT).slice(0, PROMPT_BOX_MAX) },
+    workerFencePrompt: {
+      enabled: fence.workerFenceEnabled !== false,
+      text: (workerFence || DEFAULT_WORKER_FENCE_PROMPT).slice(0, PROMPT_BOX_MAX)
+    }
+  }
+}
+
+function clonePrompts(prompts) {
+  const normalized = normalizePrompts(prompts)
+  return {
+    relayPrompt: { enabled: normalized.relayPrompt.enabled, text: normalized.relayPrompt.text },
+    workerFencePrompt: { enabled: normalized.workerFencePrompt.enabled, text: normalized.workerFencePrompt.text }
+  }
+}
+
+function createDefaultConfig() {
+  return {
+    enablePromptInjection: true,
+    autoCompactEnabled: true,
+    syncCodexAutoCompactLimit: true,
+    guardShowWaiting: false,
+    maxContextTokens: 150000,
+    maxTurnsInterval: 40,
+    compactCommand: '/compact',
+    extraOrchestrationNotes: DEFAULT_EXTRA_NOTES,
+    agentRoutesIngestMode: 'auto',
+    routingRules: structuredClone(DEFAULT_RULES),
+    stageFenceConfig: { ...DEFAULT_STAGE_FENCE },
+    prompts: clonePrompts(DEFAULT_PROMPTS)
+  }
+}
+
+function isPromptBoxFocused() {
+  const active = document.activeElement
+  return Boolean(active) && (active === $('#cfg-relay-prompt') || active === $('#cfg-worker-fence-prompt'))
+}
+
+function readDraftPromptsFromDom() {
+  const fallback = normalizePrompts(
+    state.draftConfig?.prompts ?? state.config?.prompts,
+    state.draftConfig?.stageFenceConfig ?? state.config?.stageFenceConfig,
+    state.draftConfig?.extraOrchestrationNotes ?? state.config?.extraOrchestrationNotes,
+    DEFAULT_EXTRA_NOTES
+  )
+  const relayEnabledEl = $('#cfg-relay-enabled')
+  const relayPromptEl = $('#cfg-relay-prompt')
+  const workerEnabledEl = $('#cfg-worker-fence-enabled')
+  const workerPromptEl = $('#cfg-worker-fence-prompt')
+  return normalizePrompts({
+    relayPrompt: {
+      enabled: relayEnabledEl ? Boolean(relayEnabledEl.checked) : fallback.relayPrompt.enabled,
+      text: relayPromptEl ? relayPromptEl.value : fallback.relayPrompt.text
+    },
+    workerFencePrompt: {
+      enabled: workerEnabledEl ? Boolean(workerEnabledEl.checked) : fallback.workerFencePrompt.enabled,
+      text: workerPromptEl ? workerPromptEl.value : fallback.workerFencePrompt.text
+    }
+  })
 }
 
 function initFilterOptions() {
@@ -986,45 +1063,30 @@ function renderDrawers() {
   }
 }
 
-function renderStageFenceCard() {
+function renderPromptBoxes() {
   const cfg = state.draftConfig || state.config
   if (!cfg) return
-  const fence = normalizeStageFence(cfg.stageFenceConfig)
+  const prompts = normalizePrompts(cfg.prompts, cfg.stageFenceConfig, cfg.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
 
-  const playbookInput = $('#cfg-stage-playbook')
-  const relayStrip = $('#stage-relay-strip')
-  const fenceInput = $('#cfg-worker-fence')
-  const fenceBody = $('#worker-fence-body')
-  const heavyInput = $('#cfg-ban-heavy-tests')
-  const deployInput = $('#cfg-ban-deploy')
-  const pushInput = $('#cfg-ban-unasked-push')
-  const customInput = $('#cfg-fence-custom-rule')
+  const relayEnabledEl = $('#cfg-relay-enabled')
+  const relayPromptEl = $('#cfg-relay-prompt')
+  const workerEnabledEl = $('#cfg-worker-fence-enabled')
+  const workerPromptEl = $('#cfg-worker-fence-prompt')
 
-  if (playbookInput) playbookInput.checked = fence.playbookEnabled
-  if (relayStrip) relayStrip.classList.toggle('is-disabled', !fence.playbookEnabled)
-  if (fenceInput) fenceInput.checked = fence.workerFenceEnabled
-  if (fenceBody) fenceBody.classList.toggle('is-disabled', !fence.workerFenceEnabled)
-
-  document.querySelectorAll('[data-self-check]').forEach(btn => {
-    const active = btn.dataset.selfCheck === fence.selfCheckBoundary
-    btn.classList.toggle('active', active)
-    btn.setAttribute('aria-checked', String(active))
-  })
-
-  if (heavyInput) {
-    heavyInput.checked = fence.banHeavyTests
-    heavyInput.closest('.redline-check')?.classList.toggle('checked', fence.banHeavyTests)
+  if (relayEnabledEl) relayEnabledEl.checked = prompts.relayPrompt.enabled
+  if (relayPromptEl) {
+    if (document.activeElement !== relayPromptEl) {
+      relayPromptEl.value = prompts.relayPrompt.text
+    }
+    relayPromptEl.classList.toggle('is-disabled', !prompts.relayPrompt.enabled)
   }
-  if (deployInput) {
-    deployInput.checked = fence.banDeploy
-    deployInput.closest('.redline-check')?.classList.toggle('checked', fence.banDeploy)
-  }
-  if (pushInput) {
-    pushInput.checked = fence.banUnaskedPush
-    pushInput.closest('.redline-check')?.classList.toggle('checked', fence.banUnaskedPush)
-  }
-  if (customInput && document.activeElement !== customInput) {
-    customInput.value = fence.customRule
+
+  if (workerEnabledEl) workerEnabledEl.checked = prompts.workerFencePrompt.enabled
+  if (workerPromptEl) {
+    if (document.activeElement !== workerPromptEl) {
+      workerPromptEl.value = prompts.workerFencePrompt.text
+    }
+    workerPromptEl.classList.toggle('is-disabled', !prompts.workerFencePrompt.enabled)
   }
 }
 
@@ -1032,15 +1094,11 @@ function renderRoutingTab() {
   renderKernelStatus()
   renderDrawers()
   renderIngestModePref()
-  renderStageFenceCard()
+  renderPromptBoxes()
   const cfg = state.draftConfig
   if (!cfg) return
 
   $('#cfg-enable-injection').checked = Boolean(cfg.enablePromptInjection)
-  if (document.activeElement !== $('#cfg-extra-notes')) {
-    $('#cfg-extra-notes').value = cfg.extraOrchestrationNotes || ''
-  }
-  $('#routing-preview').textContent = compilePreview(cfg)
   $('#routing-dirty-dot').classList.toggle('hidden', !state.routingDirty)
   updateUnmatchedIndicators()
 
@@ -1362,9 +1420,15 @@ async function fetchConfigAndModels() {
       orca.plugin.request('dispatch.config.get'),
       orca.plugin.request('kernel.getModels')
     ])
-    state.config = cfg
-    if (!state.routingDirty) {
-      state.draftConfig = structuredClone(cfg)
+    const normalizedCfg = {
+      ...cfg,
+      prompts: normalizePrompts(cfg.prompts, cfg.stageFenceConfig, cfg.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
+    }
+    state.config = normalizedCfg
+    if (!state.routingDirty && !state.promptsDirty) {
+      state.draftConfig = structuredClone(normalizedCfg)
+    } else if (state.draftConfig && !state.promptsDirty && !isPromptBoxFocused()) {
+      state.draftConfig.prompts = clonePrompts(normalizedCfg.prompts)
     }
     state.catalog = cat
     renderIngestModePref()
@@ -1424,20 +1488,28 @@ async function saveConfig(partial, successMsg, options = {}) {
   const next = { ...structuredClone(base), ...partial }
   try {
     const saved = await orca.plugin.request('dispatch.config.save', { config: next })
-    state.config = saved
+    const normalizedSaved = {
+      ...saved,
+      prompts: normalizePrompts(saved.prompts, saved.stageFenceConfig, saved.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
+    }
+    state.config = normalizedSaved
     if (preserveRoutingDraft && state.draftConfig) {
       for (const key of Object.keys(partial)) {
-        state.draftConfig[key] = structuredClone(saved[key])
+        state.draftConfig[key] = structuredClone(normalizedSaved[key])
+      }
+      if (JSON.stringify(state.draftConfig) === JSON.stringify(normalizedSaved)) {
+        state.routingDirty = false
       }
     } else {
-      state.draftConfig = structuredClone(saved)
+      state.draftConfig = structuredClone(normalizedSaved)
       state.routingDirty = false
+      state.promptsDirty = false
     }
     renderIngestModePref()
     renderRoutingTab()
     renderGuardTab()
     if (successMsg) showToast(successMsg, 'ok')
-    return saved
+    return normalizedSaved
   } catch (err) {
     showToast(`保存失败: ${err?.message || err}`, 'err')
     return null
@@ -1451,12 +1523,14 @@ function applyRoutesImportResult(result, prefix = '已载入路由') {
     const nextCfg = {
       ...structuredClone(base),
       routingRules: structuredClone(result.rules),
-      ...(result.stageFenceConfig ? { stageFenceConfig: normalizeStageFence(result.stageFenceConfig) } : {})
+      ...(result.stageFenceConfig ? { stageFenceConfig: normalizeStageFence(result.stageFenceConfig) } : {}),
+      ...(result.prompts ? { prompts: normalizePrompts(result.prompts) } : {})
     }
     state.config = nextCfg
     state.draftConfig = structuredClone(nextCfg)
   }
   state.routingDirty = false
+  state.promptsDirty = false
   state.pendingAgentRoutes = null
   renderAgentRoutesBanner()
   renderRoutingTab()
@@ -1745,91 +1819,86 @@ function bindEvents() {
     }
   })
 
-  // Stage-Fence governance controls (instant preview + live save to MCP & Hook)
-  const commitStageFencePatch = (patch, toastMsg, immediate = true) => {
-    const targetCfg = state.draftConfig || state.config
-    if (!targetCfg) return
-    const nextFence = normalizeStageFence({ ...normalizeStageFence(targetCfg.stageFenceConfig), ...patch })
-    if (state.draftConfig) state.draftConfig.stageFenceConfig = nextFence
-    renderStageFenceCard()
-    $('#routing-preview').textContent = compilePreview(state.draftConfig || targetCfg)
+  // Dual editable prompt boxes (Coordination Relay + Execution Worker Fence)
+  const setPromptStatus = (text) => {
     const statusEl = $('#stage-fence-status')
+    if (statusEl) statusEl.textContent = text
+  }
 
-    const persist = async () => {
-      if (statusEl) statusEl.textContent = '保存中…'
-      const saved = await saveConfig({ stageFenceConfig: nextFence }, toastMsg, { preserveRoutingDraft: true })
-      if (statusEl) statusEl.textContent = saved ? '已热保存至 MCP 与 Hook' : '保存失败，请重试'
-    }
+  const onPromptTextInput = () => {
+    if (!state.draftConfig) return
+    state.draftConfig.prompts = readDraftPromptsFromDom()
+    state.routingDirty = true
+    state.promptsDirty = true
+    $('#routing-dirty-dot')?.classList.remove('hidden')
+    setPromptStatus('有未保存修改，点击保存热生效')
+  }
 
-    clearTimeout(customRuleSaveTimer)
-    if (immediate) {
-      void persist()
+  const onPromptToggleChange = async () => {
+    if (!state.draftConfig) return
+    const prompts = readDraftPromptsFromDom()
+    state.draftConfig.prompts = prompts
+    renderPromptBoxes()
+    setPromptStatus('保存中…')
+    const saved = await saveConfig(
+      { prompts },
+      '✓ 提示词开关已保存并热生效',
+      { preserveRoutingDraft: true }
+    )
+    if (saved) {
+      state.promptsDirty = false
+      setPromptStatus('✓ 提示词开关已保存并热生效')
     } else {
-      if (statusEl) statusEl.textContent = '输入中，即将自动保存…'
-      customRuleSaveTimer = setTimeout(() => { void persist() }, 450)
+      setPromptStatus('保存失败，请重试')
     }
   }
 
-  $('#cfg-stage-playbook').addEventListener('change', (e) => {
-    commitStageFencePatch(
-      { playbookEnabled: e.target.checked },
-      e.target.checked ? '✓ 已开启长程四棒拆单教案' : '已停用长程四棒拆单教案'
+  $('#cfg-relay-prompt')?.addEventListener('input', onPromptTextInput)
+  $('#cfg-worker-fence-prompt')?.addEventListener('input', onPromptTextInput)
+  $('#cfg-relay-enabled')?.addEventListener('change', () => { void onPromptToggleChange() })
+  $('#cfg-worker-fence-enabled')?.addEventListener('change', () => { void onPromptToggleChange() })
+
+  $('#btn-reset-relay-prompt')?.addEventListener('click', () => {
+    const promptEl = $('#cfg-relay-prompt')
+    const enabledEl = $('#cfg-relay-enabled')
+    if (promptEl) promptEl.value = DEFAULT_RELAY_PROMPT
+    if (enabledEl) enabledEl.checked = true
+    if (state.draftConfig) state.draftConfig.prompts = readDraftPromptsFromDom()
+    state.routingDirty = true
+    state.promptsDirty = true
+    renderPromptBoxes()
+    $('#routing-dirty-dot')?.classList.remove('hidden')
+    setPromptStatus('已恢复默认提示词，点击保存生效')
+  })
+
+  $('#btn-reset-worker-fence-prompt')?.addEventListener('click', () => {
+    const promptEl = $('#cfg-worker-fence-prompt')
+    const enabledEl = $('#cfg-worker-fence-enabled')
+    if (promptEl) promptEl.value = DEFAULT_WORKER_FENCE_PROMPT
+    if (enabledEl) enabledEl.checked = true
+    if (state.draftConfig) state.draftConfig.prompts = readDraftPromptsFromDom()
+    state.routingDirty = true
+    state.promptsDirty = true
+    renderPromptBoxes()
+    $('#routing-dirty-dot')?.classList.remove('hidden')
+    setPromptStatus('已恢复默认提示词，点击保存生效')
+  })
+
+  $('#btn-save-prompts')?.addEventListener('click', async () => {
+    const prompts = readDraftPromptsFromDom()
+    if (state.draftConfig) state.draftConfig.prompts = prompts
+    setPromptStatus('保存中…')
+    const saved = await saveConfig(
+      { prompts },
+      '✓ 提示词已保存并热生效',
+      { preserveRoutingDraft: true }
     )
-  })
-
-  $('#cfg-worker-fence').addEventListener('change', (e) => {
-    commitStageFencePatch(
-      { workerFenceEnabled: e.target.checked },
-      e.target.checked ? '✓ 已开启 Worker 单棒职责围栏' : '已停用 Worker 单棒职责围栏'
-    )
-  })
-
-  document.querySelectorAll('[data-self-check]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const boundary = btn.dataset.selfCheck
-      if (!boundary) return
-      const labels = {
-        static_only: '仅秒级静态自检',
-        unit_15s: '单文件轻量单测 (≤15s)',
-        code_only: '纯写代码零命令'
-      }
-      commitStageFencePatch(
-        { selfCheckBoundary: boundary },
-        `✓ 自检边界已切换为「${labels[boundary] || boundary}」`
-      )
-    })
-  })
-
-  $('#cfg-ban-heavy-tests').addEventListener('change', (e) => {
-    commitStageFencePatch({ banHeavyTests: e.target.checked }, '✓ 已更新测试套件/压测红线')
-  })
-
-  $('#cfg-ban-deploy').addEventListener('change', (e) => {
-    commitStageFencePatch({ banDeploy: e.target.checked }, '✓ 已更新构建/SSH 上线红线')
-  })
-
-  $('#cfg-ban-unasked-push').addEventListener('change', (e) => {
-    commitStageFencePatch({ banUnaskedPush: e.target.checked }, '✓ 已更新未授权 git push 红线')
-  })
-
-  $('#cfg-fence-custom-rule').addEventListener('input', (e) => {
-    commitStageFencePatch({ customRule: e.target.value }, '', false)
-  })
-
-  $('#cfg-fence-custom-rule').addEventListener('change', (e) => {
-    commitStageFencePatch({ customRule: e.target.value }, '✓ 已保存自定义防越界约束', true)
-  })
-
-  $('#btn-copy-stage-fence').addEventListener('click', async () => {
-    const cfg = state.draftConfig || state.config
-    if (!cfg) return
-    const text = compileOrchestrationPrompt(cfg.routingRules || [], cfg.stageFenceConfig, cfg.extraOrchestrationNotes || '')
-    if (!text) {
-      showToast('当前未启用任何路由或拆单防越界规则', 'warn')
-      return
+    if (saved) {
+      state.promptsDirty = false
+      setPromptStatus('✓ 提示词已保存并热生效')
+    } else {
+      setPromptStatus('保存失败，请重试')
     }
-    const res = await copyTextToClipboard(text)
-    showToast(res.ok ? '✓ 已复制完整拆单与防越界准则到剪贴板' : '复制失败，请展开下方预览框手动复制', res.ok ? 'ok' : 'err')
   })
 
   // Routing tab controls
@@ -1837,14 +1906,6 @@ function bindEvents() {
     if (!state.draftConfig) return
     state.draftConfig.enablePromptInjection = e.target.checked
     state.routingDirty = true
-    $('#routing-dirty-dot').classList.remove('hidden')
-  })
-
-  $('#cfg-extra-notes').addEventListener('input', (e) => {
-    if (!state.draftConfig) return
-    state.draftConfig.extraOrchestrationNotes = e.target.value
-    state.routingDirty = true
-    $('#routing-preview').textContent = compilePreview(state.draftConfig)
     $('#routing-dirty-dot').classList.remove('hidden')
   })
 
@@ -1963,18 +2024,14 @@ function bindEvents() {
     showToast('已恢复默认 8 条路由，点击保存生效', 'ok')
   })
 
-  $('#btn-save-routing').addEventListener('click', () => {
-    clearTimeout(customRuleSaveTimer)
-    if (state.draftConfig) {
-      const customEl = $('#cfg-fence-custom-rule')
-      if (customEl) {
-        state.draftConfig.stageFenceConfig = normalizeStageFence({
-          ...normalizeStageFence(state.draftConfig.stageFenceConfig),
-          customRule: customEl.value
-        })
-      }
+  $('#btn-save-routing').addEventListener('click', async () => {
+    const prompts = readDraftPromptsFromDom()
+    if (state.draftConfig) state.draftConfig.prompts = prompts
+    const saved = await saveConfig({ prompts }, '✓ 编排模型路由与双直编提示词已保存并热生效')
+    if (saved) {
+      state.promptsDirty = false
+      setPromptStatus('✓ 提示词已保存并热生效')
     }
-    void saveConfig({}, '✓ 编排模型路由与防越界策略已保存并热生效')
   })
 
   // Delegation on routing matrix inputs (primary + fallbacks)
@@ -2051,7 +2108,6 @@ function bindEvents() {
       if (targetField === 'effort') {
         target.effort = e.target.value
         state.routingDirty = true
-        $('#routing-preview').textContent = compilePreview(state.draftConfig)
         $('#routing-dirty-dot').classList.remove('hidden')
         return
       }
@@ -2069,7 +2125,6 @@ function bindEvents() {
     }
 
     state.routingDirty = true
-    $('#routing-preview').textContent = compilePreview(state.draftConfig)
     $('#routing-dirty-dot').classList.remove('hidden')
   }
 
@@ -2164,15 +2219,21 @@ function subscribeWorker() {
     void fetchGuard()
   })
   orca.plugin.on('dispatch.config.changed', (nextCfg) => {
-    state.config = nextCfg
-    if (!state.routingDirty) {
-      state.draftConfig = structuredClone(nextCfg)
+    const normalizedCfg = {
+      ...nextCfg,
+      prompts: normalizePrompts(nextCfg.prompts, nextCfg.stageFenceConfig, nextCfg.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
+    }
+    state.config = normalizedCfg
+    if (!state.routingDirty && !state.promptsDirty) {
+      state.draftConfig = structuredClone(normalizedCfg)
       renderRoutingTab()
     } else if (state.draftConfig) {
-      state.draftConfig.stageFenceConfig = normalizeStageFence(nextCfg.stageFenceConfig)
-      state.draftConfig.syncCodexAutoCompactLimit = nextCfg.syncCodexAutoCompactLimit
-      renderStageFenceCard()
-      $('#routing-preview').textContent = compilePreview(state.draftConfig)
+      state.draftConfig.stageFenceConfig = normalizeStageFence(normalizedCfg.stageFenceConfig)
+      state.draftConfig.syncCodexAutoCompactLimit = normalizedCfg.syncCodexAutoCompactLimit
+      if (!state.promptsDirty && !isPromptBoxFocused()) {
+        state.draftConfig.prompts = clonePrompts(normalizedCfg.prompts)
+        renderPromptBoxes()
+      }
     }
     renderIngestModePref()
     renderGuardTab()
@@ -2197,6 +2258,7 @@ function subscribeWorker() {
 
 async function boot() {
   initFilterOptions()
+  renderPromptBoxes()
   bindEvents()
   subscribeWorker()
   await Promise.all([fetchConfigAndModels(), fetchLedger(), fetchGuard()])

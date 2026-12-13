@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { runInNewContext } from 'node:vm'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -37,6 +38,7 @@ import {
   defaultRelayPromptText,
   defaultStageFenceConfig,
   defaultRoutingRules,
+  defaultWorkerFencePromptText,
   limits,
   matchImportedRouteTarget,
   migrateRoutingRule,
@@ -1824,20 +1826,56 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   }
 })
 
-test('panel UI exposes v0.3.4 Codex config.toml sync controls, capability badges, and unique DOM IDs', () => {
+test('panel UI exposes v0.3.4 dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
   const root = process.cwd()
+  const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')) as { version?: string }
   const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
   const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
   const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
 
+  assert.equal(manifest.version, '0.3.4')
   assert.ok(html.includes('v0.3.4'))
   assert.equal(html.includes('0.3.3'), false)
   assert.equal(html.includes('0.3.2'), false)
+  assert.equal(js.includes('0.3.3'), false)
   assert.equal(js.includes('0.3.2'), false)
 
-  for (const id of ['cfg-sync-codex', 'codex-sync-status-row', 'codex-sync-badge', 'codex-sync-label', 'codex-sync-meta']) {
+  for (const id of [
+    'cfg-sync-codex',
+    'codex-sync-status-row',
+    'codex-sync-badge',
+    'codex-sync-label',
+    'codex-sync-meta',
+    'cfg-relay-enabled',
+    'cfg-relay-prompt',
+    'btn-reset-relay-prompt',
+    'cfg-worker-fence-enabled',
+    'cfg-worker-fence-prompt',
+    'btn-reset-worker-fence-prompt',
+    'btn-save-prompts',
+    'stage-fence-status'
+  ]) {
     assert.ok(html.includes(`id="${id}"`), `Missing #${id} in src/panel.html`)
   }
+  for (const title of ['长程四棒拆单 &amp; Worker 防越界约束', '执行层 · Worker 单棒职责紧箍咒']) {
+    assert.ok(html.includes(title), `Missing title "${title}" in src/panel.html`)
+  }
+  for (const removed of [
+    'data-self-check',
+    'stage-relay-strip',
+    'cfg-stage-playbook',
+    'worker-fence-body',
+    'cfg-ban-heavy-tests',
+    'cfg-ban-deploy',
+    'cfg-ban-unasked-push',
+    'cfg-fence-custom-rule',
+    'btn-copy-stage-fence',
+    'cfg-extra-notes',
+    'routing-preview'
+  ]) {
+    assert.equal(html.includes(removed), false, `Removed legacy token "${removed}" still in src/panel.html`)
+  }
+
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
   assert.equal(new Set(ids).size, ids.length, 'Duplicate DOM id found in src/panel.html')
 
@@ -1852,13 +1890,64 @@ test('panel UI exposes v0.3.4 Codex config.toml sync controls, capability badges
     '#cfg-sync-codex',
     '#codex-sync-badge',
     '#codex-sync-label',
-    '#codex-sync-meta'
+    '#codex-sync-meta',
+    'renderPromptBoxes',
+    'readDraftPromptsFromDom',
+    '#cfg-relay-enabled',
+    '#cfg-relay-prompt',
+    '#btn-reset-relay-prompt',
+    '#cfg-worker-fence-enabled',
+    '#cfg-worker-fence-prompt',
+    '#btn-reset-worker-fence-prompt',
+    '#btn-save-prompts',
+    '#stage-fence-status'
   ]) {
     assert.ok(js.includes(token), `Missing "${token}" in src/panel-ui.js`)
+  }
+  for (const removedJs of ['customRuleSaveTimer', '#cfg-extra-notes', '#routing-preview', 'data-self-check']) {
+    assert.equal(js.includes(removedJs), false, `Removed legacy JS token "${removedJs}" still in src/panel-ui.js`)
   }
 
   assert.ok(css.includes('.pill-cap-engine'))
   assert.ok(css.includes('#codex-sync-status-row'))
+  assert.ok(css.includes('.stage-fence-card .textarea'))
+  assert.ok(css.includes('.stage-fence-card .textarea.is-disabled'))
+  for (const removedCss of [
+    '.stage-relay-strip',
+    '.stage-step',
+    '.stage-num',
+    '.stage-arrow',
+    '.worker-fence-body',
+    '.boundary-seg',
+    '.boundary-btn',
+    '.boundary-tag',
+    '.redline-list',
+    '.redline-check',
+    '.fence-custom-input'
+  ]) {
+    assert.equal(css.includes(removedCss), false, `Removed legacy CSS "${removedCss}" still in src/panel.css`)
+  }
+})
+
+test('panel-ui.js default prompt constants stay byte-for-byte synced with orchestration.mjs', () => {
+  const js = readFileSync(join(process.cwd(), 'src/panel-ui.js'), 'utf8')
+  const start = js.indexOf('const PROMPT_BOX_MAX')
+  const end = js.indexOf('const DEFAULT_STAGE_FENCE')
+  assert.ok(start >= 0 && end > start, 'Could not locate prompt constant declarations in src/panel-ui.js')
+  const snippet = js.slice(start, end)
+  const extracted = runInNewContext(
+    `${snippet};\n({ PROMPT_BOX_MAX, DEFAULT_RELAY_PROMPT, DEFAULT_WORKER_FENCE_PROMPT, DEFAULT_PROMPTS })`,
+    Object.create(null)
+  ) as {
+    PROMPT_BOX_MAX: number
+    DEFAULT_RELAY_PROMPT: string
+    DEFAULT_WORKER_FENCE_PROMPT: string
+    DEFAULT_PROMPTS: typeof defaultPrompts
+  }
+  assert.equal(extracted.PROMPT_BOX_MAX, limits.promptBoxMax)
+  assert.equal(extracted.DEFAULT_RELAY_PROMPT, defaultRelayPromptText)
+  assert.equal(extracted.DEFAULT_WORKER_FENCE_PROMPT, defaultWorkerFencePromptText)
+  assert.deepEqual(structuredClone(extracted.DEFAULT_PROMPTS), defaultPrompts)
 })
 
 test('leaves the host Codex config byte-for-byte unchanged across worker tests', () => {

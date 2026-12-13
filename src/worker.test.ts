@@ -33,6 +33,7 @@ import {
   configDefaults,
   defaultStageFenceConfig,
   defaultRoutingRules,
+  limits,
   matchImportedRouteTarget,
   migrateRoutingRule,
   occupancyCategories,
@@ -175,7 +176,7 @@ async function createFixture(options?: {
   catalog?: KernelCatalog
   fetchCatalog?: KernelBridge['fetchCatalog']
   now?: () => number
-  onScan?: () => Measurement[]
+  onScan?: () => Measurement[] | Promise<Measurement[]>
   results?: Record<string, unknown>
   storage?: Record<string, JsonValue>
   settings?: Record<string, JsonValue>
@@ -226,7 +227,7 @@ async function createFixture(options?: {
       main.default(orca, {
         files: {
           async scan(_signal, publish) {
-            const rows = options?.onScan ? options.onScan() : rawList
+            const rows = options?.onScan ? await options.onScan() : rawList
             publish({ raw: rows, indexes: [] })
           }
         },
@@ -287,7 +288,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.3.1')
+  assert.equal(manifest.version, '0.3.2')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -700,8 +701,10 @@ test('auto compact respects idle transitions and cooldown while manual compact q
     assert.deepEqual(kernel.sentChats, [expected, expected])
 
     const guard = await worker.request('guard.getState')
-    assert.ok(guard.onlineSessions.length >= 2)
-    assert.equal(guard.compactLogs.length, 4)
+    assert.deepEqual(guard.onlineSessions, [])
+    assert.equal(guard.compactLogs.filter(entry => entry.ok && entry.trigger === 'auto').length, 3)
+    assert.equal(guard.compactLogs.filter(entry => entry.ok && entry.trigger === 'manual').length, 1)
+    assert.equal(guard.compactDailyStat.autoOk, 3)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -1009,7 +1012,7 @@ test('Codex and Antigravity Chat open the workspace and return a clipboard actio
       assert.equal(result.copyText, '/compact')
       assert.equal(result.entry, undefined)
     }
-    const event = { workspaceId: 'local', paneKey: 'opaque-codex', sessionId: 'codex-native', receivedAt: 1000 }
+    const event = { workspaceId: 'local', paneKey: 'opaque-codex', sessionId: 'codex-native', receivedAt: 3000 }
     for (let repeat = 0; repeat < 2; repeat++) {
       await worker.emit('agent.status.changed', { ...event, state: 'working' })
       await worker.emit('agent.status.changed', { ...event, state: 'done' })
@@ -1022,6 +1025,272 @@ test('Codex and Antigravity Chat open the workspace and return a clipboard actio
     assert.equal(compactLogs[0].ok, false)
     assert.equal(compactLogs[0].action, 'copy_and_paste')
     assert.equal(host.callsOf('notifications.show').length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('counts Claude prompt IDs and tool steps separately from single-request context', () => {
+  const parser = transcriptParser('claude', 'claude-tools')
+  const promptId = 'one-prompt'
+  const add = (row: Record<string, unknown>) => parser.add(JSON.stringify({ promptId, ...row }))
+  add({ type: 'user', uuid: 'prompt', message: { content: 'Implement the change' } })
+  for (let step = 1; step <= 5; step++) {
+    const callId = `call-${step}`
+    add({ type: 'user', uuid: `continuation-${step}`, message: { content: [{ type: 'text', text: 'Continue' }] } })
+    add({
+      type: 'assistant',
+      message: {
+        id: `request-${step}`,
+        usage: { input_tokens: 100, cache_read_input_tokens: 50_000 * step, cache_creation_input_tokens: 18_880 },
+        content: [{ type: 'tool_use', id: callId, name: 'Read', input: { file_path: 'src/worker.ts' } }]
+      }
+    })
+    add({ type: 'user', uuid: `result-${step}`, message: { content: [{ type: 'tool_result', tool_use_id: callId, content: 'file' }] } })
+  }
+  const result = parser.finish()!
+  assert.equal(result.turns, 1)
+  assert.equal(result.toolSteps, 5)
+  assert.equal(result.currentContext, 268_980)
+  assert.equal(result.totalInputTokens, 844_900)
+})
+
+test('clears Antigravity waterline at each compaction boundary across incremental snapshots', () => {
+  const parser = transcriptParser('antigravity', 'agy-compact')
+  parser.add(JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 1, input_tokens: 383_830, cache_read_tokens: 110_810, output_tokens: 10 }))
+  assert.equal(parser.finish()?.currentContext, 494_640)
+  parser.add(JSON.stringify({ type: 'CHECKPOINT', step_index: 2, input_tokens: 4950, cache_read_tokens: 510_110, output_tokens: 20 }))
+  const checkpoint = parser.finish()!
+  assert.equal(checkpoint.currentContext, 0)
+  assert.equal(checkpoint.peakContext, 494_640)
+  assert.equal(checkpoint.totalInputTokens, 1_009_700)
+  assert.equal(checkpoint.totalTokens, 1_009_730)
+  assert.equal(parser.finish()?.currentContext, 0)
+  parser.add(JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 3, input_tokens: 52_174, output_tokens: 100 }))
+  const after = parser.finish()!
+  assert.equal(after.currentContext, 52_174)
+  assert.equal(after.peakContext, 494_640)
+  assert.equal(after.totalTokens, 1_062_004)
+  parser.add(JSON.stringify({ type: 'USER_INPUT', step_index: 4, content: 'Resuming from a compaction' }))
+  assert.equal(parser.finish()?.currentContext, 0)
+  assert.equal(parser.finish()?.peakContext, 494_640)
+})
+
+test('keeps the real 334574 Codex request above the guard limit', async () => {
+  const parser = transcriptParser('codex', 'large-request')
+  parser.add(JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 'one' } }))
+  parser.add(JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: {
+    last_token_usage: { input_tokens: 334_574, cached_input_tokens: 300_000, output_tokens: 15 },
+    total_token_usage: { input_tokens: 42_193_516, output_tokens: 1150 }
+  } } }))
+  const terminal = { ...liveChat('codex-pty', 'codex'), nativeId: 'large-request', kind: 'terminal' as const, terminalId: 't-large-request' }
+  const { worker } = await createFixture({
+    raw: [parser.finish()!],
+    links: new Map([['large-request', chatLink('codex-pty', 'large-request', { kind: 'terminal' })]]),
+    liveAgents: [terminal]
+  })
+  try {
+    const { onlineSessions } = await worker.request('guard.getState')
+    assert.equal(onlineSessions.length, 1)
+    assert.equal(onlineSessions[0].currentContext, 334_574)
+    assert.equal(onlineSessions[0].totalInputTokens, 42_193_516)
+    assert.equal(onlineSessions[0].needsCompact, true)
+    assert.equal(onlineSessions[0].compactStatus, 'pending_turn_end')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('filters the guard by live running state and optionally shows waiting chats', async () => {
+  const liveAgents = [liveChat('working', 'codex'), liveChat('done-one', 'codex'), liveChat('done-two', 'codex')]
+  liveAgents[1].state = 'done'
+  liveAgents[2] = { ...liveAgents[2], state: 'done', kind: 'terminal', terminalId: 't-done-two' }
+  const { worker } = await createFixture({
+    raw: [measured('working'), measured('done-one'), measured('done-two'), measured('offline')],
+    extraHistory: [history('offline', { running: false })],
+    links: new Map(['working', 'done-one', 'done-two', 'offline'].map(id => [id, chatLink(id, id,
+      { kind: id === 'done-two' ? 'terminal' : 'chat' })])),
+    liveAgents
+  })
+  try {
+    const initial = await worker.request('guard.getState')
+    assert.deepEqual(initial.onlineSessions.map(row => row.key), ['codex:working'])
+    assert.equal(initial.hiddenIdleCount, 3)
+    assert.equal(initial.waitingCount, 0)
+    assert.equal(initial.config.guardShowWaiting, false)
+
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'local', paneKey: 'structured-agent-session-done-one', sessionId: 'done-one', state: 'blocked', receivedAt: 3000
+    })
+    const hidden = await worker.request('guard.getState')
+    assert.equal(hidden.waitingCount, 1)
+    assert.deepEqual(hidden.onlineSessions.map(row => row.key), ['codex:working'])
+    const config = await worker.request('dispatch.config.get')
+    await worker.request('dispatch.config.save', { config: { ...config, guardShowWaiting: true } })
+    const shown = await worker.request('guard.getState')
+    assert.deepEqual(shown.onlineSessions.map(row => row.key).sort(), ['codex:done-one', 'codex:working'])
+    assert.equal(shown.onlineSessions.find(row => row.key === 'codex:done-one')?.isActivelyRunning, false)
+    assert.equal(shown.hiddenIdleCount, 2)
+
+    await worker.request('dispatch.config.save', { config: { ...config, guardShowWaiting: false } })
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'local', paneKey: 'structured-agent-session-done-two', sessionId: 'done-two',
+      terminalId: 't-done-two', state: 'waiting', receivedAt: 3000
+    })
+    const terminalWaiting = await worker.request('guard.getState')
+    assert.equal(terminalWaiting.waitingCount, 2)
+    assert.deepEqual(terminalWaiting.onlineSessions.map(row => row.key).sort(), ['codex:done-two', 'codex:working'])
+    assert.equal(terminalWaiting.onlineSessions.find(row => row.key === 'codex:done-two')?.isActivelyRunning, true)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('persists and deduplicates automatic manual-slash reminders independently of successful cooldowns', async () => {
+  let clock = new Date(2026, 11, 13, 23, 50).getTime()
+  let turns = 20
+  let contextTokens = 170_000
+  const key = 'codex:assist-native'
+  const options = {
+    now: () => clock,
+    onScan: () => [measured('assist-native', { turns, currentContext: contextTokens })],
+    links: new Map([['assist-native', chatLink('assist-orca', 'assist-native')]]),
+    liveAgents: [{ ...liveChat('assist-orca', 'codex'), state: 'done' as const }]
+  }
+  const emitTurn = async (worker: Awaited<ReturnType<typeof createFixture>>['worker']) => {
+    const event = { workspaceId: 'local', paneKey: 'opaque-assist', sessionId: 'assist-native', receivedAt: clock }
+    await worker.emit('agent.status.changed', { ...event, state: 'working' })
+    await worker.emit('agent.status.changed', { ...event, state: 'done' })
+  }
+
+  const first = await createFixture(options)
+  let saved: Record<string, JsonValue>
+  try {
+    await emitTurn(first.worker)
+    const firstLog = (await first.worker.request('guard.getState')).compactLogs[0]
+    assert.equal(firstLog.action, 'copy_and_paste')
+    clock += 1000
+    turns += limits.cooldownTurns
+    await emitTurn(first.worker)
+    const state = await first.worker.request('guard.getState')
+    assert.deepEqual(state.compactLogs, [firstLog])
+    assert.deepEqual(state.compactDailyStat, { day: '2026-12-13', autoOk: 0, manualRemind: 1 })
+    assert.equal(first.host.callsOf('notifications.show').length, 1)
+    assert.deepEqual(first.host.data().storage.compactCooldowns, {})
+    assert.deepEqual(first.host.data().storage.compactAssistAt, { [key]: { at: firstLog.timestamp, turns: firstLog.turns } })
+    saved = { ...first.host.data().storage, compactLogs: [firstLog, { ...firstLog, id: 'legacy', timestamp: firstLog.timestamp - 5000 }] }
+    assert.deepEqual(first.worker.refusals, [])
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const restarted = await createFixture({ ...options, storage: saved })
+  try {
+    const initial = await restarted.worker.request('guard.getState')
+    assert.equal(initial.compactLogs.length, 1)
+    assert.deepEqual(restarted.host.data().storage.compactLogs, initial.compactLogs)
+    assert.equal(initial.compactDailyStat.manualRemind, 1)
+    clock += limits.cooldownMs
+    turns = 21
+    await emitTurn(restarted.worker)
+    assert.deepEqual((await restarted.worker.request('guard.getState')).compactLogs, initial.compactLogs)
+    assert.equal(restarted.host.callsOf('notifications.show').length, 0)
+
+    clock = new Date(2026, 11, 14, 0, 1).getTime()
+    assert.deepEqual((await restarted.worker.request('guard.getState')).compactDailyStat, { day: '2026-12-14', autoOk: 0, manualRemind: 0 })
+    turns += limits.cooldownTurns
+    contextTokens = 180_000
+    await emitTurn(restarted.worker)
+    const updated = await restarted.worker.request('guard.getState')
+    assert.equal(updated.compactLogs.length, 1)
+    assert.equal(updated.compactLogs[0].id, initial.compactLogs[0].id)
+    assert.equal(updated.compactLogs[0].contextTokens, contextTokens)
+    assert.equal(updated.compactLogs[0].turns, turns)
+    assert.equal(updated.compactLogs[0].timestamp, clock)
+    assert.deepEqual(updated.compactDailyStat, { day: '2026-12-14', autoOk: 0, manualRemind: 1 })
+    assert.deepEqual(restarted.host.data().storage.compactCooldowns, {})
+    assert.equal(restarted.host.callsOf('notifications.show').length, 1)
+    assert.equal(restarted.host.callsOf('terminal.sendText').length, 0)
+    assert.equal(restarted.kernel.sentChats.length, 0)
+    assert.deepEqual(restarted.worker.refusals, [])
+  } finally {
+    await restarted.worker.deactivate()
+  }
+})
+
+test('derives pending, manual, and dispatched guard statuses from channel and cooldown', async () => {
+  const clock = 10_000
+  let contextTokens = 170_000
+  const raw = () => [measured('auto', { agent: 'claude', currentContext: contextTokens }), measured('manual', { currentContext: 170_000 })]
+  const { worker } = await createFixture({
+    now: () => clock,
+    raw: raw(),
+    onScan: raw,
+    links: new Map([['auto', chatLink('auto-chat', 'auto')], ['manual', chatLink('manual-chat', 'manual')]]),
+    liveAgents: [liveChat('auto-chat', 'claude'), liveChat('manual-chat', 'codex')]
+  })
+  try {
+    const initial = await worker.request('guard.getState')
+    const auto = initial.onlineSessions.find(row => row.key === 'claude:auto')!
+    const manual = initial.onlineSessions.find(row => row.key === 'codex:manual')!
+    assert.equal(auto.compactCapability, 'auto_supported')
+    assert.equal(auto.compactStatus, 'pending_turn_end')
+    assert.ok(auto.compactStatusDetail?.includes('安全点'))
+    assert.equal(manual.compactCapability, 'manual_slash_only')
+    assert.equal(manual.compactStatus, 'manual_required')
+    assert.ok(manual.compactStatusDetail?.includes('粘贴 /compact'))
+
+    const event = { workspaceId: 'local', paneKey: 'opaque-auto', sessionId: 'auto', receivedAt: clock }
+    await worker.emit('agent.status.changed', { ...event, state: 'working' })
+    await worker.emit('agent.status.changed', { ...event, state: 'done' })
+    const after = await worker.request('dispatch.get')
+    assert.equal(after.sessions.find(row => row.key === 'claude:auto')?.compactStatus, 'dispatched')
+    const status = await worker.request('guard.getState')
+    assert.equal(status.compactLogs[0].detail, '已自动下发 /compact 指令（渠道已接收，当前轮收尾执行）')
+    await worker.emit('agent.status.changed', { ...event, state: 'working' })
+    const active = (await worker.request('guard.getState')).onlineSessions.find(row => row.key === 'claude:auto')!
+    assert.equal(active.compactStatus, 'pending_turn_end')
+    assert.ok(active.compactStatusDetail?.includes('180 秒 / 8 轮'))
+    contextTokens = 45_000
+    await worker.emit('agent.status.changed', { ...event, state: 'done' })
+    const cooled = (await worker.request('dispatch.get')).sessions.find(row => row.key === 'claude:auto')!
+    assert.equal(cooled.needsCompact, false)
+    assert.equal(cooled.compactStatus, 'dispatched')
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('aborts automatic compact when the scan observes the next turn already working', async () => {
+  const rows = [measured('race', { agent: 'claude', currentContext: 175_000 })]
+  const event = { workspaceId: 'local', paneKey: 'old-race-pane', sessionId: 'race', receivedAt: 3000 }
+  let startNextTurn: (() => Promise<void>) | undefined
+  const { worker, host, kernel } = await createFixture({
+    raw: rows,
+    links: new Map([['race', chatLink('race-chat', 'race')]]),
+    liveAgents: [liveChat('race-chat', 'claude')],
+    onScan: async () => {
+      const next = startNextTurn
+      startNextTurn = undefined
+      await next?.()
+      return rows
+    }
+  })
+  try {
+    await worker.emit('agent.status.changed', { ...event, state: 'working' })
+    startNextTurn = () => worker.emit('agent.status.changed', {
+      ...event, paneKey: 'structured-agent-session-race-chat', receivedAt: 3001, state: 'working'
+    })
+    await worker.emit('agent.status.changed', { ...event, state: 'done' })
+    const state = await worker.request('guard.getState')
+    assert.equal(state.onlineSessions[0].liveState, 'working')
+    assert.deepEqual(state.compactLogs, [])
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    assert.equal(kernel.sentChats.length, 0)
+    assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
   }

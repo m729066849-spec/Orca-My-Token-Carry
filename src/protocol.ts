@@ -149,6 +149,7 @@ export interface StageFenceConfig {
 export type DispatchConfig = {
   enablePromptInjection: boolean
   autoCompactEnabled: boolean
+  guardShowWaiting?: boolean
   maxContextTokens: number
   maxTurnsInterval: number
   compactCommand: string
@@ -161,6 +162,7 @@ export type DispatchConfig = {
 export const configDefaults: DispatchConfig = {
   enablePromptInjection: true,
   autoCompactEnabled: true,
+  guardShowWaiting: false,
   maxContextTokens: 150_000,
   maxTurnsInterval: 40,
   compactCommand: '/compact',
@@ -255,13 +257,15 @@ export type SessionRow = {
   chatTabId?: string | null
   terminalId: string | null
   liveKind: 'terminal' | 'chat' | null
-  liveState: 'working' | 'blocked' | 'waiting' | 'done' | null
+  liveState: 'working' | 'blocked' | 'waiting' | 'done' | 'offline' | null
+  isActivelyRunning: boolean
   running: boolean
   title: string
   agent: string
   workspace: string
   model: string | null
   turns: number
+  toolSteps: number
   estimatedTurns: boolean
   currentContext: number | null
   peakContext: number | null
@@ -276,6 +280,9 @@ export type SessionRow = {
   topConsumers: TopConsumer[]
   needsCompact: boolean
   compactReason: string | null
+  compactCapability: 'auto_supported' | 'manual_slash_only'
+  compactStatus: 'waterline_ok' | 'pending_turn_end' | 'dispatched' | 'manual_required'
+  compactStatusDetail?: string
   waterlineRatio: number
   updatedAt: number
 }
@@ -330,9 +337,14 @@ export type CompactLogEntry = CompactAssist & {
   detail: string
 }
 
+export type CompactDailyStat = { day: string; autoOk: number; manualRemind: number }
+
 export type GuardState = {
-  config: Pick<DispatchConfig, 'autoCompactEnabled' | 'maxContextTokens' | 'maxTurnsInterval' | 'compactCommand'>
+  config: Pick<DispatchConfig, 'autoCompactEnabled' | 'maxContextTokens' | 'maxTurnsInterval' | 'compactCommand' | 'guardShowWaiting'>
   onlineSessions: SessionRow[]
+  hiddenIdleCount: number
+  waitingCount: number
+  compactDailyStat: CompactDailyStat
   compactLogs: CompactLogEntry[]
   scanning: boolean
 }

@@ -3,7 +3,7 @@ import type { SessionRow } from './protocol'
 export const CLAUDE_COMPACT_INSTRUCTION =
   'Please compact this conversation now. Preserve the current task state, decisions already made, open decisions, and key file paths. Reply with a concise handoff summary.'
 
-type Target = Pick<SessionRow, 'agent' | 'liveKind' | 'liveState' | 'botName' | 'terminalId' | 'orcaSessionId'>
+type Target = Pick<SessionRow, 'agent' | 'liveKind' | 'botName' | 'terminalId' | 'orcaSessionId'>
 
 export function planCompact({ agent, liveKind, botName, terminalId, orcaSessionId }: Target) {
   if (liveKind === 'terminal' && terminalId && !botName) {

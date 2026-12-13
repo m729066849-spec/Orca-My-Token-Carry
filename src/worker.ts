@@ -30,6 +30,7 @@ import {
   stripModelRouteGroupPrefix,
   type AgentRoutesFileResult,
   type CompactActionResult,
+  type CompactDailyStat,
   type CompactLogEntry,
   type DeepLinkHistoryMode,
   type DispatchConfig,
@@ -54,11 +55,16 @@ const STORAGE_STAGE_FENCE = 'stageFenceConfig'
 const STORAGE_KERNEL = 'kernelCatalog'
 const STORAGE_LOGS = 'compactLogs'
 const STORAGE_COOLDOWNS = 'compactCooldowns'
+const STORAGE_ASSIST_AT = 'compactAssistAt'
+const STORAGE_DAILY_STAT = 'compactDailyStat'
 const STORAGE_ROUTES_MTIME = 'lastAgentRoutesMtimeMs'
+const COMPACT_ACCEPTED_DETAIL = '已自动下发 /compact 指令（渠道已接收，当前轮收尾执行）'
+const COMPACT_ASSIST_DETAIL = '请在原生 Chat 输入框粘贴 /compact 并回车执行压缩'
 
 const settingKeys = [
   'enablePromptInjection',
   'autoCompactEnabled',
+  'guardShowWaiting',
   'maxContextTokens',
   'maxTurnsInterval',
   'compactCommand',
@@ -141,6 +147,7 @@ function normalizeConfig(
   return {
     enablePromptInjection: bool(settings.enablePromptInjection, configDefaults.enablePromptInjection),
     autoCompactEnabled: bool(settings.autoCompactEnabled, configDefaults.autoCompactEnabled),
+    guardShowWaiting: settings.guardShowWaiting === true,
     maxContextTokens: integer(settings.maxContextTokens, limits.maxContextTokens, configDefaults.maxContextTokens),
     maxTurnsInterval: integer(settings.maxTurnsInterval, limits.maxTurnsInterval, configDefaults.maxTurnsInterval),
     compactCommand: compactCmd,
@@ -154,11 +161,6 @@ function normalizeConfig(
 function tokenLabel(value: number | null): string {
   if (value === null) return '未知'
   return value >= 1000 ? `${Number((value / 1000).toFixed(1))}k` : String(value)
-}
-
-function toSessionRow(row: LedgerSession): SessionRow {
-  const { workspaceId: _ws, workspacePath: _path, paneKey: _pk, durationMs: _duration, toolCalls: _calls, ...clean } = row
-  return clean
 }
 
 function statusLine(row: LedgerSession | undefined, config: DispatchConfig) {
@@ -178,10 +180,22 @@ function statusLine(row: LedgerSession | undefined, config: DispatchConfig) {
   return { tone: 'success' as const, text: `⚡ omtc · ${usage} · 自动压缩` }
 }
 
+function isCompactAssist(entry: CompactLogEntry): boolean {
+  return !entry.ok && entry.action === 'copy_and_paste'
+}
+
 function normalizeCompactLogs(raw: unknown): CompactLogEntry[] {
   if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
   return raw
     .filter((item): item is CompactLogEntry => Boolean(item && typeof item === 'object' && typeof (item as CompactLogEntry).id === 'string'))
+    .sort((left, right) => right.timestamp - left.timestamp)
+    .filter(entry => {
+      if (!isCompactAssist(entry)) return true
+      if (seen.has(entry.sessionKey)) return false
+      seen.add(entry.sessionKey)
+      return true
+    })
     .slice(0, MAX_COMPACT_LOGS)
 }
 
@@ -204,6 +218,22 @@ function serializeCooldowns(map: Map<string, CooldownRecord>): JsonValue {
     obj[key] = { at: val.at, turns: val.turns }
   }
   return obj
+}
+
+function compactCooldownRemaining(prior: CooldownRecord | undefined, turns: number, at: number) {
+  if (!prior) return
+  const seconds = Math.max(0, Math.ceil((limits.cooldownMs - (at - prior.at)) / 1000))
+  const remainingTurns = Math.max(0, limits.cooldownTurns - (turns - prior.turns))
+  if (seconds || remainingTurns) return { seconds, turns: remainingTurns }
+}
+
+function normalizeCompactDailyStat(raw: unknown, at: number): CompactDailyStat {
+  const date = new Date(at)
+  const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+  const stat = object(raw)
+  const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0
+  if (stat.day === day) return { day, autoOk: count(stat.autoOk), manualRemind: count(stat.manualRemind) }
+  return { day, autoOk: 0, manualRemind: 0 }
 }
 
 function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
@@ -244,8 +274,10 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const lastAgentState = new Map<string, string>()
   let compactLogs: CompactLogEntry[] = []
   let cooldowns = new Map<string, CooldownRecord>()
+  let compactAssistAt = new Map<string, CooldownRecord>()
+  let compactDailyStat = normalizeCompactDailyStat(null, now())
+  let compactPersistence = Promise.resolve()
   const inFlightCompact = new Set<string>()
-  const lastAssistAt = new Map<string, number>()
 
   let revision = 0
   let guardRevision = 0
@@ -499,19 +531,51 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     })
   }
 
-  async function persistLogsAndCooldowns(): Promise<void> {
-    try {
-      await Promise.all([
-        orca.storage.set(STORAGE_LOGS, compactLogs as unknown as JsonValue),
-        orca.storage.set(STORAGE_COOLDOWNS, serializeCooldowns(cooldowns))
+  function persistLogsAndCooldowns(): Promise<void> {
+    const logs = compactLogs as unknown as JsonValue
+    const success = serializeCooldowns(cooldowns)
+    const assists = serializeCooldowns(compactAssistAt)
+    const daily = compactDailyStat
+    compactPersistence = compactPersistence.then(async () => {
+      await Promise.allSettled([
+        orca.storage.set(STORAGE_LOGS, logs),
+        orca.storage.set(STORAGE_COOLDOWNS, success),
+        orca.storage.set(STORAGE_ASSIST_AT, assists),
+        orca.storage.set(STORAGE_DAILY_STAT, daily)
       ])
-    } catch { /* storage persistence failure should not disrupt worker */ }
+    })
+    return compactPersistence
   }
 
-  function appendCompactLog(entry: CompactLogEntry): void {
-    compactLogs = [entry, ...compactLogs].slice(0, MAX_COMPACT_LOGS)
-    void persistLogsAndCooldowns()
+  function upsertCompactLog(entry: CompactLogEntry): CompactLogEntry {
+    const index = isCompactAssist(entry)
+      ? compactLogs.findIndex(item => isCompactAssist(item) && item.sessionKey === entry.sessionKey)
+      : -1
+    const remaining = [...compactLogs]
+    if (index >= 0) {
+      const [previous] = remaining.splice(index, 1)
+      const { timestamp, turns, contextTokens, detail } = entry
+      entry = { ...previous, timestamp, turns, contextTokens, detail }
+    }
+    compactLogs = [entry, ...remaining].slice(0, MAX_COMPACT_LOGS)
     orca.panels.post('guard.changed', { revision: ++guardRevision })
+    return entry
+  }
+
+  function toSessionRow(row: LedgerSession): SessionRow {
+    const { workspaceId: _ws, workspacePath: _path, paneKey: _pk, durationMs: _duration, toolCalls: _calls, ...clean } = row
+    const compactCapability = planCompact(row).transport === 'assist_copy_and_open' ? 'manual_slash_only' : 'auto_supported'
+    const remaining = compactCooldownRemaining(cooldowns.get(row.key), row.turns, now())
+    const base = { ...clean, compactCapability } as const
+    if (!row.needsCompact) return { ...base, compactStatus: remaining ? 'dispatched' : 'waterline_ok' }
+    if (compactCapability === 'manual_slash_only') {
+      return { ...base, compactStatus: 'manual_required', compactStatusDetail: COMPACT_ASSIST_DETAIL }
+    }
+    if (!row.isActivelyRunning && remaining) return { ...base, compactStatus: 'dispatched' }
+    const compactStatusDetail = remaining
+      ? `冷却中，剩余 ${remaining.seconds} 秒 / ${remaining.turns} 轮`
+      : '等待本轮结束后在安全点下发 /compact'
+    return { ...base, compactStatus: 'pending_turn_end', compactStatusDetail }
   }
 
   async function dispatchCompact(
@@ -527,7 +591,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if ((!chat && !row.terminalId) || (chat && !row.orcaSessionId && !row.botName)) {
       return { ok: false, detail: '该会话没有可用的终端或 Orca 对话句柄' }
     }
-    const plan = planCompact({ ...row, liveKind: chat ? 'chat' : row.liveKind })
+    const plan = planCompact(row)
     inFlightCompact.add(key)
     try {
       if (plan.transport === 'assist_copy_and_open') {
@@ -537,17 +601,15 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             : 'Orca 未向插件开放该客户端后台压缩 RPC。' + opened.hint + '，请在对话输入框粘贴 /compact 并回车。'
           return { ok: false, action: 'copy_and_paste', copyText: plan.copyText, detail: hint, hint }
         }
-        const detail = '该客户端需在原生 Chat 输入框手动执行 /compact'
+        const detail = COMPACT_ASSIST_DETAIL
         const ts = now()
-        if (ts - (lastAssistAt.get(key) ?? -Infinity) >= limits.cooldownMs) {
-          // Discard expired reminders so this map does not grow with historical sessions.
-          for (const [id, at] of lastAssistAt) if (ts - at >= limits.cooldownMs) lastAssistAt.delete(id)
-          lastAssistAt.set(key, ts)
-          recordCompact(row, trigger, 'chat', plan.copyText, false, detail, 'copy_and_paste')
-          if (orca.host.has('notifications.show')) {
-            void orca.host.call('notifications.show', { title: 'omtc · 压缩提醒', body: detail }).catch(() => {})
-          }
+        if (compactCooldownRemaining(compactAssistAt.get(key), row.turns, ts)) return { ok: false, detail }
+        compactAssistAt.set(key, { at: ts, turns: row.turns })
+        const recorded = recordCompact(row, trigger, 'chat', plan.copyText, false, detail, 'copy_and_paste', ts)
+        if (orca.host.has('notifications.show')) {
+          void orca.host.call('notifications.show', { title: 'omtc · 压缩提醒', body: detail }).catch(() => {})
         }
+        await recorded
         return { ok: false, detail }
       }
 
@@ -560,7 +622,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
           const result = await orca.host.call('terminal.sendText',
             { terminalId: plan.terminalId, text: command, enter: plan.enter }, options)
           ok = result.accepted
-          detail = ok ? `已向终端发送 ${command}` : '终端未接受输入'
+          detail = '终端未接受输入'
         } else if (row.botChatClosed) {
           detail = '该 Bot 对话已归档'
         } else {
@@ -571,10 +633,11 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       } catch (error) {
         detail = error instanceof Error ? error.message : '提交压缩失败'
       }
-      const entry = recordCompact(row, trigger, plan.transport, command, ok, detail)
+      if (ok) detail = COMPACT_ACCEPTED_DETAIL
+      const entry = await recordCompact(row, trigger, plan.transport, command, ok, detail)
       if (ok && trigger === 'auto' && orca.host.has('notifications.show')) {
         void orca.host.call('notifications.show', {
-          title: 'omtc · 已提交自动压缩',
+          title: 'omtc · 已自动下发 /compact',
           body: `${row.title}（${row.turns}轮 · ${tokenLabel(row.currentContext)}）`
         }).catch(() => {})
       }
@@ -584,18 +647,21 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
   }
 
-  function recordCompact(
+  async function recordCompact(
     row: LedgerSession,
     trigger: CompactLogEntry['trigger'],
     channel: CompactLogEntry['channel'],
     command: string,
     ok: boolean,
     detail: string,
-    action?: CompactLogEntry['action']
-  ): CompactLogEntry {
-    const ts = now()
+    action?: CompactLogEntry['action'],
+    ts = now()
+  ): Promise<CompactLogEntry> {
     if (ok) cooldowns.set(row.key, { at: ts, turns: row.turns })
-    const entry: CompactLogEntry = {
+    compactDailyStat = normalizeCompactDailyStat(compactDailyStat, ts)
+    if (ok && trigger === 'auto') compactDailyStat.autoOk++
+    if (!ok && trigger === 'auto' && action === 'copy_and_paste') compactDailyStat.manualRemind++
+    const entry = upsertCompactLog({
       id: `${ts}-${Math.random().toString(36).slice(2, 8)}`,
       timestamp: ts,
       sessionKey: row.key,
@@ -610,8 +676,8 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       ok,
       detail,
       ...(action ? { action, copyText: command } : {})
-    }
-    appendCompactLog(entry)
+    })
+    await persistLogsAndCooldowns()
     return entry
   }
 
@@ -631,7 +697,8 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return nativeId ? ledger.find(row => row.sessionId.toLowerCase() === nativeId) : undefined
   }
 
-  async function evaluateAutoCompact(event: PluginEvents['agent.status.changed']): Promise<void> {
+  async function evaluateAutoCompact(event: PluginEvents['agent.status.changed'], stateKey: string): Promise<void> {
+    await settingsQueue
     if (!config.autoCompactEnabled || signal.aborted) return
     const wsId = event.workspaceListId ?? event.workspaceId
     if (wsId && localIds.size > 0 && !localIds.has(wsId)) return
@@ -646,8 +713,8 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
     const row = resolveSessionForEvent(event)
     if (!row?.needsCompact || row.botChatClosed || inFlightCompact.has(row.key)) return
-    const prior = cooldowns.get(row.key)
-    if (prior && (now() - prior.at < limits.cooldownMs || row.turns - prior.turns < limits.cooldownTurns)) return
+    if (row.liveState === 'working' || lastAgentState.get(stateKey) === 'working') return
+    if (compactCooldownRemaining(cooldowns.get(row.key), row.turns, now())) return
     await dispatchCompact(row, 'auto')
   }
 
@@ -839,6 +906,26 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const prevState = stateKey ? lastAgentState.get(stateKey) : undefined
     if (stateKey) lastAgentState.set(stateKey, event.state)
 
+    const nativeId = event.sessionId?.toLowerCase()
+    const chatId = extractOrcaSessionIdFromPaneKey(event.paneKey) ??
+      (nativeId ? observedLinks.get(nativeId)?.orcaSessionId : undefined)
+    const changedAt = event.mainAgent?.stateStartedAt ?? event.receivedAt
+    let liveChanged = false
+    cliLiveAgents = cliLiveAgents.map(agent => {
+      const matches = chatId && agent.orcaSessionId?.toLowerCase() === chatId.toLowerCase() ||
+        event.terminalId && agent.terminalId === event.terminalId ||
+        event.paneKey && agent.paneKey === event.paneKey
+      if (!matches || agent.updatedAt > changedAt || agent.state === event.state) return agent
+      liveChanged = true
+      return { ...agent, state: event.state, updatedAt: changedAt }
+    })
+    hostAgents = hostAgents.map(agent => {
+      if (!event.terminalId || agent.terminalId !== event.terminalId ||
+          agent.stateStartedAt > changedAt || agent.state === event.state) return agent
+      liveChanged = true
+      return { ...agent, state: event.state, stateStartedAt: changedAt }
+    })
+
     if (event.terminalId && event.sessionId) {
       if (observed.size >= 2000 && !observed.has(event.terminalId)) observed.delete(observed.keys().next().value!)
       observed.set(event.terminalId, {
@@ -847,13 +934,16 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         paneKey: event.paneKey,
         since: event.mainAgent?.stateStartedAt ?? event.receivedAt
       })
-      bindTerminals()
-      updateStatus()
+      if (!liveChanged) {
+        bindTerminals()
+        updateStatus()
+      }
     }
+    if (liveChanged) publish()
 
     // Trigger auto-/compact ONLY on working -> done/waiting transition (safe idle point)
     if (prevState === 'working' && (event.state === 'done' || event.state === 'waiting')) {
-      await evaluateAutoCompact(event)
+      await evaluateAutoCompact(event, stateKey)
     }
 
     scheduleHost()
@@ -904,19 +994,24 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const localCatalogReady = orca.storage.get(STORAGE_KERNEL).catch(() => null)
     .then(raw => refreshLocalCatalog(normalizeCatalog(raw)))
   const hydrate = (async () => {
-    const [storedSettings, storedRules, storedLogs, storedCooldowns, storedMtime, storedStageFence] = await Promise.all([
+    const [storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime, storedStageFence] = await Promise.all([
       orca.settings.get().catch(() => ({})),
       orca.storage.get(STORAGE_RULES).catch(() => null),
       orca.storage.get(STORAGE_LOGS).catch(() => null),
       orca.storage.get(STORAGE_COOLDOWNS).catch(() => null),
+      orca.storage.get(STORAGE_ASSIST_AT).catch(() => null),
+      orca.storage.get(STORAGE_DAILY_STAT).catch(() => null),
       orca.storage.get(STORAGE_ROUTES_MTIME).catch(() => null),
       orca.storage.get(STORAGE_STAGE_FENCE).catch(() => null)
     ])
     if (signal.aborted) return
     compactLogs = normalizeCompactLogs(storedLogs)
     cooldowns = normalizeCooldowns(storedCooldowns)
+    compactAssistAt = normalizeCooldowns(storedAssistAt)
+    compactDailyStat = normalizeCompactDailyStat(storedDailyStat, now())
     if (typeof storedMtime === 'number' && Number.isFinite(storedMtime)) lastAgentRoutesMtimeMs = storedMtime
     applyConfig(normalizeConfig(storedSettings, storedRules, storedStageFence))
+    if (Array.isArray(storedLogs) && storedLogs.length !== compactLogs.length) await persistLogsAndCooldowns()
     if (Array.isArray(storedRules) && storedRules.some(rule => typeof object(rule).agent === 'string')) {
       await orca.storage.set(STORAGE_RULES, config.routingRules as unknown as JsonValue).catch(() => {})
     }
@@ -975,7 +1070,8 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const raw = input?.config
     if (!raw || typeof raw !== 'object') throw new Error('配置载荷无效')
     await queueSettings(async () => {
-      const next = normalizeConfig(raw, raw.routingRules, raw.stageFenceConfig ?? config.stageFenceConfig)
+      const next = normalizeConfig({ ...raw, guardShowWaiting: raw.guardShowWaiting ?? config.guardShowWaiting },
+        raw.routingRules, raw.stageFenceConfig ?? config.stageFenceConfig)
       if (
         next.maxContextTokens !== raw.maxContextTokens ||
         next.maxTurnsInterval !== raw.maxTurnsInterval ||
@@ -986,7 +1082,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       try {
         for (const key of settingKeys) {
           if (next[key] !== config[key]) {
-            await orca.settings.set(key, next[key])
+            await orca.settings.set(key, next[key] ?? false)
           }
         }
         await storeRoutingConfig(next.routingRules, next.stageFenceConfig)
@@ -1054,18 +1150,25 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   orca.panels.handle('guard.getState', async (): Promise<GuardState> => {
     await ready
+    const waiting = (row: LedgerSession) => (row.liveState === 'waiting' || row.liveState === 'blocked') &&
+      Boolean(row.terminalId || row.orcaSessionId)
     const onlineSessions = ledger
-      .filter(row => row.running && Boolean(row.terminalId || row.orcaSessionId))
+      .filter(row => row.isActivelyRunning || (config.guardShowWaiting === true && waiting(row)))
       .sort((a, b) => b.waterlineRatio - a.waterlineRatio || b.updatedAt - a.updatedAt)
       .map(toSessionRow)
     return {
       config: {
         autoCompactEnabled: config.autoCompactEnabled,
+        guardShowWaiting: config.guardShowWaiting,
         maxContextTokens: config.maxContextTokens,
         maxTurnsInterval: config.maxTurnsInterval,
         compactCommand: config.compactCommand
       },
       onlineSessions,
+      hiddenIdleCount: ledger.filter(row => !row.isActivelyRunning &&
+        (row.liveState === 'done' || row.liveState === 'offline' || row.liveState === null)).length,
+      waitingCount: ledger.filter(waiting).length,
+      compactDailyStat: normalizeCompactDailyStat(compactDailyStat, now()),
       compactLogs,
       scanning
     }

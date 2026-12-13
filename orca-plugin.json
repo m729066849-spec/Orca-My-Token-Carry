@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "token-dispatch-console",
   "name": "omtc",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "omtc (orca My Token Cary) — 会话内容占用解剖、原生窗口深链、排队压缩与全链路运行时拆单防越界编排",
   "engines": {
     "orca": ">=1.4.291"
@@ -77,6 +77,12 @@
         "minimum": 20000,
         "maximum": 1000000,
         "title": "单轮上下文自动压缩红线 (Tokens)"
+      },
+      {
+        "key": "guardShowWaiting",
+        "type": "boolean",
+        "default": false,
+        "title": "压缩守卫显示等待与阻塞会话"
       },
       {
         "key": "maxTurnsInterval",

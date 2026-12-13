@@ -55,6 +55,7 @@ export type Measurement = {
   createdAt?: number
   updatedAt: number
   turns?: number
+  toolSteps?: number
   totalInputTokens?: number
   totalTokens?: number
   currentContext?: number
@@ -71,7 +72,7 @@ export type Measurement = {
   task?: TaskCategory
 }
 
-export type LedgerSession = SessionRow & {
+export type LedgerSession = Omit<SessionRow, 'compactCapability' | 'compactStatus' | 'compactStatusDetail'> & {
   workspaceId: string | null
   workspacePath: string | null
   paneKey: string | null
@@ -525,11 +526,13 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   const turns = new Set<string>()
   const claudeUsage = new Map<string, TokenSample>()
   const touchedPathSet = new Set<string>()
-  let claudeLatest: TokenSample | undefined
+  let lastRequestTokens: number | undefined
+  let peakRequestTokens = 0
   let codexTotal: number | undefined
   let codexTotalInput: number | undefined
   let codexTotalsKey = ''
   let userTurns = 0
+  let codexResponseUserTurns = 0
   let firstUserSeen = false
   let event = 0
 
@@ -632,8 +635,11 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   function applySample(target: Measurement, sample: TokenSample): void {
     target.totalInputTokens = (target.totalInputTokens ?? 0) + sample.input
     target.totalTokens = (target.totalTokens ?? 0) + sample.total
-    target.currentContext = sample.input
-    target.peakContext = Math.max(target.peakContext ?? 0, sample.input)
+  }
+
+  function recordRequestWaterline(input: number): void {
+    lastRequestTokens = input
+    peakRequestTokens = Math.max(peakRequestTokens, input)
   }
 
   function claude(row: Entry): void {
@@ -646,7 +652,10 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
 
     if (row.type === 'user') {
       const text = str(message.content) || blocks.filter(block => block.type === 'text').map(block => str(block.text)).join('\n')
-      if (!row.isMeta && !row.isCompactSummary && (text.trim() || blocks.some(block => block.type === 'image')) &&
+      const promptId = str(row.promptId)
+      if (!row.isMeta && !row.isCompactSummary && promptId.trim()) {
+        turns.add(promptId)
+      } else if (!row.isMeta && !row.isCompactSummary && (text.trim() || blocks.some(block => block.type === 'image')) &&
         !blocks.some(block => block.type === 'tool_result') && !/^\s*<system-reminder>/i.test(text)) {
         turns.add(rowId)
       }
@@ -668,8 +677,8 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     const tokens = object(message.usage)
     if (Object.keys(tokens).length) {
       const input = count(tokens.input_tokens) + count(tokens.cache_read_input_tokens) + count(tokens.cache_creation_input_tokens)
-      claudeLatest = { input, total: input + count(tokens.output_tokens) }
-      claudeUsage.set(id, claudeLatest)
+      lastRequestTokens = input
+      claudeUsage.set(id, { input, total: input + count(tokens.output_tokens) })
     }
 
     let replyBytes = 0
@@ -725,10 +734,8 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
         const input = count(last.input_tokens)
         if (!hasTotal || totalKey !== codexTotalsKey) {
           applySample(result, { input, total: input + count(last.output_tokens) })
-        } else {
-          result.currentContext = input
-          result.peakContext = Math.max(result.peakContext ?? 0, input)
         }
+        recordRequestWaterline(input)
       }
       if (hasTotal) {
         codexTotalInput = count(total.input_tokens)
@@ -752,6 +759,7 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       } else if (type === 'message') {
         const contentText = records(payload.content).map(block => str(block.text)).join('\n') || str(payload.content)
         if (payload.role === 'user') {
+          codexResponseUserTurns++
           noteUser(contentText, `msg:${event}`)
         } else if (payload.role === 'assistant') {
           const info = textInfo(contentText)
@@ -774,6 +782,8 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     result.workspaceId = str(row.workspace_id) || result.workspaceId
 
     const rowType = str(row.type)
+    const compactBoundary = rowType === 'CHECKPOINT' || str(row.content).includes('Resuming from a compaction')
+    if (compactBoundary) lastRequestTokens = 0
     if (rowType === 'USER_INPUT' && (row.source === 'USER_EXPLICIT' || !row.source)) {
       userTurns++
       noteUser(str(row.content), `agy-u:${row.step_index ?? event}`)
@@ -787,6 +797,7 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     if (typeof row.input_tokens === 'number' || typeof row.output_tokens === 'number') {
       const input = count(row.input_tokens) + count(row.cache_read_tokens)
       applySample(result, { input, total: input + count(row.output_tokens) })
+      if (!compactBoundary) recordRequestWaterline(input)
     }
 
     if (rowType === 'PLANNER_RESPONSE' || row.thinking || row.response) {
@@ -852,7 +863,8 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
         ...result,
         occupancyBytes: { ...result.occupancyBytes },
         occupancyTokens: { ...result.occupancyTokens },
-        turns: turns.size || userTurns,
+        turns: turns.size || userTurns || codexResponseUserTurns,
+        toolSteps: calls.size,
         touchedPaths: [...touchedPathSet],
         topConsumers: [...consumers.values()]
           .sort((a, b) => b.bytes - a.bytes)
@@ -866,9 +878,13 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
           }))
       }
       if (agent === 'claude') {
-        for (const sample of claudeUsage.values()) applySample(snapshot, sample)
-        snapshot.currentContext = claudeLatest?.input
+        for (const sample of claudeUsage.values()) {
+          applySample(snapshot, sample)
+          snapshot.peakContext = Math.max(snapshot.peakContext ?? 0, sample.input)
+        }
       }
+      snapshot.currentContext = lastRequestTokens
+      if (lastRequestTokens !== undefined) snapshot.peakContext = Math.max(peakRequestTokens, snapshot.peakContext ?? 0)
       if (agent === 'codex' && codexTotal !== undefined) {
         snapshot.totalTokens = codexTotal
         if (codexTotalInput !== undefined) snapshot.totalInputTokens = codexTotalInput
@@ -1094,7 +1110,9 @@ export function assembleLedger(
     const orcaSessionId = link?.orcaSessionId ?? bot?.id ?? live?.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live?.paneKey)
     const liveKind = link?.kind ?? (bot ? 'chat' : live?.kind ?? null)
     const running = bot ? !bot.chat.closed : Boolean(live || hist?.running)
-    const liveState = running ? live?.state ?? 'done' : null
+    const liveState = !live && !bot ? 'offline' : live?.state ?? 'done'
+    const isActivelyRunning = Boolean(live && (live.state === 'working' ||
+      (live.kind === 'terminal' && live.terminalId && live.state !== 'done')))
     const startedAt = hist?.createdAt ?? measurement?.createdAt ?? aggregate?.createdAt
     const finishedAt = Math.max(hist?.updatedAt ?? 0, measurement?.updatedAt ?? 0, aggregate?.updatedAt ?? 0)
 
@@ -1107,6 +1125,7 @@ export function assembleLedger(
       ...(link ? { chatTabId: link.tabId } : {}),
       liveKind,
       liveState,
+      isActivelyRunning,
       running,
       workspaceId,
       workspacePath,
@@ -1118,6 +1137,7 @@ export function assembleLedger(
       workspace,
       model,
       turns,
+      toolSteps: measurement?.toolSteps ?? 0,
       estimatedTurns,
       currentContext,
       peakContext,

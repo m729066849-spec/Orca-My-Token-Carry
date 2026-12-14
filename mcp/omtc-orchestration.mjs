@@ -1,16 +1,20 @@
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   compilePrompts,
   compileRoutingMatrix,
   defaultRoutingRules,
   migrateRoutingRule,
+  normalizeInjectionScope,
   normalizePrompts,
-  normalizeStageFence
+  normalizeStageFence,
+  scopeAllowsCaller
 } from '../src/orchestration.mjs'
 
+const orcaDataDir = process.env.ORCA_USER_DATA_PATH || (process.env.APPDATA && join(process.env.APPDATA, 'orca'))
 const storagePath = process.env.OMCZ_STORAGE_PATH || join(
-  process.env.ORCA_USER_DATA_PATH || join(process.env.APPDATA || '', 'orca'),
+  orcaDataDir || 'orca',
   'plugins-data', 'local.token-dispatch-console', 'storage.json'
 )
 
@@ -27,7 +31,122 @@ function readPolicy() {
     : undefined)
   const stageFenceConfig = normalizeStageFence(storage?.stageFenceConfig)
   const prompts = normalizePrompts(rawPrompts, storage?.stageFenceConfig)
-  return { rules, prompts, stageFenceConfig }
+  return { rules, prompts, stageFenceConfig, injectionScope: normalizeInjectionScope(storage?.injectionScope) }
+}
+
+function readDatabase(dataDir, filename, read) {
+  if (!dataDir) return undefined
+  try {
+    const sqlite = process.getBuiltinModule?.('node:sqlite')
+    if (!sqlite) return undefined
+    const database = new sqlite.DatabaseSync(join(dataDir, filename), { readOnly: true })
+    try {
+      return read(database)
+    } finally {
+      database.close()
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function isBotHome(cwd, botsDir) {
+  const root = resolve(botsDir)
+  const folder = relative(root, resolve(cwd))
+  const [name] = folder.split(sep)
+  if (!name || name === '..' || isAbsolute(folder)) return false
+  const conventionalRoot = process.platform === 'win32' ? root.toLowerCase() : root
+  return existsSync(join(root, name, 'bot.json')) ||
+    (basename(conventionalRoot) === 'bots' && basename(dirname(conventionalRoot)) === '.orca')
+}
+
+function sessionForPid(dataDir, ppid) {
+  if (!Number.isSafeInteger(ppid) || ppid <= 0) return undefined
+  return readDatabase(dataDir, 'agent-session-domain.db', database => {
+    const rows = database.prepare(`
+      SELECT session_id, record_json FROM agent_session_records WHERE record_json LIKE ? ORDER BY session_id
+    `).iterate(`%${ppid}%`)
+    let best
+    for (const row of rows) {
+      if (typeof row.session_id !== 'string' || !row.session_id) continue
+      let record
+      try {
+        record = JSON.parse(row.record_json)
+      } catch {
+        continue
+      }
+      const lease = record?.lease
+      const priority = lease?.ownerProcess?.pid === ppid ? (lease.claimStatus === 'live' ? 3 : 2)
+        : record?.lastRunPlacement?.agent?.pid === ppid ? 1 : 0
+      if (!priority) continue
+      const updatedAt = typeof record.updatedAt === 'number' ? record.updatedAt : 0
+      if (!best || priority > best.priority || (priority === best.priority && updatedAt > best.updatedAt)) {
+        best = { sessionId: row.session_id, priority, updatedAt }
+      }
+    }
+    return best?.sessionId
+  })
+}
+
+function lookupCallerKind(dataDir, sessionId, terminalHandle) {
+  if (!sessionId && !terminalHandle) return undefined
+  return readDatabase(dataDir, 'orchestration.db', database => {
+    const dispatchIdentity = `
+      SELECT d.origin_ref, EXISTS (
+        SELECT 1 FROM bot_conversation_acts_for b WHERE b.session_id = d.creator_orca_session_id
+      ) AS bot_creator
+    `
+    const dispatchKind = dispatch => dispatch.bot_creator === 1 || dispatch.origin_ref?.startsWith('bot-item:')
+      ? 'bot_worker' : 'harness_worker'
+    const direct = database.prepare(`
+      ${dispatchIdentity} FROM dispatch_contexts d
+      WHERE d.assignee_orca_session_id = ? OR d.assignee_handle = ?
+      ORDER BY d.created_at DESC, d.id DESC LIMIT 1
+    `).get(sessionId || null, terminalHandle || null)
+    if (direct) return dispatchKind(direct)
+
+    if (sessionId && database.prepare(
+      'SELECT 1 FROM bot_conversation_acts_for WHERE session_id = ?'
+    ).get(sessionId)) return 'bot'
+
+    if (terminalHandle) {
+      const resource = database.prepare(`
+        WITH matches(id) AS (
+          SELECT COALESCE(owner_dispatch_id, origin_dispatch_id)
+          FROM worker_terminal_resources WHERE terminal_handle = ?
+          UNION ALL
+          SELECT dispatch_id FROM worker_dispatches WHERE agent_terminal_handle = ?
+        )
+        ${dispatchIdentity} FROM matches JOIN dispatch_contexts d ON d.id = matches.id
+        ORDER BY d.created_at DESC, d.id DESC LIMIT 1
+      `).get(terminalHandle, terminalHandle)
+      if (resource) return dispatchKind(resource)
+    }
+    return undefined
+  })
+}
+
+function resolveCaller(opts) {
+  const env = opts?.env ?? process.env
+  const terminalHandle = env.ORCA_TERMINAL_HANDLE || ''
+  if (!terminalHandle.startsWith('structworker_')) {
+    const cwd = opts?.cwd ?? env.OMCZ_CALLER_CWD ?? process.cwd()
+    const botsDir = opts?.botsDir ?? env.OMCZ_BOTS_DIR ?? join(homedir(), '.orca', 'bots')
+    if (isBotHome(cwd, botsDir)) return { kind: 'bot', source: 'cwd' }
+    if (env.ORCA_BOT_TOOLS_TOKEN) return { kind: 'bot', source: 'env_bot_token' }
+  }
+  const dataDir = opts?.orcaDataDir ?? orcaDataDir
+  const envSessionId = env.ORCA_AGENT_SESSION_ID?.trim().replace(/^orca_session_id:/, '')
+  const sessionId = envSessionId || sessionForPid(dataDir, Number(env.OMCZ_CALLER_PPID || process.ppid))
+  const kind = lookupCallerKind(dataDir, sessionId, terminalHandle)
+  if (kind) return { kind, source: 'orchestration_db' }
+  if (sessionId) return { kind: 'harness', source: envSessionId ? 'session_env' : 'parent_pid' }
+  return { kind: 'unknown' }
+}
+
+let caller
+function classifyCaller(opts) {
+  return caller ??= resolveCaller(opts)
 }
 
 const tools = [
@@ -89,21 +208,23 @@ function handleFrame(frame) {
   let result
   switch (method) {
     case 'initialize': {
-      const { rules, prompts } = readPolicy()
+      const { rules, prompts, injectionScope } = readPolicy()
+      const allowsPassive = scopeAllowsCaller(injectionScope, classifyCaller().kind)
       result = {
         protocolVersion: protocolVersions.has(params?.protocolVersion) ? params.protocolVersion : '2025-11-25',
         capabilities: { tools: {} },
         serverInfo: { name: 'omtc-orchestration', version: '0.3.1' },
-        instructions: compilePrompts(prompts, rules)
+        instructions: allowsPassive ? compilePrompts(prompts, rules) : ''
       }
       break
     }
     case 'tools/list': {
       const policy = readPolicy()
+      const allowsPassive = scopeAllowsCaller(policy.injectionScope, classifyCaller().kind)
       result = {
         tools: tools.map(tool => ({
           name: tool.name,
-          description: tool.summary + '\n\n' + tool.render(policy),
+          description: allowsPassive ? tool.summary + '\n\n' + tool.render(policy) : tool.summary,
           inputSchema: { type: 'object', properties: tool.properties, additionalProperties: false },
           annotations: { readOnlyHint: true }
         }))

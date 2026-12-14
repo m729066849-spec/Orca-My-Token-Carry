@@ -1,4 +1,4 @@
-import { defaultPrompts, defaultRoutingRules, defaultStageFenceConfig, PROMPT_BOX_MAX } from './orchestration.mjs'
+import { DEFAULT_INJECTION_SCOPE, defaultPrompts, defaultRoutingRules, defaultStageFenceConfig, PROMPT_BOX_MAX } from './orchestration.mjs'
 export {
   compileOrchestrationPrompt,
   compilePrompts,
@@ -8,10 +8,12 @@ export {
   defaultStageFenceConfig,
   defaultWorkerFencePromptText,
   migrateRoutingRule,
+  normalizeInjectionScope,
   normalizePrompts,
   normalizeStageFence,
   PROMPT_BOX_MAX,
-  RULE_MARKER
+  RULE_MARKER,
+  scopeAllowsCaller
 } from './orchestration.mjs'
 
 export const depthTiers = [
@@ -169,8 +171,13 @@ export interface PromptsConfig {
   workerFencePrompt: PromptBox
 }
 
+export const injectionScopes = ['bot_only', 'all'] as const
+export type InjectionScope = typeof injectionScopes[number]
+export type CallerIdentityKind = 'bot' | 'bot_worker' | 'harness_worker' | 'harness' | 'harness_tui' | 'unknown'
+
 export type DispatchConfig = {
   enablePromptInjection: boolean
+  injectionScope: InjectionScope
   autoCompactEnabled: boolean
   syncCodexAutoCompactLimit: boolean
   guardShowWaiting?: boolean
@@ -186,6 +193,7 @@ export type DispatchConfig = {
 
 export const configDefaults: DispatchConfig = {
   enablePromptInjection: true,
+  injectionScope: DEFAULT_INJECTION_SCOPE,
   autoCompactEnabled: true,
   syncCodexAutoCompactLimit: true,
   guardShowWaiting: false,
@@ -396,6 +404,7 @@ export type OpenSessionResult = { ok: boolean; mode?: 'focused_chat' | 'focused_
 export type OmczRoutesExportPayload = {
   format: 'omcz-routes.v1'
   rules: RoutingRule[]
+  injectionScope?: InjectionScope
   stageFenceConfig?: StageFenceConfig
   prompts?: PromptsConfig
 }
@@ -404,6 +413,7 @@ export type RoutesImportResult = {
   rules: RoutingRule[]
   matchedTargets: number
   unmatchedTargets: number
+  injectionScope?: InjectionScope
   stageFenceConfig?: StageFenceConfig
   prompts?: PromptsConfig
   saved: boolean
@@ -427,7 +437,10 @@ declare module 'orca' {
     'dispatch.get': { input: LedgerQuery | undefined; output: LedgerPage }
     'dispatch.refresh': { output: { scanning: boolean } }
     'dispatch.config.get': { output: DispatchConfig }
-    'dispatch.config.save': { input: { config: Omit<DispatchConfig, 'prompts'> & { prompts?: PromptsConfig } }; output: DispatchConfig }
+    'dispatch.config.save': {
+      input: { config: Omit<DispatchConfig, 'prompts' | 'injectionScope'> & Partial<Pick<DispatchConfig, 'prompts' | 'injectionScope'>> }
+      output: DispatchConfig
+    }
     'dispatch.openSession': { input: { key: string; mode?: DeepLinkHistoryMode }; output: OpenSessionResult }
     'routes.export': { output: OmczRoutesExportPayload }
     'routes.import': { input: { json: unknown; persist?: boolean }; output: RoutesImportResult }

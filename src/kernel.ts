@@ -5,9 +5,10 @@ import { readFile, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { env, execPath, platform } from 'node:process'
+import type { DatabaseSync } from 'node:sqlite'
 import * as zlib from 'node:zlib'
 import type { LiveAgentInfo } from './audit'
-import type { KernelAgent, KernelCatalog, KernelEffort, KernelModel } from './protocol'
+import type { CallerIdentityKind, KernelAgent, KernelCatalog, KernelEffort, KernelModel } from './protocol'
 
 export type KernelBridge = {
   resolveCli(): string
@@ -15,8 +16,17 @@ export type KernelBridge = {
   fetchCatalog(base: KernelCatalog, signal?: AbortSignal, onProgress?: (partial: KernelCatalog) => void): Promise<KernelCatalog>
   listLiveAgents(signal?: AbortSignal): Promise<LiveAgentInfo[]>
   listBotChats(signal?: AbortSignal): Promise<Map<string, BotChatInfo>>
+  readInjectionScopeIndex(orcaDataDir?: string): InjectionScopeIndex
+  lookupTerminalIdentitySync(terminalId: string, orcaDataDir?: string): TerminalIdentity
   botChatsOpen(orcaSessionId: string, botName: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }>
   sendChatMessage(orcaSessionId: string, text: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }>
+}
+
+export type TerminalIdentity = { kind: CallerIdentityKind; creatorSessionId?: string }
+
+export type InjectionScopeIndex = {
+  byTerminal: Map<string, TerminalIdentity>
+  botSessionIds: Set<string>
 }
 
 export type BotChatInfo = {
@@ -380,6 +390,108 @@ async function readOrcaModelDatabase(): Promise<KernelAgent[]> {
   }
 }
 
+function readOrchestrationDatabase<T>(
+  orcaDataDir: string | undefined,
+  read: (database: DatabaseSync) => T,
+  fallback: T
+): T {
+  const dataDir = orcaDataDir ?? (env.ORCA_USER_DATA_PATH || (env.APPDATA && join(env.APPDATA, 'orca')))
+  if (!dataDir) return fallback
+  try {
+    const sqlite = process.getBuiltinModule?.('node:sqlite') as typeof import('node:sqlite') | undefined
+    if (!sqlite) return fallback
+    const database = new sqlite.DatabaseSync(join(dataDir, 'orchestration.db'), { readOnly: true })
+    try {
+      return read(database)
+    } finally {
+      database.close()
+    }
+  } catch {
+    return fallback
+  }
+}
+
+function workerIdentity(originRef: unknown, creatorSessionId: unknown, botCreator: boolean): TerminalIdentity {
+  const kind = botCreator || (typeof originRef === 'string' && originRef.startsWith('bot-item:'))
+    ? 'bot_worker' : 'harness_worker'
+  return { kind, ...(typeof creatorSessionId === 'string' ? { creatorSessionId } : {}) }
+}
+
+export function readInjectionScopeIndex(orcaDataDir?: string): InjectionScopeIndex {
+  return readOrchestrationDatabase(orcaDataDir, database => {
+    const botSessionIds = new Set<string>()
+    const byTerminal = new Map<string, TerminalIdentity>()
+    for (const { session_id } of database.prepare('SELECT session_id FROM bot_conversation_acts_for').iterate()) {
+      if (typeof session_id !== 'string' || !session_id) continue
+      botSessionIds.add(session_id)
+      byTerminal.set(`orca_session_id:${session_id}`, { kind: 'bot' })
+    }
+
+    const dispatches = new Map<string, { identity: TerminalIdentity; rank: number }>()
+    const terminals = new Map<string, { identity: TerminalIdentity; rank: number }>()
+    const linkTerminal = (handle: unknown, dispatchId: unknown) => {
+      if (typeof handle !== 'string' || !handle || typeof dispatchId !== 'string') return
+      const dispatch = dispatches.get(dispatchId)
+      const previous = terminals.get(handle)
+      if (dispatch && (!previous || dispatch.rank < previous.rank)) terminals.set(handle, dispatch)
+    }
+
+    for (const row of database.prepare(`
+      SELECT id, assignee_handle, assignee_pane_key, assignee_orca_session_id, creator_orca_session_id, origin_ref, created_at
+      FROM dispatch_contexts ORDER BY created_at DESC, id DESC
+    `).iterate()) {
+      if (typeof row.id !== 'string') continue
+      const creator = row.creator_orca_session_id
+      const identity = workerIdentity(row.origin_ref, creator, typeof creator === 'string' && botSessionIds.has(creator))
+      dispatches.set(row.id, { identity, rank: dispatches.size })
+      linkTerminal(row.assignee_handle, row.id)
+    }
+    // Bound setup and helper shells are deliberately excluded from main agent identity.
+    for (const row of database.prepare(`
+      SELECT terminal_handle, owner_dispatch_id, origin_dispatch_id
+      FROM worker_terminal_resources WHERE terminal_handle IS NOT NULL
+    `).iterate()) {
+      linkTerminal(row.terminal_handle, row.owner_dispatch_id ?? row.origin_dispatch_id)
+    }
+    for (const row of database.prepare(`
+      SELECT dispatch_id, agent_terminal_handle FROM worker_dispatches WHERE agent_terminal_handle IS NOT NULL
+    `).iterate()) {
+      linkTerminal(row.agent_terminal_handle, row.dispatch_id)
+    }
+    for (const [handle, { identity }] of terminals) byTerminal.set(handle, identity)
+    return { byTerminal, botSessionIds }
+  }, { byTerminal: new Map(), botSessionIds: new Set() })
+}
+
+export function lookupTerminalIdentitySync(terminalId: string, orcaDataDir?: string): TerminalIdentity {
+  const unknown: TerminalIdentity = { kind: 'unknown' }
+  if (!terminalId) return unknown
+  return readOrchestrationDatabase(orcaDataDir, database => {
+    const dispatch = database.prepare(`
+      WITH matches(id) AS (
+        SELECT id FROM dispatch_contexts WHERE assignee_handle = ?
+        UNION ALL
+        SELECT COALESCE(owner_dispatch_id, origin_dispatch_id) FROM worker_terminal_resources WHERE terminal_handle = ?
+        UNION ALL
+        SELECT dispatch_id FROM worker_dispatches WHERE agent_terminal_handle = ?
+      )
+      SELECT d.origin_ref, d.creator_orca_session_id, EXISTS (
+        SELECT 1 FROM bot_conversation_acts_for b WHERE b.session_id = d.creator_orca_session_id
+      ) AS bot_creator
+      FROM matches JOIN dispatch_contexts d ON d.id = matches.id
+      ORDER BY d.created_at DESC, d.id DESC LIMIT 1
+    `).get(terminalId, terminalId, terminalId)
+    if (dispatch) {
+      return workerIdentity(dispatch.origin_ref, dispatch.creator_orca_session_id, dispatch.bot_creator === 1)
+    }
+    const prefix = 'orca_session_id:'
+    if (terminalId.startsWith(prefix) && database.prepare(
+      'SELECT 1 FROM bot_conversation_acts_for WHERE session_id = ?'
+    ).get(terminalId.slice(prefix.length))) return { kind: 'bot' }
+    return unknown
+  }, unknown)
+}
+
 async function readClaudeModels(home: string): Promise<KernelAgent[]> {
   const settings = await readJsonFile(join(home, '.claude', 'settings.json'))
   const models = parseModels([{ id: settings.model, isDefault: true }])
@@ -526,6 +638,8 @@ export function createKernelBridge(deps: KernelDeps = {}): KernelBridge {
   return {
     resolveCli: resolveOrcaCli,
     readLocalCatalogFast,
+    readInjectionScopeIndex,
+    lookupTerminalIdentitySync,
     async fetchCatalog(base, signal, onProgress): Promise<KernelCatalog> {
       const cli = resolveOrcaCli()
       const budget = AbortSignal.timeout(45_000)

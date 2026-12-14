@@ -1,24 +1,37 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { defaultPrompts, RULE_MARKER } from '../src/orchestration.mjs'
 
 const repo = process.cwd()
 const server = 'mcp/omtc-orchestration.mjs'
 type Format = 'line' | 'length'
+type McpCall = (method: string, params?: unknown) => Promise<any>
 
 async function withMcp(
   cwd: string,
   args: string[],
   format: Format,
   overrides: NodeJS.ProcessEnv,
-  work: (call: (method: string, params?: unknown) => Promise<any>) => Promise<void>
+  work: (call: McpCall) => Promise<void>
 ) {
-  const env = { ...process.env, OMCZ_STORAGE_PATH: '', ORCA_USER_DATA_PATH: cwd, ...overrides }
+  const env = {
+    ...process.env,
+    OMCZ_STORAGE_PATH: '',
+    OMCZ_BOTS_DIR: join(cwd, 'isolated-bots'),
+    OMCZ_CALLER_CWD: cwd,
+    OMCZ_CALLER_PPID: '0',
+    ORCA_USER_DATA_PATH: cwd,
+    ORCA_AGENT_SESSION_ID: '',
+    ORCA_TERMINAL_HANDLE: '',
+    ORCA_BOT_TOOLS_TOKEN: '',
+    ...overrides
+  }
   delete env.ELECTRON_RUN_AS_NODE
   const child = spawn(process.execPath, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
   const closed = once(child, 'close')
@@ -90,7 +103,7 @@ test('MCP newline frames initialize, list and call tools using live storage and 
   })
   try {
     await writeFile(storage, JSON.stringify(config('录入路由', '初始围栏规则')))
-    await withMcp(repo, [server], 'line', { OMCZ_STORAGE_PATH: storage }, async call => {
+    await withMcp(temp, [join(repo, server)], 'line', { OMCZ_STORAGE_PATH: storage, ORCA_BOT_TOOLS_TOKEN: 'fixture' }, async call => {
       const init = await call('initialize', { protocolVersion: '2025-06-18', capabilities: {} })
       assert.equal(init.protocolVersion, '2025-06-18')
       assert.match(init.instructions, /录入路由/)
@@ -166,7 +179,10 @@ test('manifest MCP command starts the installed server from an unrelated workspa
       copyFile(join(repo, server), join(install, server)),
       copyFile(join(repo, 'src/orchestration.mjs'), join(install, 'src/orchestration.mjs')),
       writeFile(join(root, 'current'), hash),
-      writeFile(join(storageDir, 'storage.json'), JSON.stringify({ stageFenceConfig: { playbookEnabled: false, customRule: '隔离安装围栏' } }))
+      writeFile(join(storageDir, 'storage.json'), JSON.stringify({
+        injectionScope: 'all',
+        stageFenceConfig: { playbookEnabled: false, customRule: '隔离安装围栏' }
+      }))
     ])
     const manifest = JSON.parse(await readFile(join(repo, 'orca-plugin.json'), 'utf8'))
     const [mcp] = manifest.contributes.mcpServers
@@ -183,6 +199,184 @@ test('manifest MCP command starts the installed server from an unrelated workspa
       const reply = await call('tools/call', { name: 'omtc_stage_playbook' })
       assert.match(reply.content[0].text, /已停用/)
     })
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+const scopeToolContent = {
+  omtc_route_lookup: '隔离测试路由',
+  omtc_stage_playbook: '隔离协调正文',
+  omtc_worker_fence: '隔离围栏正文'
+}
+
+function scopePolicy(injectionScope: 'all' | 'bot_only') {
+  return JSON.stringify({
+    injectionScope,
+    routingRules: [{ taskName: scopeToolContent.omtc_route_lookup, agent: 'codex', model: 'fixture-model' }],
+    promptBoxes: {
+      relayPrompt: { enabled: true, text: scopeToolContent.omtc_stage_playbook },
+      workerFencePrompt: { enabled: true, text: scopeToolContent.omtc_worker_fence }
+    }
+  })
+}
+
+function writeFixtureDatabase(dir: string, filename: string, write: (database: DatabaseSync) => void) {
+  const database = new DatabaseSync(join(dir, filename))
+  try {
+    write(database)
+  } finally {
+    database.close()
+  }
+}
+
+function seedCallerDatabases(dir: string) {
+  writeFixtureDatabase(dir, 'orchestration.db', database => database.exec(`
+    CREATE TABLE bot_conversation_acts_for (session_id TEXT PRIMARY KEY);
+    CREATE TABLE dispatch_contexts (
+      id TEXT PRIMARY KEY, assignee_orca_session_id TEXT, assignee_handle TEXT,
+      creator_orca_session_id TEXT, origin_ref TEXT, created_at INTEGER
+    );
+    CREATE TABLE worker_terminal_resources (terminal_handle TEXT, owner_dispatch_id TEXT, origin_dispatch_id TEXT);
+    CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, agent_terminal_handle TEXT);
+    CREATE TABLE worker_bound_terminals (terminal_handle TEXT, dispatch_id TEXT, role TEXT);
+    INSERT INTO bot_conversation_acts_for VALUES ('bot-coordinator');
+    INSERT INTO dispatch_contexts VALUES
+      ('older-claude', 'claude-bot-worker', 'structworker_claude', NULL, NULL, 0),
+      ('claude', 'claude-bot-worker', 'structworker_claude', NULL, 'bot-item:1', 1),
+      ('codex', 'codex-bot-worker', 'structworker_codex', 'bot-coordinator', NULL, 2),
+      ('harness', 'harness-worker', 'structworker_harness', NULL, NULL, 3);
+    INSERT INTO worker_terminal_resources VALUES ('terminal-resource', 'codex', 'harness');
+    INSERT INTO worker_dispatches VALUES ('claude', 'agent-terminal');
+    INSERT INTO worker_bound_terminals VALUES ('setup-terminal', 'claude', 'setup');
+  `))
+  writeFixtureDatabase(dir, 'agent-session-domain.db', database => {
+    database.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)')
+    const add = database.prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+    const owner = (pid: number, claimStatus: string) => ({ ownerProcess: { pid }, claimStatus })
+    const placement = (pid: number) => ({ agent: { pid } })
+    const records = {
+      'codex-bot-worker': { updatedAt: 40, lease: owner(44001, 'live') },
+      'older-live': { updatedAt: 20, lease: owner(44001, 'live') },
+      'newer-stale': { updatedAt: 60, lease: owner(44001, 'released') },
+      'newer-placement': { updatedAt: 70, lastRunPlacement: placement(44001) },
+      'different-pid': { updatedAt: 80, lease: owner(144001, 'live') },
+      'codex-harness': { updatedAt: 90, lease: owner(44002, 'live') },
+      'claude-bot-worker': { updatedAt: 100, lastRunPlacement: placement(44003) }
+    }
+    for (const [sessionId, record] of Object.entries(records)) add.run(sessionId, JSON.stringify(record))
+    add.run('bad-row', '{"pid":44001')
+  })
+}
+
+async function assertFullScope(call: McpCall) {
+  const { instructions } = await call('initialize')
+  assert.ok(instructions.startsWith(RULE_MARKER))
+  const { tools } = await call('tools/list')
+  assert.deepEqual(tools.map(tool => tool.name), Object.keys(scopeToolContent))
+  for (const tool of tools) {
+    const content = scopeToolContent[tool.name as keyof typeof scopeToolContent]
+    assert.ok(instructions.includes(content))
+    assert.ok(tool.description.includes(content))
+  }
+}
+
+async function assertPassiveScopeHidden(call: McpCall) {
+  assert.equal((await call('initialize')).instructions, '')
+  const { tools } = await call('tools/list')
+  assert.deepEqual(tools.map(tool => tool.name), Object.keys(scopeToolContent))
+  for (const { name, description } of tools) {
+    assert.match(description, /^[^\r\n]+$/u)
+    assert.ok(!description.includes(RULE_MARKER))
+    for (const content of Object.values(scopeToolContent)) assert.ok(!description.includes(content))
+    const reply = await call('tools/call', { name })
+    assert.ok(reply.content[0].text.includes(scopeToolContent[name as keyof typeof scopeToolContent]))
+  }
+}
+
+const callerCases: {
+  name: string
+  env?: NodeJS.ProcessEnv
+  botHome?: boolean
+  passive: boolean
+  cacheSessionId?: string
+}[] = [
+  { name: 'Bot home with bot.json', botHome: true, passive: true },
+  { name: 'Bot coordinator session', env: { ORCA_AGENT_SESSION_ID: 'bot-coordinator' }, passive: true },
+  {
+    name: 'Claude Bot Worker',
+    env: { ORCA_AGENT_SESSION_ID: 'claude-bot-worker', ORCA_TERMINAL_HANDLE: 'structworker_claude' },
+    passive: true
+  },
+  { name: 'Codex Bot Worker using the freshest live PID match', env: { OMCZ_CALLER_PPID: '44001' }, passive: true },
+  { name: 'Bot Worker using last run placement', env: { OMCZ_CALLER_PPID: '44003' }, passive: true },
+  { name: 'Bot Worker using its terminal resource', env: { ORCA_TERMINAL_HANDLE: 'terminal-resource' }, passive: true },
+  { name: 'Bot Worker using its agent terminal', env: { ORCA_TERMINAL_HANDLE: 'agent-terminal' }, passive: true },
+  { name: 'Claude Harness Chat', env: { ORCA_AGENT_SESSION_ID: 'claude-harness' }, cacheSessionId: 'claude-harness', passive: false },
+  { name: 'Codex Harness Chat', env: { OMCZ_CALLER_PPID: '44002' }, cacheSessionId: 'codex-harness', passive: false },
+  {
+    name: 'Harness Worker in Bot cwd with an inherited Bot token',
+    botHome: true,
+    env: { ORCA_AGENT_SESSION_ID: 'harness-worker', ORCA_TERMINAL_HANDLE: 'structworker_harness', ORCA_BOT_TOOLS_TOKEN: 'fixture' },
+    passive: false
+  },
+  { name: 'worker setup shell', env: { ORCA_TERMINAL_HANDLE: 'setup-terminal' }, passive: false }
+]
+
+for (const { name, env, botHome, passive, cacheSessionId } of callerCases) {
+  test(`MCP scope for ${name}`, async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'omtc-mcp-scope-'))
+    const storage = join(temp, 'storage.json')
+    const botsDir = join(temp, 'bots')
+    const bot = join(botsDir, 'bot-a')
+    const nested = join(bot, 'nested')
+    try {
+      await mkdir(nested, { recursive: true })
+      await writeFile(join(bot, 'bot.json'), '{}')
+      await writeFile(storage, scopePolicy('bot_only'))
+      seedCallerDatabases(temp)
+      await withMcp(temp, [join(repo, server)], 'line', {
+        OMCZ_STORAGE_PATH: storage,
+        OMCZ_BOTS_DIR: botsDir,
+        OMCZ_CALLER_CWD: botHome ? nested : temp,
+        ...env
+      }, async call => {
+        if (passive) {
+          await assertFullScope(call)
+        } else {
+          await assertPassiveScopeHidden(call)
+          if (cacheSessionId) {
+            writeFixtureDatabase(temp, 'orchestration.db', database =>
+              database.prepare('INSERT INTO bot_conversation_acts_for VALUES (?)').run(cacheSessionId))
+            assert.equal((await call('initialize')).instructions, '')
+          }
+          await writeFile(storage, scopePolicy('all'))
+          await assertFullScope(call)
+        }
+      })
+    } finally {
+      await rm(temp, { recursive: true, force: true })
+    }
+  })
+}
+
+test('MCP handles missing identity databases and applies scope changes for the cached unknown caller', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'omtc-mcp-missing-'))
+  const storage = join(temp, 'storage.json')
+  try {
+    const legacyPolicy = JSON.parse(scopePolicy('bot_only'))
+    delete legacyPolicy.injectionScope
+    await writeFile(storage, JSON.stringify(legacyPolicy))
+    await withMcp(temp, [join(repo, server)], 'line', {
+      OMCZ_STORAGE_PATH: storage,
+      OMCZ_CALLER_PPID: '44009',
+      ORCA_TERMINAL_HANDLE: 'unrecognized-terminal'
+    }, async call => {
+      await assertPassiveScopeHidden(call)
+      await writeFile(storage, scopePolicy('all'))
+      await assertFullScope(call)
+    })
+    assert.deepEqual(await readdir(temp), ['storage.json'])
   } finally {
     await rm(temp, { recursive: true, force: true })
   }

@@ -1,4 +1,16 @@
 export const RULE_MARKER = '【Orca 编排模型路由矩阵】'
+export const INJECTION_SCOPES = ['bot_only', 'all']
+export const DEFAULT_INJECTION_SCOPE = 'bot_only'
+
+/** @param {unknown} raw */
+export function normalizeInjectionScope(raw) {
+  return raw === 'all' ? raw : DEFAULT_INJECTION_SCOPE
+}
+
+/** @param {unknown} scope @param {string} callerKind */
+export function scopeAllowsCaller(scope, callerKind) {
+  return normalizeInjectionScope(scope) === 'all' || callerKind === 'bot' || callerKind === 'bot_worker'
+}
 
 export const defaultStageFenceConfig = {
   playbookEnabled: true,

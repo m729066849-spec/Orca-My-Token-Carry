@@ -17,7 +17,10 @@ import {
 import { createFileAudit, type AuditSnapshot } from './audit-files'
 import { defaultCodexConfigPath, writeCodexAutoCompactLimit, type CodexSyncResult } from './codex-config'
 import { planCompact } from './compact-channel'
-import { catalogFromSessions, createKernelBridge, mergeKernelAgents, normalizeCatalog, type BotChatInfo, type KernelBridge, type KernelDeps } from './kernel'
+import {
+  catalogFromSessions, createKernelBridge, mergeKernelAgents, normalizeCatalog,
+  type BotChatInfo, type InjectionScopeIndex, type KernelBridge, type KernelDeps, type TerminalIdentity
+} from './kernel'
 import { readSessionLinks, type SessionLink } from './session-links'
 import {
   compilePrompts,
@@ -26,9 +29,11 @@ import {
   limits,
   matchImportedRouteTarget,
   migrateRoutingRule,
+  normalizeInjectionScope,
   normalizePrompts,
   normalizeStageFence,
   RULE_MARKER,
+  scopeAllowsCaller,
   stripModelRouteGroupPrefix,
   type AgentRoutesFileResult,
   type CompactActionResult,
@@ -37,6 +42,7 @@ import {
   type DeepLinkHistoryMode,
   type DispatchConfig,
   type GuardState,
+  type InjectionScope,
   type KernelCatalog,
   type LedgerPage,
   type LedgerQuery,
@@ -56,6 +62,7 @@ const MAX_COMPACT_LOGS = 20
 const STORAGE_RULES = 'routingRules'
 const STORAGE_STAGE_FENCE = 'stageFenceConfig'
 const STORAGE_PROMPTS = 'promptBoxes'
+const STORAGE_INJECTION_SCOPE = 'injectionScope'
 const STORAGE_KERNEL = 'kernelCatalog'
 const STORAGE_LOGS = 'compactLogs'
 const STORAGE_COOLDOWNS = 'compactCooldowns'
@@ -134,6 +141,7 @@ function mapImportedRoutes(json: unknown, catalog: KernelCatalog): RoutesImportR
     : stageFence && normalizePrompts(undefined, payload.stageFenceConfig)
   return {
     rules: rules.map(rule => ({ ...rule, primary: match(rule.primary), fallbacks: rule.fallbacks.map(match) })),
+    ...(Object.hasOwn(payload, 'injectionScope') ? { injectionScope: normalizeInjectionScope(payload.injectionScope) } : {}),
     ...(stageFence ? { stageFenceConfig: stageFence } : {}),
     ...(prompts ? { prompts } : {}),
     matchedTargets,
@@ -146,7 +154,8 @@ function normalizeConfig(
   settings: Partial<Record<SettingKey, unknown>>,
   rules?: unknown,
   stageFence?: unknown,
-  storedPrompts?: unknown
+  storedPrompts?: unknown,
+  storedInjectionScope?: unknown
 ): DispatchConfig {
   const bool = (v: unknown, fb: boolean) => typeof v === 'boolean' ? v : fb
   const integer = (v: unknown, range: { min: number; max: number }, fb: number) =>
@@ -160,6 +169,7 @@ function normalizeConfig(
     : configDefaults.extraOrchestrationNotes
   return {
     enablePromptInjection: bool(settings.enablePromptInjection, configDefaults.enablePromptInjection),
+    injectionScope: normalizeInjectionScope(storedInjectionScope),
     autoCompactEnabled: bool(settings.autoCompactEnabled, configDefaults.autoCompactEnabled),
     syncCodexAutoCompactLimit: bool(settings.syncCodexAutoCompactLimit, configDefaults.syncCodexAutoCompactLimit),
     guardShowWaiting: settings.guardShowWaiting === true,
@@ -277,6 +287,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let cliLiveAgents: LiveAgentInfo[] = []
   let observedLinks = new Map<string, SessionLink>()
   let botChats = new Map<string, BotChatInfo>()
+  let injectionScopeIndex: InjectionScopeIndex = { byTerminal: new Map(), botSessionIds: new Set() }
   let botRefresh: Promise<void> | undefined
   let lastLiveFetchAt = 0
 
@@ -285,6 +296,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let summary = summarize(ledger)
   let byKey = new Map<string, LedgerSession>()
   let byTerminal = new Map<string, LedgerSession>()
+  let boundSessionIds = new Map<string, string>()
   let byOrcaSessionId = new Map<string, LedgerSession>()
   const observed = new Map<string, ObservedBinding>()
 
@@ -368,11 +380,14 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
 
     byTerminal = new Map()
+    boundSessionIds = new Map()
     for (const [terminal, binding] of bindings) {
-      const linkedId = observedLinks.get(binding.sessionId.toLowerCase())?.orcaSessionId.toLowerCase()
+      const linkedId = observedLinks.get(binding.sessionId.toLowerCase())?.orcaSessionId
       const match = (binding.agent ? byKey.get(sessionKey(binding.agent, binding.sessionId)) : undefined) ??
         sessionsById.get(binding.sessionId.toLowerCase()) ??
-        (linkedId ? byOrcaSessionId.get(linkedId) : undefined)
+        (linkedId ? byOrcaSessionId.get(linkedId.toLowerCase()) : undefined)
+      boundSessionIds.set(terminal, linkedId ?? extractOrcaSessionIdFromPaneKey(binding.paneKey) ??
+        match?.orcaSessionId ?? binding.sessionId)
       if (match && !match.botName && match.liveKind !== 'chat' &&
           (!binding.workspaceId || !match.workspaceId || binding.workspaceId === match.workspaceId)) {
         byTerminal.set(terminal, match)
@@ -469,30 +484,33 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }
 
   async function reloadConfig(): Promise<void> {
-    const [settings, rules, stageFence, storedPrompts] = await Promise.all([
+    const [settings, rules, stageFence, storedPrompts, storedInjectionScope] = await Promise.all([
       orca.settings.get().catch(() => config),
       orca.storage.get(STORAGE_RULES).catch(() => config.routingRules),
       orca.storage.get(STORAGE_STAGE_FENCE).catch(() => config.stageFenceConfig),
-      orca.storage.get(STORAGE_PROMPTS).catch(() => config.prompts)
+      orca.storage.get(STORAGE_PROMPTS).catch(() => config.prompts),
+      orca.storage.get(STORAGE_INJECTION_SCOPE).catch(() => config.injectionScope)
     ])
-    await applySettingsConfig(normalizeConfig(settings, rules, stageFence, storedPrompts))
+    await applySettingsConfig(normalizeConfig(settings, rules, stageFence, storedPrompts, storedInjectionScope))
   }
 
   async function storeRoutingConfig(
     rules: RoutingRule[],
     stageFence?: DispatchConfig['stageFenceConfig'],
-    prompts?: PromptsConfig
+    prompts?: PromptsConfig,
+    injectionScope?: InjectionScope
   ): Promise<void> {
     await orca.storage.set(STORAGE_RULES, rules as unknown as JsonValue)
     if (stageFence && JSON.stringify(stageFence) !== JSON.stringify(config.stageFenceConfig)) {
       await orca.storage.set(STORAGE_STAGE_FENCE, stageFence as unknown as JsonValue)
     }
     if (prompts) await orca.storage.set(STORAGE_PROMPTS, prompts as unknown as JsonValue)
+    if (injectionScope !== undefined) await orca.storage.set(STORAGE_INJECTION_SCOPE, injectionScope)
   }
 
   async function saveImportedRoutes(result: RoutesImportResult): Promise<RoutesImportResult> {
     try {
-      await storeRoutingConfig(result.rules, result.stageFenceConfig, result.prompts)
+      await storeRoutingConfig(result.rules, result.stageFenceConfig, result.prompts, result.injectionScope)
     } catch (error) {
       await reloadConfig()
       throw error
@@ -501,7 +519,8 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       ...config,
       routingRules: result.rules,
       stageFenceConfig: result.stageFenceConfig ?? config.stageFenceConfig,
-      prompts: result.prompts ?? config.prompts
+      prompts: result.prompts ?? config.prompts,
+      injectionScope: result.injectionScope ?? config.injectionScope
     })
     const saved = { ...result, saved: true }
     orca.panels.post('dispatch.routes.updated', saved)
@@ -788,6 +807,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   function refreshHost(forceLive = false): Promise<void> {
     refreshBotChats()
     if (hostRefresh) return hostRefresh
+    if (!signal.aborted) injectionScopeIndex = kernel.readInjectionScopeIndex()
     const readFocusRevision = focusRevision
     const readBindingRevision = bindingRevision
     hostRefresh = (async () => {
@@ -1030,19 +1050,43 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       void queueSettings(async () => {
         const current = await orca.settings.get().catch(() => undefined)
         if (current && !signal.aborted) {
-          await applySettingsConfig(normalizeConfig(current, config.routingRules, config.stageFenceConfig, config.prompts))
+          await applySettingsConfig(normalizeConfig(
+            current, config.routingRules, config.stageFenceConfig, config.prompts, config.injectionScope
+          ))
         }
       }).catch(() => {})
     }, 25)
   })
 
-  // The hook uses the latest compiled policy from memory.
+  function resolveTerminalIdentity(terminalId: string): TerminalIdentity {
+    let identity = injectionScopeIndex.byTerminal.get(terminalId)
+    if (!identity) {
+      identity = kernel.lookupTerminalIdentitySync(terminalId)
+      injectionScopeIndex.byTerminal.set(terminalId, identity)
+      scheduleHost(0)
+    }
+    if (identity.kind === 'harness_worker' && identity.creatorSessionId && botChats.has(identity.creatorSessionId)) {
+      return { kind: 'bot_worker' }
+    }
+    if (identity.kind === 'unknown' || identity.kind === 'harness_tui') {
+      const sessionId = boundSessionIds.get(terminalId) ?? byTerminal.get(terminalId)?.orcaSessionId
+      if (sessionId && (injectionScopeIndex.botSessionIds.has(sessionId) || botChats.has(sessionId))) {
+        return { kind: 'bot' }
+      }
+    }
+    return identity
+  }
+
   orca.hooks.on('agent.prompt.before', (event, next) => {
     if ((event.inputKind !== 'orchestration' && event.inputKind !== 'launch') ||
         !config.enablePromptInjection || !compiledPrompt) {
       return next()
     }
     if (event.prompt.includes(RULE_MARKER)) {
+      return next()
+    }
+    if (config.injectionScope === 'bot_only' &&
+        !scopeAllowsCaller(config.injectionScope, resolveTerminalIdentity(event.terminalId).kind)) {
       return next()
     }
     return next({ ...event, prompt: `${compiledPrompt}\n\n${event.prompt}` })
@@ -1054,7 +1098,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const hydrate = queueSettings(async () => {
     const [
       storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime,
-      storedStageFence, storedPrompts
+      storedStageFence, storedPrompts, storedInjectionScope
     ] = await Promise.all([
       orca.settings.get().catch(() => ({})),
       orca.storage.get(STORAGE_RULES).catch(() => null),
@@ -1064,15 +1108,17 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       orca.storage.get(STORAGE_DAILY_STAT).catch(() => null),
       orca.storage.get(STORAGE_ROUTES_MTIME).catch(() => null),
       orca.storage.get(STORAGE_STAGE_FENCE).catch(() => null),
-      orca.storage.get(STORAGE_PROMPTS).catch(() => config.prompts)
+      orca.storage.get(STORAGE_PROMPTS).catch(() => config.prompts),
+      orca.storage.get(STORAGE_INJECTION_SCOPE).catch(() => null)
     ])
     if (signal.aborted) return
+    injectionScopeIndex = kernel.readInjectionScopeIndex()
     compactLogs = normalizeCompactLogs(storedLogs)
     cooldowns = normalizeCooldowns(storedCooldowns)
     compactAssistAt = normalizeCooldowns(storedAssistAt)
     compactDailyStat = normalizeCompactDailyStat(storedDailyStat, now())
     if (typeof storedMtime === 'number' && Number.isFinite(storedMtime)) lastAgentRoutesMtimeMs = storedMtime
-    await applySettingsConfig(normalizeConfig(storedSettings, storedRules, storedStageFence, storedPrompts), true)
+    await applySettingsConfig(normalizeConfig(storedSettings, storedRules, storedStageFence, storedPrompts, storedInjectionScope), true)
     if (storedPrompts == null) {
       await orca.storage.set(STORAGE_PROMPTS, config.prompts as unknown as JsonValue).catch(() => {})
     }
@@ -1139,7 +1185,8 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         ...raw,
         guardShowWaiting: raw.guardShowWaiting ?? config.guardShowWaiting,
         syncCodexAutoCompactLimit: raw.syncCodexAutoCompactLimit ?? config.syncCodexAutoCompactLimit
-      }, raw.routingRules, stageFence, config.prompts)
+      }, raw.routingRules, stageFence, config.prompts,
+      raw.injectionScope === undefined ? config.injectionScope : raw.injectionScope)
       if (
         next.maxContextTokens !== raw.maxContextTokens ||
         next.maxTurnsInterval !== raw.maxTurnsInterval ||
@@ -1161,7 +1208,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             await orca.settings.set(key, next[key] ?? false)
           }
         }
-        await storeRoutingConfig(next.routingRules, next.stageFenceConfig, next.prompts)
+        await storeRoutingConfig(next.routingRules, next.stageFenceConfig, next.prompts, next.injectionScope)
         await applySettingsConfig(next, true)
       } catch (error) {
         await reloadConfig()
@@ -1185,6 +1232,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     })
     return {
       format: 'omcz-routes.v1',
+      injectionScope: config.injectionScope,
       stageFenceConfig: config.stageFenceConfig,
       prompts: config.prompts,
       rules: config.routingRules.map(rule => ({

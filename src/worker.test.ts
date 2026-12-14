@@ -27,7 +27,8 @@ import {
   parseLiveAgentsPayload,
   runOrcaJson,
   type BotChatInfo,
-  type KernelBridge
+  type KernelBridge,
+  type TerminalIdentity
 } from './kernel'
 import {
   canonicalModelStem,
@@ -46,6 +47,8 @@ import {
   occupancyCategories,
   RULE_MARKER,
   stripModelRouteGroupPrefix,
+  type CallerIdentityKind,
+  type InjectionScope,
   type KernelCatalog,
   type OccupancyCategory
 } from './protocol'
@@ -153,6 +156,8 @@ function createMockKernel(options?: {
   onChatSend?: KernelBridge['sendChatMessage']
   botChats?: Map<string, BotChatInfo>
   botChatsOpen?: KernelBridge['botChatsOpen']
+  readInjectionScopeIndex?: KernelBridge['readInjectionScopeIndex']
+  lookupTerminalIdentitySync?: KernelBridge['lookupTerminalIdentitySync']
 }): KernelBridge & { sentChats: { id: string; text: string }[]; openedChats: { id: string; botName: string }[] } {
   const sentChats: { id: string; text: string }[] = []
   const openedChats: { id: string; botName: string }[] = []
@@ -173,6 +178,8 @@ function createMockKernel(options?: {
     async listBotChats() {
       return options?.botChats ?? new Map()
     },
+    readInjectionScopeIndex: options?.readInjectionScopeIndex ?? (() => ({ byTerminal: new Map(), botSessionIds: new Set() })),
+    lookupTerminalIdentitySync: options?.lookupTerminalIdentitySync ?? (() => ({ kind: 'unknown' })),
     async botChatsOpen(id, botName) {
       openedChats.push({ id, botName })
       return options?.botChatsOpen ? options.botChatsOpen(id, botName) : { ok: true, detail: '已聚焦' }
@@ -191,6 +198,8 @@ async function createFixture(options?: {
   links?: Map<string, SessionLink>
   botChats?: Map<string, BotChatInfo>
   botChatsOpen?: KernelBridge['botChatsOpen']
+  readInjectionScopeIndex?: KernelBridge['readInjectionScopeIndex']
+  lookupTerminalIdentitySync?: KernelBridge['lookupTerminalIdentitySync']
   onChatSend?: KernelBridge['sendChatMessage']
   catalog?: KernelCatalog
   fetchCatalog?: KernelBridge['fetchCatalog']
@@ -313,7 +322,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.3.4')
+  assert.equal(manifest.version, '0.3.5')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -323,6 +332,14 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   assert.equal(mcp.name, 'omtc-orchestration')
   assert.equal(mcp.command, 'node')
   assert.deepEqual(Object.keys(mcp).sort(), ['args', 'command', 'name'])
+  assert.deepEqual(manifest.capabilities, [
+    'history:read', 'workspace:read', 'workspace:write', 'agent:read', 'agent:launch',
+    'terminal:send', 'storage:own', 'settings:own', 'notifications:show'
+  ].map(kind => ({ kind })))
+  assert.deepEqual(manifest.contributes.settings.map((setting: { key: string }) => setting.key), [
+    'enablePromptInjection', 'autoCompactEnabled', 'maxContextTokens', 'guardShowWaiting', 'maxTurnsInterval',
+    'compactCommand', 'extraOrchestrationNotes', 'agentRoutesIngestMode', 'syncCodexAutoCompactLimit'
+  ])
 })
 
 test('updates only the underscored Codex TOML value and preserves BOM, comments, tables, and mixed line endings', async () => {
@@ -565,7 +582,12 @@ test('parses kernel CLI payloads and compiles UI routing matrix synchronously in
   assert.equal(live.length, 1)
   assert.equal(live[0].kind, 'chat')
 
-  const { worker } = await createFixture()
+  const { worker } = await createFixture({
+    readInjectionScopeIndex: () => ({
+      byTerminal: new Map([['t-main', { kind: 'bot_worker' }]]),
+      botSessionIds: new Set()
+    })
+  })
   try {
     const t0 = performance.now()
     const orch = await worker.hooks.fire('agent.prompt.before', {
@@ -644,6 +666,216 @@ test('parses kernel CLI payloads and compiles UI routing matrix synchronously in
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
+  }
+})
+
+const scopeScenarios: { scope: InjectionScope; kinds: CallerIdentityKind[]; allowed: CallerIdentityKind[] }[] = [
+  { scope: 'bot_only', kinds: ['bot', 'bot_worker', 'harness_worker', 'harness_tui', 'unknown'], allowed: ['bot', 'bot_worker'] },
+  { scope: 'all', kinds: ['harness_tui', 'unknown'], allowed: ['harness_tui', 'unknown'] }
+]
+
+for (const { scope, kinds, allowed } of scopeScenarios) {
+  test(`PTY injection matrix for ${scope}`, async () => {
+    const { worker } = await createFixture({
+      storage: scope === 'all' ? { injectionScope: scope } : {},
+      readInjectionScopeIndex: () => ({
+        byTerminal: new Map(kinds.map(kind => [`t-${kind}`, { kind }])),
+        botSessionIds: new Set()
+      }),
+      lookupTerminalIdentitySync: () => { throw new Error('Warm hook should skip SQLite lookup') }
+    })
+    try {
+      assert.equal((await worker.request('dispatch.config.get')).injectionScope, scope)
+      const prompt = '运行任务'
+      for (const kind of kinds) {
+        for (const inputKind of ['launch', 'orchestration', 'driving'] as const) {
+          const start = performance.now()
+          const result = await worker.hooks.fire('agent.prompt.before', { agent: 'codex', terminalId: `t-${kind}`, inputKind, prompt })
+          assert.ok(performance.now() - start < 50)
+          assert.equal(result.kind, 'continue')
+          if (result.kind !== 'continue') throw new Error('expected continue')
+          if (inputKind !== 'driving' && allowed.includes(kind)) {
+            assert.ok(result.event.prompt.startsWith(RULE_MARKER))
+            assert.ok(result.event.prompt.endsWith(prompt))
+          } else {
+            assert.equal(result.event.prompt, prompt)
+          }
+        }
+      }
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  })
+}
+
+test('cold PTY hook fails closed, looks up each miss once and refreshes the index in the background', async () => {
+  const lookedUp: string[] = []
+  let indexReads = 0
+  let refreshed = false
+  const { worker } = await createFixture({
+    readInjectionScopeIndex: () => {
+      indexReads++
+      return {
+        byTerminal: refreshed ? new Map([['t-unknown', { kind: 'bot_worker' }]]) : new Map(),
+        botSessionIds: new Set()
+      }
+    },
+    lookupTerminalIdentitySync: terminalId => {
+      lookedUp.push(terminalId)
+      return { kind: terminalId === 't-confirmed' ? 'bot_worker' : 'unknown' }
+    }
+  })
+  const prompt = '冷启动时运行任务'
+  const fire = (terminalId: string) => worker.hooks.fire('agent.prompt.before', {
+    agent: 'codex', terminalId, inputKind: 'launch', prompt
+  })
+  try {
+    const initialReads = indexReads
+    const start = performance.now()
+    const cold = await fire('t-unknown')
+    assert.ok(performance.now() - start < 50)
+    assert.equal(cold.kind === 'continue' && cold.event.prompt, prompt)
+    assert.deepEqual(await fire('t-unknown'), cold)
+    const confirmed = await fire('t-confirmed')
+    assert.ok(confirmed.kind === 'continue' && confirmed.event.prompt.startsWith(RULE_MARKER))
+    assert.deepEqual(lookedUp, ['t-unknown', 't-confirmed'])
+    assert.equal(indexReads, initialReads)
+    refreshed = true
+    const deadline = Date.now() + 2_000
+    while (indexReads === initialReads && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(indexReads > initialReads, 'The cold lookup should schedule a background index refresh')
+    const warm = await fire('t-unknown')
+    assert.ok(warm.kind === 'continue' && warm.event.prompt.startsWith(RULE_MARKER))
+    assert.deepEqual(lookedUp, ['t-unknown', 't-confirmed'])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('PTY scope cross-checks bound Bot sessions and worker creators against Bot chats', async () => {
+  const bot = { botName: '测试 Bot', title: 'Bot 会话', closed: false, home: true }
+  const { worker } = await createFixture({
+    extraHistory: [history('native-bot')],
+    links: new Map([['native-bot', chatLink('bot-session', 'native-bot')]]),
+    botChats: new Map([['bot-session', bot]]),
+    readInjectionScopeIndex: () => ({
+      byTerminal: new Map<string, TerminalIdentity>([
+        ['t-native-bot', { kind: 'unknown' }],
+        ['t-bot-worker', { kind: 'harness_worker', creatorSessionId: 'bot-session' }]
+      ]),
+      botSessionIds: new Set()
+    })
+  })
+  try {
+    for (const terminalId of ['t-native-bot', 't-bot-worker']) {
+      const result = await worker.hooks.fire('agent.prompt.before', {
+        agent: 'codex', terminalId, inputKind: 'orchestration', prompt: 'Bot 分派任务'
+      })
+      assert.ok(result.kind === 'continue' && result.event.prompt.startsWith(RULE_MARKER))
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('reads main PTY identities from read-only orchestration SQLite with consistent cold and warm classifications', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'omtc-terminal-identity-'))
+  const path = join(dataDir, 'orchestration.db')
+  const kernel = createKernelBridge()
+  try {
+    assert.equal(kernel.readInjectionScopeIndex(dataDir).byTerminal.size, 0)
+    assert.deepEqual(kernel.lookupTerminalIdentitySync('t-direct', dataDir), { kind: 'unknown' })
+    const database = new DatabaseSync(path)
+    try {
+      database.exec(`
+        CREATE TABLE bot_conversation_acts_for (session_id TEXT PRIMARY KEY);
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY, assignee_handle TEXT, assignee_pane_key TEXT, assignee_orca_session_id TEXT,
+          creator_orca_session_id TEXT, origin_ref TEXT, created_at INTEGER
+        );
+        CREATE TABLE worker_terminal_resources (terminal_handle TEXT, owner_dispatch_id TEXT, origin_dispatch_id TEXT);
+        CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, agent_terminal_handle TEXT);
+        CREATE TABLE worker_bound_terminals (terminal_handle TEXT, dispatch_id TEXT, role TEXT);
+        INSERT INTO bot_conversation_acts_for VALUES ('bot-session');
+        INSERT INTO dispatch_contexts VALUES
+          ('old', 't-direct', NULL, NULL, NULL, NULL, 1),
+          ('bot', 't-direct', NULL, NULL, NULL, 'bot-item:1', 2),
+          ('creator', NULL, NULL, NULL, 'bot-session', NULL, 3),
+          ('harness', 't-harness', NULL, NULL, 'harness-session', NULL, 4);
+        INSERT INTO worker_terminal_resources VALUES
+          ('t-resource', 'creator', 'old'), ('t-origin', NULL, 'bot'), ('t-reowned', 'harness', 'bot');
+        INSERT INTO worker_dispatches VALUES ('bot', 't-agent-terminal'), ('harness', 't-direct');
+        INSERT INTO worker_bound_terminals VALUES ('t-setup', 'bot', 'setup'), ('t-shell', 'bot', 'created');
+      `)
+    } finally {
+      database.close()
+    }
+
+    const original = await readFile(path)
+    const index = kernel.readInjectionScopeIndex(dataDir)
+    assert.deepEqual([...index.botSessionIds], ['bot-session'])
+    const expected = {
+      'orca_session_id:bot-session': 'bot',
+      't-direct': 'harness_worker',
+      't-resource': 'bot_worker',
+      't-origin': 'bot_worker',
+      't-agent-terminal': 'bot_worker',
+      't-reowned': 'harness_worker',
+      't-harness': 'harness_worker',
+      't-setup': 'unknown',
+      't-shell': 'unknown'
+    }
+    for (const [terminal, kind] of Object.entries(expected)) {
+      assert.equal(index.byTerminal.get(terminal)?.kind ?? 'unknown', kind, terminal)
+      assert.deepEqual(kernel.lookupTerminalIdentitySync(terminal, dataDir), index.byTerminal.get(terminal) ?? { kind }, terminal)
+    }
+    assert.deepEqual(await readFile(path), original)
+  } finally {
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('scope migrates old storage, broadcasts changes and round-trips through save, restart and route packages', async () => {
+  const { worker, host } = await createFixture({ storage: { routingRules: [] } })
+  let savedStorage: Record<string, JsonValue>
+  try {
+    const config = await worker.request('dispatch.config.get')
+    assert.equal(config.injectionScope, 'bot_only')
+    const saved = await worker.request('dispatch.config.save', { config: { ...config, injectionScope: 'all' } })
+    assert.equal(saved.injectionScope, 'all')
+    assert.equal(host.data().storage.injectionScope, 'all')
+    assert.equal(host.data().settings.injectionScope, undefined)
+    assert.deepEqual(worker.posts.filter(post => post.event === 'dispatch.config.changed').at(-1)?.payload, saved)
+    const { injectionScope: _injectionScope, ...legacyConfig } = saved
+    assert.equal((await worker.request('dispatch.config.save', { config: legacyConfig })).injectionScope, 'all')
+    savedStorage = host.data().storage as Record<string, JsonValue>
+  } finally {
+    await worker.deactivate()
+  }
+  const restarted = await createFixture({ storage: savedStorage })
+  try {
+    const config = await restarted.worker.request('dispatch.config.get')
+    assert.equal(config.injectionScope, 'all')
+    const exported = await restarted.worker.request('routes.export')
+    assert.equal(exported.injectionScope, 'all')
+    const legacy = await restarted.worker.request('routes.import', { json: exported.rules })
+    assert.equal(legacy.injectionScope, undefined)
+    assert.equal((await restarted.worker.request('dispatch.config.get')).injectionScope, 'all')
+    await restarted.worker.request('dispatch.config.save', { config: { ...config, injectionScope: 'bot_only' } })
+    const preview = await restarted.worker.request('routes.import', { json: exported, persist: false })
+    assert.equal(preview.injectionScope, 'all')
+    assert.equal(restarted.host.data().storage.injectionScope, 'bot_only')
+    const imported = await restarted.worker.request('routes.import', { json: exported })
+    assert.equal(imported.injectionScope, 'all')
+    assert.equal(restarted.host.data().storage.injectionScope, 'all')
+    assert.deepEqual(await restarted.worker.request('routes.export'), exported)
+    assert.deepEqual(restarted.worker.posts.filter(post => post.event === 'dispatch.config.changed').at(-1)?.payload,
+      await restarted.worker.request('dispatch.config.get'))
+    assert.deepEqual(restarted.worker.refusals, [])
+  } finally {
+    await restarted.worker.deactivate()
   }
 })
 
@@ -874,7 +1106,7 @@ test('matches the three model tiers, isolates clients and version families, and 
 })
 
 test('exports portable models and imports all targets with preview, persistence, and hot prompt injection', async () => {
-  const { worker, host } = await createFixture()
+  const { worker, host } = await createFixture({ storage: { injectionScope: 'all' } })
   try {
     const exported = await worker.request('routes.export')
     assert.equal(exported.format, 'omcz-routes.v1')
@@ -1607,7 +1839,7 @@ test('Orca CLI failures retain their structured message from stdout or stderr', 
 })
 
 test('prompt boxes save and hot-inject independently, with priority over legacy fields', async () => {
-  const { worker, host } = await createFixture()
+  const { worker, host } = await createFixture({ storage: { injectionScope: 'all' } })
   try {
     const config = await worker.request('dispatch.config.get')
     assert.deepEqual(config.stageFenceConfig, defaultStageFenceConfig)
@@ -1826,15 +2058,15 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   }
 })
 
-test('panel UI exposes v0.3.4 dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
+test('panel UI exposes v0.3.5 dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
   const root = process.cwd()
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')) as { version?: string }
   const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
   const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
   const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
 
-  assert.equal(manifest.version, '0.3.4')
-  assert.ok(html.includes('v0.3.4'))
+  assert.equal(manifest.version, '0.3.5')
+  assert.ok(html.includes('v0.3.5'))
   assert.equal(html.includes('0.3.3'), false)
   assert.equal(html.includes('0.3.2'), false)
   assert.equal(js.includes('0.3.3'), false)

@@ -43,6 +43,7 @@ import {
   limits,
   matchImportedRouteTarget,
   migrateRoutingRule,
+  normalizeInjectionScope,
   normalizePrompts,
   occupancyCategories,
   RULE_MARKER,
@@ -2058,7 +2059,7 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   }
 })
 
-test('panel UI exposes v0.3.5 dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
+test('panel UI exposes v0.3.5 runtime injection scope switcher, dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
   const root = process.cwd()
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')) as { version?: string }
   const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
@@ -2067,12 +2068,17 @@ test('panel UI exposes v0.3.5 dual prompt boxes, Codex sync controls, clean DOM,
 
   assert.equal(manifest.version, '0.3.5')
   assert.ok(html.includes('v0.3.5'))
-  assert.equal(html.includes('0.3.3'), false)
-  assert.equal(html.includes('0.3.2'), false)
-  assert.equal(js.includes('0.3.3'), false)
-  assert.equal(js.includes('0.3.2'), false)
+  for (const staleVer of ['0.3.4', '0.3.3', '0.3.2']) {
+    assert.equal(html.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel.html`)
+    assert.equal(js.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel-ui.js`)
+  }
 
   for (const id of [
+    'injection-scope-row',
+    'injection-scope-badge',
+    'injection-scope-hint',
+    'btn-scope-bot-only',
+    'btn-scope-all',
     'cfg-sync-codex',
     'codex-sync-status-row',
     'codex-sync-badge',
@@ -2088,6 +2094,15 @@ test('panel UI exposes v0.3.5 dual prompt boxes, Codex sync controls, clean DOM,
     'stage-fence-status'
   ]) {
     assert.ok(html.includes(`id="${id}"`), `Missing #${id} in src/panel.html`)
+  }
+  for (const attr of [
+    'data-injection-scope="bot_only"',
+    'data-injection-scope="all"',
+    '运行时注入范围',
+    '仅 Bot（默认）',
+    'Bot + Harness 全部'
+  ]) {
+    assert.ok(html.includes(attr), `Missing "${attr}" in src/panel.html`)
   }
   for (const title of ['长程四棒拆单 &amp; Worker 防越界约束', '执行层 · Worker 单棒职责紧箍咒']) {
     assert.ok(html.includes(title), `Missing title "${title}" in src/panel.html`)
@@ -2112,6 +2127,15 @@ test('panel UI exposes v0.3.5 dual prompt boxes, Codex sync controls, clean DOM,
   assert.equal(new Set(ids).size, ids.length, 'Duplicate DOM id found in src/panel.html')
 
   for (const token of [
+    'DEFAULT_INJECTION_SCOPE',
+    'normalizeInjectionScope',
+    'renderInjectionScopeControls',
+    '#injection-scope-row',
+    '#injection-scope-badge',
+    '#injection-scope-hint',
+    '[data-injection-scope]',
+    '已保存运行时注入范围（新会话/重连 MCP 生效）',
+    '运行时注入总开关已关闭，当前 PTY 会话均跳过 Hook 注入。',
     'engine_native_auto',
     '⚡ 引擎自动压缩（手动兜底）',
     '⚡ Codex 引擎原生自动压缩已托管',
@@ -2140,6 +2164,9 @@ test('panel UI exposes v0.3.5 dual prompt boxes, Codex sync controls, clean DOM,
     assert.equal(js.includes(removedJs), false, `Removed legacy JS token "${removedJs}" still in src/panel-ui.js`)
   }
 
+  assert.ok(css.includes('.injection-scope-row'))
+  assert.ok(css.includes('.injection-scope-head'))
+  assert.ok(css.includes('.injection-scope-row.is-disabled'))
   assert.ok(css.includes('.pill-cap-engine'))
   assert.ok(css.includes('#codex-sync-status-row'))
   assert.ok(css.includes('.stage-fence-card .textarea'))
@@ -2161,21 +2188,32 @@ test('panel UI exposes v0.3.5 dual prompt boxes, Codex sync controls, clean DOM,
   }
 })
 
-test('panel-ui.js default prompt constants stay byte-for-byte synced with orchestration.mjs', () => {
+test('panel-ui.js default prompt constants and injectionScope normalizer stay synced with orchestration.mjs', () => {
   const js = readFileSync(join(process.cwd(), 'src/panel-ui.js'), 'utf8')
-  const start = js.indexOf('const PROMPT_BOX_MAX')
+  const start = js.indexOf('const DEFAULT_INJECTION_SCOPE')
   const end = js.indexOf('const DEFAULT_STAGE_FENCE')
-  assert.ok(start >= 0 && end > start, 'Could not locate prompt constant declarations in src/panel-ui.js')
+  assert.ok(start >= 0 && end > start, 'Could not locate scope/prompt constant declarations in src/panel-ui.js')
   const snippet = js.slice(start, end)
   const extracted = runInNewContext(
-    `${snippet};\n({ PROMPT_BOX_MAX, DEFAULT_RELAY_PROMPT, DEFAULT_WORKER_FENCE_PROMPT, DEFAULT_PROMPTS })`,
+    `${snippet};\n({ DEFAULT_INJECTION_SCOPE, normalizeInjectionScope, PROMPT_BOX_MAX, DEFAULT_RELAY_PROMPT, DEFAULT_WORKER_FENCE_PROMPT, DEFAULT_PROMPTS })`,
     Object.create(null)
   ) as {
+    DEFAULT_INJECTION_SCOPE: InjectionScope
+    normalizeInjectionScope: (raw: unknown) => InjectionScope
     PROMPT_BOX_MAX: number
     DEFAULT_RELAY_PROMPT: string
     DEFAULT_WORKER_FENCE_PROMPT: string
     DEFAULT_PROMPTS: typeof defaultPrompts
   }
+  assert.equal(extracted.DEFAULT_INJECTION_SCOPE, configDefaults.injectionScope)
+  assert.equal(extracted.DEFAULT_INJECTION_SCOPE, 'bot_only')
+  for (const sample of ['bot_only', 'all', 'invalid', '', null, undefined, 123, {}]) {
+    assert.equal(extracted.normalizeInjectionScope(sample), normalizeInjectionScope(sample))
+  }
+  assert.equal(extracted.normalizeInjectionScope('bot_only'), 'bot_only')
+  assert.equal(extracted.normalizeInjectionScope('all'), 'all')
+  assert.equal(extracted.normalizeInjectionScope('invalid'), 'bot_only')
+  assert.equal(extracted.normalizeInjectionScope(undefined), 'bot_only')
   assert.equal(extracted.PROMPT_BOX_MAX, limits.promptBoxMax)
   assert.equal(extracted.DEFAULT_RELAY_PROMPT, defaultRelayPromptText)
   assert.equal(extracted.DEFAULT_WORKER_FENCE_PROMPT, defaultWorkerFencePromptText)

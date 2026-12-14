@@ -42,6 +42,12 @@ const TASK_META = {
 
 const RULE_MARKER = '【Orca 编排模型路由矩阵】'
 
+const DEFAULT_INJECTION_SCOPE = 'bot_only'
+
+function normalizeInjectionScope(raw) {
+  return raw === 'all' ? 'all' : DEFAULT_INJECTION_SCOPE
+}
+
 const PROMPT_BOX_MAX = 16000
 
 const DEFAULT_RELAY_PROMPT = [
@@ -331,6 +337,7 @@ function clonePrompts(prompts) {
 function createDefaultConfig() {
   return {
     enablePromptInjection: true,
+    injectionScope: DEFAULT_INJECTION_SCOPE,
     autoCompactEnabled: true,
     syncCodexAutoCompactLimit: true,
     guardShowWaiting: false,
@@ -1090,6 +1097,48 @@ function renderPromptBoxes() {
   }
 }
 
+const INJECTION_SCOPE_HINTS = {
+  bot_only: '仅向 Bot 及 Bot 派出的 Worker 自动注入（PTY Hook + MCP instructions）；手开 Harness 零打扰且 MCP 工具仍可按需调用。切换后新会话/重连 MCP 生效。',
+  all: 'Bot、Worker 及工作区手开 Harness 客户端均注入（PTY launch/orchestration + MCP instructions）。切换后新会话/重连 MCP 生效。',
+  disabled: '运行时注入总开关已关闭，当前 PTY 会话均跳过 Hook 注入。'
+}
+
+function renderInjectionScopeControls() {
+  const cfg = state.draftConfig || state.config
+  if (!cfg) return
+  const scope = normalizeInjectionScope(cfg.injectionScope)
+  const masterEnabled = Boolean(cfg.enablePromptInjection)
+  const rowEl = $('#injection-scope-row')
+  const badgeEl = $('#injection-scope-badge')
+  const hintEl = $('#injection-scope-hint')
+
+  if (rowEl) rowEl.classList.toggle('is-disabled', !masterEnabled)
+
+  document.querySelectorAll('[data-injection-scope]').forEach(btn => {
+    const active = btn.dataset.injectionScope === scope
+    btn.classList.toggle('active', active)
+    btn.setAttribute('aria-pressed', String(active))
+    btn.disabled = !masterEnabled
+  })
+
+  if (badgeEl) {
+    if (!masterEnabled) {
+      badgeEl.className = 'pill pill-muted'
+      badgeEl.textContent = '总开关已关闭'
+    } else if (scope === 'all') {
+      badgeEl.className = 'pill pill-info'
+      badgeEl.textContent = 'Bot + Harness 全部'
+    } else {
+      badgeEl.className = 'pill pill-ok'
+      badgeEl.textContent = '仅 Bot（默认）'
+    }
+  }
+
+  if (hintEl) {
+    hintEl.textContent = masterEnabled ? INJECTION_SCOPE_HINTS[scope] : INJECTION_SCOPE_HINTS.disabled
+  }
+}
+
 function renderRoutingTab() {
   renderKernelStatus()
   renderDrawers()
@@ -1099,6 +1148,7 @@ function renderRoutingTab() {
   if (!cfg) return
 
   $('#cfg-enable-injection').checked = Boolean(cfg.enablePromptInjection)
+  renderInjectionScopeControls()
   $('#routing-dirty-dot').classList.toggle('hidden', !state.routingDirty)
   updateUnmatchedIndicators()
 
@@ -1422,13 +1472,17 @@ async function fetchConfigAndModels() {
     ])
     const normalizedCfg = {
       ...cfg,
+      injectionScope: normalizeInjectionScope(cfg.injectionScope),
       prompts: normalizePrompts(cfg.prompts, cfg.stageFenceConfig, cfg.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
     }
     state.config = normalizedCfg
     if (!state.routingDirty && !state.promptsDirty) {
       state.draftConfig = structuredClone(normalizedCfg)
-    } else if (state.draftConfig && !state.promptsDirty && !isPromptBoxFocused()) {
-      state.draftConfig.prompts = clonePrompts(normalizedCfg.prompts)
+    } else if (state.draftConfig) {
+      state.draftConfig.injectionScope = normalizedCfg.injectionScope
+      if (!state.promptsDirty && !isPromptBoxFocused()) {
+        state.draftConfig.prompts = clonePrompts(normalizedCfg.prompts)
+      }
     }
     state.catalog = cat
     renderIngestModePref()
@@ -1482,7 +1536,7 @@ async function handleSendCompact(key) {
 }
 
 async function saveConfig(partial, successMsg, options = {}) {
-  const preserveRoutingDraft = Boolean(options.preserveRoutingDraft && state.routingDirty)
+  const preserveRoutingDraft = Boolean(options.preserveRoutingDraft && (state.routingDirty || state.promptsDirty))
   const base = preserveRoutingDraft ? (state.config || state.draftConfig) : (state.draftConfig || state.config)
   if (!base) return null
   const next = { ...structuredClone(base), ...partial }
@@ -1490,6 +1544,7 @@ async function saveConfig(partial, successMsg, options = {}) {
     const saved = await orca.plugin.request('dispatch.config.save', { config: next })
     const normalizedSaved = {
       ...saved,
+      injectionScope: normalizeInjectionScope(saved.injectionScope),
       prompts: normalizePrompts(saved.prompts, saved.stageFenceConfig, saved.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
     }
     state.config = normalizedSaved
@@ -1499,6 +1554,7 @@ async function saveConfig(partial, successMsg, options = {}) {
       }
       if (JSON.stringify(state.draftConfig) === JSON.stringify(normalizedSaved)) {
         state.routingDirty = false
+        state.promptsDirty = false
       }
     } else {
       state.draftConfig = structuredClone(normalizedSaved)
@@ -1523,6 +1579,7 @@ function applyRoutesImportResult(result, prefix = '已载入路由') {
     const nextCfg = {
       ...structuredClone(base),
       routingRules: structuredClone(result.rules),
+      ...(result.injectionScope !== undefined ? { injectionScope: normalizeInjectionScope(result.injectionScope) } : {}),
       ...(result.stageFenceConfig ? { stageFenceConfig: normalizeStageFence(result.stageFenceConfig) } : {}),
       ...(result.prompts ? { prompts: normalizePrompts(result.prompts) } : {})
     }
@@ -1886,10 +1943,14 @@ function bindEvents() {
 
   $('#btn-save-prompts')?.addEventListener('click', async () => {
     const prompts = readDraftPromptsFromDom()
-    if (state.draftConfig) state.draftConfig.prompts = prompts
+    const injectionScope = normalizeInjectionScope(state.draftConfig?.injectionScope)
+    if (state.draftConfig) {
+      state.draftConfig.prompts = prompts
+      state.draftConfig.injectionScope = injectionScope
+    }
     setPromptStatus('保存中…')
     const saved = await saveConfig(
-      { prompts },
+      { prompts, injectionScope },
       '✓ 提示词已保存并热生效',
       { preserveRoutingDraft: true }
     )
@@ -1907,6 +1968,29 @@ function bindEvents() {
     state.draftConfig.enablePromptInjection = e.target.checked
     state.routingDirty = true
     $('#routing-dirty-dot').classList.remove('hidden')
+    renderInjectionScopeControls()
+  })
+
+  document.querySelectorAll('[data-injection-scope]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      if (btn.disabled || !state.draftConfig) return
+      const nextScope = normalizeInjectionScope(btn.dataset.injectionScope)
+      const prevScope = normalizeInjectionScope(state.draftConfig.injectionScope)
+      if (nextScope === prevScope && nextScope === normalizeInjectionScope(state.config?.injectionScope)) {
+        return
+      }
+      state.draftConfig.injectionScope = nextScope
+      renderInjectionScopeControls()
+      const saved = await saveConfig(
+        { injectionScope: nextScope },
+        '已保存运行时注入范围（新会话/重连 MCP 生效）',
+        { preserveRoutingDraft: true }
+      )
+      if (!saved && state.draftConfig) {
+        state.draftConfig.injectionScope = normalizeInjectionScope(state.config?.injectionScope ?? prevScope)
+        renderInjectionScopeControls()
+      }
+    })
   })
 
   $('#btn-sync-kernel').addEventListener('click', async () => {
@@ -2026,8 +2110,12 @@ function bindEvents() {
 
   $('#btn-save-routing').addEventListener('click', async () => {
     const prompts = readDraftPromptsFromDom()
-    if (state.draftConfig) state.draftConfig.prompts = prompts
-    const saved = await saveConfig({ prompts }, '✓ 编排模型路由与双直编提示词已保存并热生效')
+    const injectionScope = normalizeInjectionScope(state.draftConfig?.injectionScope)
+    if (state.draftConfig) {
+      state.draftConfig.prompts = prompts
+      state.draftConfig.injectionScope = injectionScope
+    }
+    const saved = await saveConfig({ prompts, injectionScope }, '✓ 编排模型路由与双直编提示词已保存并热生效')
     if (saved) {
       state.promptsDirty = false
       setPromptStatus('✓ 提示词已保存并热生效')
@@ -2221,6 +2309,7 @@ function subscribeWorker() {
   orca.plugin.on('dispatch.config.changed', (nextCfg) => {
     const normalizedCfg = {
       ...nextCfg,
+      injectionScope: normalizeInjectionScope(nextCfg.injectionScope),
       prompts: normalizePrompts(nextCfg.prompts, nextCfg.stageFenceConfig, nextCfg.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
     }
     state.config = normalizedCfg
@@ -2228,12 +2317,14 @@ function subscribeWorker() {
       state.draftConfig = structuredClone(normalizedCfg)
       renderRoutingTab()
     } else if (state.draftConfig) {
+      state.draftConfig.injectionScope = normalizedCfg.injectionScope
       state.draftConfig.stageFenceConfig = normalizeStageFence(normalizedCfg.stageFenceConfig)
       state.draftConfig.syncCodexAutoCompactLimit = normalizedCfg.syncCodexAutoCompactLimit
       if (!state.promptsDirty && !isPromptBoxFocused()) {
         state.draftConfig.prompts = clonePrompts(normalizedCfg.prompts)
         renderPromptBoxes()
       }
+      renderInjectionScopeControls()
     }
     renderIngestModePref()
     renderGuardTab()
@@ -2259,6 +2350,7 @@ function subscribeWorker() {
 async function boot() {
   initFilterOptions()
   renderPromptBoxes()
+  renderInjectionScopeControls()
   bindEvents()
   subscribeWorker()
   await Promise.all([fetchConfigAndModels(), fetchLedger(), fetchGuard()])

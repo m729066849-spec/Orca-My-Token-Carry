@@ -90,6 +90,18 @@
               </label>
             </div>
             <div class="divider"></div>
+            <div class="injection-scope-row" id="injection-scope-row">
+              <div class="injection-scope-head">
+                <div class="fence-sub-title">运行时注入范围</div>
+                <span class="pill pill-ok" id="injection-scope-badge">仅 Bot（默认）</span>
+              </div>
+              <div class="segmented-ctrl" role="group" aria-label="运行时注入范围">
+                <button type="button" class="seg-btn active" id="btn-scope-bot-only" data-injection-scope="bot_only" aria-pressed="true">仅 Bot</button>
+                <button type="button" class="seg-btn" id="btn-scope-all" data-injection-scope="all" aria-pressed="false">Bot + Harness 全部</button>
+              </div>
+              <div class="muted-text" id="injection-scope-hint">仅向 Bot 及 Bot 派出的 Worker 自动注入（PTY Hook + MCP instructions）；手开 Harness 零打扰且 MCP 工具仍可按需调用。切换后新会话/重连 MCP 生效。</div>
+            </div>
+            <div class="divider"></div>
             <div class="kernel-sync-row">
               <div class="kernel-sync-info">
                 <div class="kernel-sync-head">

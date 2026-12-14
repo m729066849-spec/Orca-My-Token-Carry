@@ -1801,6 +1801,51 @@ html.light .log-row.is-remind {
   color: var(--primary-fg);
 }
 
+/* Runtime Injection Scope Switcher */
+.injection-scope-row {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: opacity 0.18s ease;
+}
+
+.injection-scope-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.injection-scope-row .segmented-ctrl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+}
+
+.injection-scope-row .seg-btn {
+  padding: 5px 8px;
+  font-size: 11px;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.injection-scope-row.is-disabled {
+  opacity: 0.56;
+}
+
+.injection-scope-row.is-disabled .seg-btn,
+.injection-scope-row .seg-btn:disabled {
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.injection-scope-row.is-disabled .seg-btn.active {
+  background: var(--secondary);
+  color: var(--muted-fg);
+}
+
 /* Session Deep-Link Title */
 .session-link {
   appearance: none;

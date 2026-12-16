@@ -13,7 +13,7 @@
           <div class="brand">
             <span class="brand-dot" id="scan-dot"></span>
             <span class="brand-title">omtc</span>
-            <span class="brand-ver" aria-label="omtc v0.3.8">v0.3.8</span>
+            <span class="brand-ver" aria-label="omtc v0.3.9">v0.3.9</span>
           </div>
           <div class="topbar-actions">
             <span class="pill pill-muted" id="top-summary-badge">载入中…</span>
@@ -44,6 +44,7 @@
             <span class="tab-badge hidden" id="guard-alert-count">0</span>
           </button>
         </nav>
+        <button type="button" id="btn-guard-toggle" class="btn btn-secondary guard-toggle" role="switch" aria-checked="true">自动压缩：开启</button>
       </header>
 
       <!-- Agent Routes Detected Banner (visible across all tabs) -->
@@ -268,10 +269,10 @@
             <div class="switch-row">
               <div class="switch-text">
                 <div class="card-title">超限自动发送 /compact 守卫</div>
-                <div class="muted-text">CLI 终端与 Antigravity / Claude Chat 在 working → done/waiting 空闲安全点自动下发（含 ≥8 轮 &amp; ≥180 秒冷却锁）；Codex 同步 config.toml 后由引擎原生自动压缩</div>
+                <div class="muted-text">关闭后 omtc 不再自动发送压缩或提醒。开启时在空闲安全点下发，带冷却锁；Codex 自身上下文保护由引擎控制，配置更新在重新加载会话后生效。</div>
               </div>
               <label class="toggle">
-                <input type="checkbox" id="cfg-auto-compact" />
+                <input type="checkbox" id="cfg-auto-compact" aria-label="超限自动压缩守卫（立即保存）" />
                 <span class="toggle-track"></span>
               </label>
             </div>

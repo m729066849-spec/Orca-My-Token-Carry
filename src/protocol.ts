@@ -434,6 +434,7 @@ export type AgentRoutesFileResult = Partial<Omit<RoutesImportResult, 'saved'>> &
 
 declare module 'orca' {
   interface PluginRequests {
+    'guard.setEnabled': { input: { enabled: boolean }; output: { autoCompactEnabled: boolean } }
     'dispatch.get': { input: LedgerQuery | undefined; output: LedgerPage }
     'dispatch.refresh': { output: { scanning: boolean } }
     'dispatch.config.get': { output: DispatchConfig }

@@ -75,6 +75,7 @@ export type FloatingBounds = { x: number; y: number; w: number; h: number }
 export type FloatingWindowPrefs = {
   topmost: boolean
   compactBounds: FloatingBounds | null
+  positionedByUser?: boolean
 }
 export type FloatingWindowSnapshot = FloatingWindowPrefs & {
   connected: boolean
@@ -125,7 +126,8 @@ export function floatingPrefs(raw: unknown): FloatingWindowPrefs {
   const value = (raw ?? {}) as Partial<FloatingWindowPrefs>
   return {
     topmost: value.topmost !== false,
-    compactBounds: normalizeBounds(value.compactBounds)
+    compactBounds: normalizeBounds(value.compactBounds),
+    ...(value.positionedByUser === true ? { positionedByUser: true } : {})
   }
 }
 
@@ -511,6 +513,14 @@ public static class OmtcWindow {
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT rect);
+  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT rect);
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT point);
+  [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int Size; public RECT Monitor, Work; public uint Flags; }
+  [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+  [DllImport("user32.dll")] static extern IntPtr MonitorFromRect(ref RECT rect, uint flags);
+  [DllImport("user32.dll", CharSet=CharSet.Auto)] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+  [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
   [DllImport("user32.dll", SetLastError=true)] static extern int SetWindowLong(IntPtr h, int index, int value);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
@@ -548,6 +558,63 @@ public static class OmtcWindow {
   }
 
   public static uint Owner(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); return pid; }
+
+  public static IntPtr OrcaWindow() {
+    IntPtr foreground = GetForegroundWindow(), result = IntPtr.Zero;
+    EnumWindows((h, param) => {
+      if (!IsWindowVisible(h)) return true;
+      try {
+        if (!String.Equals(System.Diagnostics.Process.GetProcessById((int)Owner(h)).ProcessName, "orca", StringComparison.OrdinalIgnoreCase)) return true;
+        result = h;
+        return h != foreground;
+      } catch { return true; }
+    }, IntPtr.Zero);
+    return result == IntPtr.Zero ? foreground : result;
+  }
+
+  public static RECT Placement(IntPtr host, bool saved, int x, int y) {
+    var monitor = new MONITORINFO(); monitor.Size = Marshal.SizeOf(typeof(MONITORINFO));
+    var desired = new RECT { Left = x, Top = y, Right = x + 440, Bottom = y + 640 };
+    IntPtr screen = saved ? MonitorFromRect(ref desired, 2) : MonitorFromWindow(host, 2);
+    if (!GetMonitorInfo(screen, ref monitor)) throw new Exception("work_area_unavailable");
+    RECT client;
+    var origin = new POINT();
+    int right = monitor.Work.Right, top = monitor.Work.Bottom;
+    uint dpi = host == IntPtr.Zero ? 96 : GetDpiForWindow(host);
+    if (dpi == 0) dpi = 96;
+    // Fallback when Windows UI Automation cannot expose the status capsule.
+    if (host != IntPtr.Zero && GetClientRect(host, out client) && ClientToScreen(host, ref origin)) {
+      right = origin.X + client.Right - (int)Math.Round(8 * dpi / 96.0);
+      top = origin.Y + client.Bottom - (int)Math.Round(28 * dpi / 96.0);
+    }
+    return CalculatePlacement(monitor.Work, new RECT { Right = right, Top = top }, dpi, saved, x, y);
+  }
+
+  public static RECT PlaceAtAnchor(IntPtr host, int right, int top) {
+    var monitor = new MONITORINFO(); monitor.Size = Marshal.SizeOf(typeof(MONITORINFO));
+    if (!GetMonitorInfo(MonitorFromWindow(host, 2), ref monitor)) throw new Exception("work_area_unavailable");
+    uint dpi = GetDpiForWindow(host); if (dpi == 0) dpi = 96;
+    return CalculatePlacement(monitor.Work, new RECT { Right = right, Top = top }, dpi, false, 0, 0);
+  }
+
+  public static RECT CalculatePlacement(RECT work, RECT anchor, uint dpi, bool saved, int x, int y) {
+    const int width = 440, height = 640;
+    if (!saved) { x = anchor.Right - width; y = anchor.Top - height - (int)Math.Round(4 * dpi / 96.0); }
+    x = Math.Max(work.Left, Math.Min(work.Right - width, x));
+    y = Math.Max(work.Top, Math.Min(work.Bottom - height, y));
+    return new RECT { Left = x, Top = y, Right = x + width, Bottom = y + height };
+  }
+
+  public static void MoveContent(IntPtr h, int x, int y) {
+    RECT outer, content;
+    if (!GetWindowRect(h, out outer) || !ContentRect(h, out content)) throw new Exception("window_content_bounds_failed");
+    var desired = new RECT { Left = x, Top = y, Right = x + 440, Bottom = y + 640 };
+    var monitor = new MONITORINFO(); monitor.Size = Marshal.SizeOf(typeof(MONITORINFO));
+    if (!GetMonitorInfo(MonitorFromRect(ref desired, 2), ref monitor)) throw new Exception("work_area_unavailable");
+    var target = CalculatePlacement(monitor.Work, desired, 96, true, x, y);
+    if (!SetWindowPos(h, IntPtr.Zero, outer.Left + target.Left - content.Left, outer.Top + target.Top - content.Top, 0, 0, 0x15))
+      throw new Exception("window_move_failed");
+  }
 
   public static void StyleFloating(IntPtr h) {
     const int WS_CAPTION = 0x00C00000, WS_THICKFRAME = 0x00040000;
@@ -747,6 +814,7 @@ $script:edgeJob = [IntPtr]::Zero
 $script:prefs = $null
 $script:edgePath = ''
 $script:title = ''
+$script:anchorWindow = [OmtcWindow]::OrcaWindow()
 
 function Get-LiveWindow {
   if (-not $script:title) { return [IntPtr]::Zero }
@@ -769,13 +837,15 @@ function Get-LiveWindow {
 function Get-Snapshot {
   $window = Get-LiveWindow
   $live = $window -ne [IntPtr]::Zero
-  return @{
+  $snapshot = @{
     connected = $true; hwnd = $(if ($live) { $window.ToInt64().ToString() } else { $null })
     visible = $live -and [OmtcWindow]::IsWindowVisible($window)
     iconic = $live -and [OmtcWindow]::IsIconic($window)
     topmost = $script:prefs.topmost
     compactBounds = $script:prefs.compactBounds
   }
+  if ($script:prefs.positionedByUser) { $snapshot.positionedByUser = $true }
+  return $snapshot
 }
 
 function Save-Bounds([IntPtr]$window) {
@@ -788,12 +858,31 @@ function Save-Bounds([IntPtr]$window) {
 
 function Get-Bounds {
   $saved = $script:prefs.compactBounds
-  if ($saved) { return $saved }
-  $work = New-Object OmtcWindow+RECT
-  if (-not [OmtcWindow]::SystemParametersInfo(0x30, 0, [ref]$work, 0)) { throw 'work_area_unavailable' }
-  $width = 440
-  $height = 640
-  return @{ x = $work.Right - $width - 12; y = $work.Bottom - $height - 12; w = $width; h = $height }
+  if (-not $script:prefs.positionedByUser) { $saved = $null }
+  $script:anchorWindow = [OmtcWindow]::OrcaWindow()
+  $rect = [OmtcWindow]::Placement($script:anchorWindow, [bool]$saved, $(if ($saved) { $saved.x } else { 0 }), $(if ($saved) { $saved.y } else { 0 }))
+  if (-not $saved) {
+    try {
+      Add-Type -AssemblyName UIAutomationClient
+      Add-Type -AssemblyName UIAutomationTypes
+      $root = [System.Windows.Automation.AutomationElement]::FromHandle($script:anchorWindow)
+      $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+      $buttons = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+      $hostRect = New-Object OmtcWindow+RECT
+      [OmtcWindow]::GetWindowRect($script:anchorWindow, [ref]$hostRect) | Out-Null
+      foreach ($button in $buttons) {
+        $current = $button.Current
+        $anchor = $current.BoundingRectangle
+        if ($current.Name -match 'omtc' -and -not $current.IsOffscreen -and $anchor.Width -gt 0 -and
+            $anchor.Top -ge $hostRect.Bottom - 100 -and $anchor.Bottom -le $hostRect.Bottom) {
+          $rect = [OmtcWindow]::PlaceAtAnchor($script:anchorWindow, [int][Math]::Round($anchor.Right), [int][Math]::Round($anchor.Top))
+          break
+        }
+      }
+    } catch { # Work-area fallback also supports Orca hosts without an accessibility tree.
+    }
+  }
+  return @{ x = $rect.Left; y = $rect.Top; w = 440; h = 640 }
 }
 
 function Resize-Window([IntPtr]$window, $bounds) {
@@ -926,7 +1015,8 @@ try {
         }
         'move' {
           if ($window -ne [IntPtr]::Zero) {
-            Resize-Window $window @{ x = $parameters.x; y = $parameters.y; w = 440; h = 640 }
+            [OmtcWindow]::MoveContent($window, $parameters.x, $parameters.y)
+            $script:prefs | Add-Member -NotePropertyName positionedByUser -NotePropertyValue $true -Force
             Save-Bounds $window
           }
         }

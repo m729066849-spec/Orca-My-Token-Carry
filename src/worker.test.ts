@@ -1,4 +1,4 @@
-﻿import { readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -56,7 +56,7 @@ import {
   type KernelCatalog,
   type OccupancyCategory
 } from './protocol'
-import { defaultCodexConfigPath, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
+import { clearCodexAutoCompactLimit, defaultCodexConfigPath, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { CLAUDE_COMPACT_INSTRUCTION, planCompact } from './compact-channel'
 import {
   CONTROLLER_SCRIPT, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
@@ -401,7 +401,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.3.8')
+  assert.equal(manifest.version, '0.3.9')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -2522,16 +2522,16 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   }
 })
 
-test('panel UI exposes v0.3.8 runtime injection scope switcher, dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
+test('panel UI exposes v0.3.9 runtime injection scope switcher, dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
   const root = process.cwd()
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')) as { version?: string }
   const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
   const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
   const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
 
-  assert.equal(manifest.version, '0.3.8')
-  assert.ok(html.includes('v0.3.8'))
-  assert.ok(html.includes('aria-label="omtc v0.3.8"'))
+  assert.equal(manifest.version, '0.3.9')
+  assert.ok(html.includes('v0.3.9'))
+  assert.ok(html.includes('aria-label="omtc v0.3.9"'))
   for (const staleVer of ['0.3.5', '0.3.4', '0.3.3', '0.3.2']) {
     assert.equal(html.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel.html`)
     assert.equal(js.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel-ui.js`)
@@ -2714,6 +2714,153 @@ test('floating UI has exactly three icon buttons, drag RPC, SSE, and no size swi
   assert.ok(floating.includes("source.addEventListener('window.state.changed'"))
   assert.ok(floating.includes('source.addEventListener(name, receive)'))
   assert.ok(floating.includes("if (name === 'window.state.changed' && lastState) handler(lastState)"))
+})
+
+test('clearing the managed Codex threshold preserves BOM, comments and table-local settings', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'omtc-clear-limit-'))
+  const path = join(directory, 'config.toml')
+  try {
+    const tail = '[profiles.work]\r\nmodel_auto_compact_token_limit = 12345\r\n'
+    await writeFile(path, '\uFEFFmodel = "codex"\r\nmodel_auto_compact_token_limit = 150000 # preserved\r\n' + tail)
+    assert.deepEqual(await clearCodexAutoCompactLimit(path), { synced: true, configuredLimit: null })
+    assert.equal(await readFile(path, 'utf8'), '\uFEFFmodel = "codex"\r\n# preserved\r\n' + tail)
+    assert.equal(await readCodexAutoCompactLimit(path), null)
+    const once = await readFile(path, 'utf8')
+    await clearCodexAutoCompactLimit(path)
+    assert.equal(await readFile(path, 'utf8'), once)
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test('guard switch persists in own storage, overrides stale settings after restart and restores Codex threshold', async () => {
+  const first = await createFixture()
+  let storage: Record<string, JsonValue>
+  try {
+    await assert.rejects(first.worker.request('guard.setEnabled', { enabled: 'false' } as never))
+    assert.deepEqual(await first.worker.request('guard.setEnabled', { enabled: false }), { autoCompactEnabled: false })
+    assert.equal(first.host.data().storage.autoCompactEnabled, false)
+    assert.equal(first.host.data().settings.autoCompactEnabled, false)
+    assert.equal(await readCodexAutoCompactLimit(first.codexConfigPath), null)
+    assert.equal((await first.worker.request('guard.getState')).config.autoCompactEnabled, false)
+    const statuses = first.host.callsOf('statusBar.update')
+    assert.match(String(statuses.at(-1)?.text), /自动压缩关闭/)
+    assert.match(String(statuses.at(-1)?.tooltip), /自动 \/compact 关闭/)
+    storage = first.host.data().storage as Record<string, JsonValue>
+  } finally { await first.worker.deactivate() }
+  const second = await createFixture({ storage, settings: { autoCompactEnabled: true } })
+  try {
+    assert.equal((await second.worker.request('dispatch.config.get')).autoCompactEnabled, false)
+    assert.equal(second.host.data().settings.autoCompactEnabled, false)
+    assert.equal(await readCodexAutoCompactLimit(second.codexConfigPath), null)
+    await second.worker.request('guard.setEnabled', { enabled: true })
+    assert.equal(second.host.data().storage.autoCompactEnabled, true)
+    assert.equal(await readCodexAutoCompactLimit(second.codexConfigPath), configDefaults.maxContextTokens)
+    assert.match(String(second.host.callsOf('statusBar.update').at(-1)?.text), /自动压缩开启/)
+  } finally { await second.worker.deactivate() }
+})
+
+for (const agent of ['claude', 'antigravity', 'codex']) {
+  test(`disabled guard suppresses automatic ${agent} chat sends and reminders and can be re-enabled`, async () => {
+    const native = 'guard-' + agent, chatId = 'chat-' + agent
+    const fixture = await createFixture({
+      raw: [measured(native, { agent, currentContext: 190_000 })],
+      liveAgents: [liveChat(chatId, agent)], links: new Map([[native, chatLink(chatId, native)]]),
+      settings: { syncCodexAutoCompactLimit: false }
+    })
+    try {
+      const event = { workspaceId: 'local', paneKey: 'opaque-' + agent, sessionId: native, receivedAt: 3000 }
+      await fixture.worker.request('guard.setEnabled', { enabled: false })
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'working' })
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'done' })
+      assert.deepEqual(fixture.kernel.sentChats, [])
+      assert.equal(fixture.host.callsOf('terminal.sendText').length, 0)
+      assert.equal(fixture.host.callsOf('notifications.show').length, 0)
+      assert.deepEqual((await fixture.worker.request('guard.getState')).compactLogs, [])
+      await fixture.worker.request('guard.setEnabled', { enabled: true })
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'working' })
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'done' })
+      if (agent === 'codex') assert.equal(fixture.host.callsOf('notifications.show').length, 1)
+      else assert.equal(fixture.kernel.sentChats.length, 1)
+    } finally { await fixture.worker.deactivate() }
+  })
+}
+
+test('guard close during an in-progress scan cancels the pending automatic terminal dispatch', async () => {
+  let release: (() => void) | undefined
+  let scanning = false
+  const rows = [measured('race', { currentContext: 190_000 })]
+  const fixture = await createFixture({ raw: rows, onScan: async () => {
+    if (scanning) await new Promise<void>(resolve => { release = resolve })
+    return rows
+  } })
+  try {
+    const event = { workspaceId: 'local', paneKey: 'race', terminalId: 't-race', sessionId: 'race', receivedAt: 3000 }
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'working' })
+    scanning = true
+    const done = fixture.worker.emit('agent.status.changed', { ...event, state: 'done' })
+    for (let i = 0; !release && i < 50; i++) await delay(1)
+    assert.ok(release)
+    await fixture.worker.request('guard.setEnabled', { enabled: false })
+    // Even off -> on while the scan is pending must not revive stale work.
+    await fixture.worker.request('guard.setEnabled', { enabled: true })
+    release()
+    await done
+    assert.equal(fixture.host.callsOf('terminal.sendText').length, 0)
+    assert.equal(fixture.host.callsOf('notifications.show').length, 0)
+  } finally { release?.(); await fixture.worker.deactivate() }
+})
+
+test('drag covers the header, coalesces pointer movement at DPI scale and excludes all three buttons', async () => {
+  const source = readFileSync(join(process.cwd(), 'src/panel-ui.js'), 'utf8')
+  const bind = source.slice(source.indexOf('function bindFloatingDrag()'), source.indexOf('async function handleSendCompact'))
+  const listeners = new Map<string, (event: any) => void>()
+  const moves: unknown[] = []
+  const snapshots: unknown[] = []
+  const bar = { addEventListener: (name: string, fn: (e: any) => void) => listeners.set(name, fn), setPointerCapture() {} }
+  runInNewContext(bind + '\nbindFloatingDrag()', {
+    $: (selector: string) => { assert.equal(selector, '.topbar'); return bar },
+    window: { __OMTC_FLOATING__: true, devicePixelRatio: 1.5 },
+    state: { floating: { compactBounds: { x: -400, y: 200, w: 440, h: 640 } } },
+    orca: { plugin: { request: async (_name: string, position: unknown) => { moves.push(position); return position } } },
+    applyFloatingState: (snapshot: unknown) => snapshots.push(snapshot), showToast: assert.fail, Math
+  })
+  const event = (patch = {}) => ({ button: 0, pointerId: 7, screenX: 200, screenY: 100, target: { closest: () => null }, preventDefault() {}, ...patch })
+  for (const id of ['btn-float-minimize', 'btn-float-topmost', 'btn-float-close']) {
+    listeners.get('pointerdown')!(event({ target: { closest: () => ({ id }) } }))
+    listeners.get('pointermove')!(event({ screenX: 240 }))
+  }
+  assert.equal(moves.length, 0)
+  listeners.get('pointerdown')!(event())
+  listeners.get('pointermove')!(event({ screenX: 240, screenY: 120 }))
+  listeners.get('pointermove')!(event({ screenX: 260, screenY: 140 }))
+  listeners.get('pointerup')!(event())
+  await delay(0)
+  assert.deepEqual(structuredClone(moves.at(-1)), { x: -310, y: 260 })
+  const before = moves.length
+  listeners.get('pointermove')!(event({ screenX: 280 }))
+  assert.equal(moves.length, before)
+  assert.ok(snapshots.length)
+  assert.equal(floatingPrefs({ positionedByUser: true }).positionedByUser, true)
+  assert.equal(floatingPrefs({ compactBounds: { x: 1, y: 2, w: 440, h: 640 } }).positionedByUser, undefined)
+})
+
+if (process.platform === 'win32') test('native placement uses DPI gaps, negative monitors and clamps saved coordinates to the work area', () => {
+  const csharp = CONTROLLER_SCRIPT.match(/\$source = @'\r?\n([\s\S]*?)\r?\n'@/)![1]
+  const script = `Add-Type -TypeDefinition ([Console]::In.ReadToEnd())
+$work = New-Object OmtcWindow+RECT
+$work.Left=-1920; $work.Top=0; $work.Right=0; $work.Bottom=1040
+$anchor = New-Object OmtcWindow+RECT
+$anchor.Right=-10; $anchor.Top=1000
+foreach ($dpi in @(96,144,192)) {
+  $r=[OmtcWindow]::CalculatePlacement($work,$anchor,$dpi,$false,0,0)
+  if ($r.Left -ne -450 -or $r.Top -ne (360 - 4*$dpi/96) -or $r.Bottom -gt 1000) { throw 'DPI anchor failed' }
+}
+$r=[OmtcWindow]::CalculatePlacement($work,$anchor,144,$true,-99999,99999)
+if ($r.Left -ne -1920 -or $r.Top -ne 400 -or $r.Bottom -ne 1040) { throw 'saved clamp failed' }
+`
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+    input: csharp, encoding: 'utf8', windowsHide: true, timeout: 10_000
+  })
+  assert.equal(result.status, 0, result.stderr)
 })
 
 test('leaves the host Codex config byte-for-byte unchanged across worker tests', () => {

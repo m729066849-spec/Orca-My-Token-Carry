@@ -118,3 +118,28 @@ export async function readCodexAutoCompactLimit(path: string): Promise<number | 
     return null
   }
 }
+
+export async function clearCodexAutoCompactLimit(path: string): Promise<CodexSyncResult> {
+  try {
+    const original = await readFile(path).catch(error => {
+      if (error.code === 'ENOENT') return null
+      throw error
+    })
+    if (original === null) return { synced: true, configuredLimit: null }
+    const raw = utf8.decode(original)
+    const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : ''
+    const body = raw.slice(bom.length)
+    const { existing } = scanTopLevel(body)
+    if (existing) {
+      const start = body.lastIndexOf('\n', existing.valueStart) + 1
+      const newline = body.indexOf('\n', existing.valueEnd)
+      const end = newline < 0 ? body.length : newline + 1
+      const comment = body.slice(existing.valueEnd, end).indexOf('#')
+      const suffix = comment < 0 ? '' : body.slice(existing.valueEnd + comment, end)
+      await writeFile(path, bom + body.slice(0, start) + suffix + body.slice(end), 'utf8')
+    }
+    return { synced: true, configuredLimit: null }
+  } catch (error) {
+    return { synced: false, configuredLimit: null, error: error instanceof Error ? error.message : String(error) }
+  }
+}

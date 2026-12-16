@@ -2361,7 +2361,12 @@ html.light .rule-card.has-unmatched {
   }
 }
 
-body.is-floating .topbar-row { cursor: move; touch-action: none; user-select: none; }
+body.is-floating .topbar { cursor: move; touch-action: none; user-select: none; }
+body.is-floating .topbar-row { flex-wrap: nowrap; min-height: 32px; }
+body.is-floating .topbar-actions { margin-left: auto; flex: none; }
+body.is-floating #top-summary-badge { display: none; }
+.guard-toggle { margin-top: 7px; width: 100%; cursor: pointer; }
+.guard-toggle[aria-checked="true"] { border-color: var(--primary); color: var(--primary); }
 body.is-floating .topbar-row #btn-refresh { display: none; }
 body.is-floating .float-ctl-btn { width: 28px; height: 28px; padding: 0; }
 #btn-float-close:hover:not(:disabled) { background: #c42b1c; color: white; border-color: #c42b1c; }

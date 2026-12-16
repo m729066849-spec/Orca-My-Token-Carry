@@ -1246,6 +1246,12 @@ function renderCapabilityBadgeHtml(row) {
 
 function renderGuardTab() {
   const g = state.guard
+  const enabled = (state.config?.autoCompactEnabled ?? g?.config?.autoCompactEnabled) !== false
+  const toggle = $('#btn-guard-toggle')
+  if (toggle) {
+    toggle.textContent = `自动压缩：${enabled ? '开启' : '关闭'}`
+    toggle.setAttribute('aria-checked', String(enabled))
+  }
   const cfg = state.draftConfig || g?.config
   const showWaiting = Boolean(g?.config?.guardShowWaiting)
   const toggleShowWaiting = Boolean(cfg?.guardShowWaiting ?? g?.config?.guardShowWaiting)
@@ -1253,7 +1259,7 @@ function renderGuardTab() {
   const waitingCount = g?.waitingCount ?? 0
 
   if (cfg) {
-    $('#cfg-auto-compact').checked = Boolean(cfg.autoCompactEnabled)
+    $('#cfg-auto-compact').checked = enabled
     const showWaitingEl = $('#cfg-guard-show-waiting')
     if (showWaitingEl) showWaitingEl.checked = toggleShowWaiting
     const syncEl = $('#cfg-sync-codex')
@@ -1278,6 +1284,11 @@ function renderGuardTab() {
       syncBadge.textContent = '写入失败'
       syncLabel.textContent = '⚠ Codex config.toml 同步失败'
       syncMeta.textContent = `${cs.error} · ${cs.configPath || ''}`
+    } else if (!enabled) {
+      syncBadge.className = 'pill pill-muted'
+      syncBadge.textContent = '守卫已关闭'
+      syncLabel.textContent = '已撤销 omtc 阈值同步；Codex 自身上下文保护仍由引擎控制'
+      syncMeta.textContent = cs.configPath || '~/.codex/config.toml'
     } else if (cs.synced) {
       const limit = Number(cs.configuredLimit ?? cfg?.maxContextTokens ?? 150000)
       syncBadge.className = 'pill pill-ok'
@@ -1597,7 +1608,7 @@ async function handleFloatingAction(method) {
 }
 
 function bindFloatingDrag() {
-  const bar = $('.topbar-row')
+  const bar = $('.topbar')
   if (!bar || !window.__OMTC_FLOATING__) return
   let drag
   let pending
@@ -1620,7 +1631,6 @@ function bindFloatingDrag() {
     if (event.button !== 0 || event.target.closest('button, input, select, a') || !state.floating.compactBounds) return
     drag = { id: event.pointerId, screenX: event.screenX, screenY: event.screenY, ...state.floating.compactBounds }
     bar.setPointerCapture(event.pointerId)
-    event.preventDefault()
   })
   bar.addEventListener('pointermove', event => {
     if (!drag || drag.id !== event.pointerId) return
@@ -2400,6 +2410,26 @@ function bindEvents() {
   })
 
   // Guard tab events
+  async function setGuardEnabled(enabled) {
+    const button = $('#btn-guard-toggle')
+    const checkbox = $('#cfg-auto-compact')
+    button.disabled = checkbox.disabled = true
+    try {
+      const next = await orca.plugin.request('guard.setEnabled', { enabled })
+      state.config = { ...state.config, autoCompactEnabled: next.autoCompactEnabled }
+      if (state.draftConfig) state.draftConfig.autoCompactEnabled = next.autoCompactEnabled
+      await fetchGuard()
+    } catch (err) {
+      showToast(`保存守卫开关失败: ${err?.message || err}`, 'err')
+    } finally {
+      button.disabled = checkbox.disabled = false
+      renderGuardTab()
+    }
+  }
+  $('#btn-guard-toggle').addEventListener('click', () => {
+    void setGuardEnabled($('#btn-guard-toggle').getAttribute('aria-checked') !== 'true')
+  })
+  $('#cfg-auto-compact').addEventListener('change', event => { void setGuardEnabled(event.target.checked) })
   document.querySelectorAll('[data-ctx]').forEach(btn => {
     btn.addEventListener('click', () => {
       $('#cfg-max-context').value = btn.dataset.ctx
@@ -2462,6 +2492,7 @@ function subscribeWorker() {
       state.draftConfig.injectionScope = normalizedCfg.injectionScope
       state.draftConfig.stageFenceConfig = normalizeStageFence(normalizedCfg.stageFenceConfig)
       state.draftConfig.syncCodexAutoCompactLimit = normalizedCfg.syncCodexAutoCompactLimit
+      state.draftConfig.autoCompactEnabled = normalizedCfg.autoCompactEnabled
       if (!state.promptsDirty && !isPromptBoxFocused()) {
         state.draftConfig.prompts = clonePrompts(normalizedCfg.prompts)
         renderPromptBoxes()

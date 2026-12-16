@@ -1,6 +1,7 @@
 ﻿import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { get as httpGet } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -55,6 +56,10 @@ import {
 } from './protocol'
 import { defaultCodexConfigPath, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { CLAUDE_COMPACT_INSTRUCTION, planCompact } from './compact-channel'
+import {
+  createPanelBridge, floatingPrefs, initialFloatingState, within,
+  type FloatingBounds, type FloatingControllerEvent, type FloatingWindowController, type FloatingWindowSnapshot
+} from './floating-window'
 import { readSessionLinks, type SessionLink } from './session-links'
 import * as main from './worker'
 
@@ -192,6 +197,58 @@ function createMockKernel(options?: {
   }
 }
 
+function fakeFloatingController() {
+  let state = initialFloatingState()
+  let foreground = true
+  let rect: FloatingBounds = { x: 2988, y: 740, w: 440, h: 640 }
+  const listeners = new Set<(event: FloatingControllerEvent) => void>()
+  const calls = { toggle: 0, launch: 0, dispose: 0 }
+  function update(next: Partial<FloatingWindowSnapshot>) {
+    state = { ...state, ...next }
+    for (const listener of listeners) listener({ type: 'state', snapshot: state })
+    return state
+  }
+  function saveBounds() {
+    if (state.hwnd && !state.iconic) update({ [`${state.mode}Bounds`]: rect })
+  }
+  const controller: FloatingWindowController = {
+    async toggle() {
+      calls.toggle++
+      return state.visible && !state.iconic && (state.topmost || foreground) ? controller.hide() : controller.show()
+    },
+    async show() {
+      if (!state.hwnd) calls.launch++
+      foreground = true
+      return update({ hwnd: '1234', visible: true, iconic: false, connected: true })
+    },
+    async hide() {
+      saveBounds()
+      return update({ visible: false })
+    },
+    async setTopmost(topmost) { return update({ topmost }) },
+    async setMode(mode) {
+      if (mode === state.mode) return state
+      saveBounds()
+      rect = state[`${mode}Bounds`] ?? (mode === 'wide'
+        ? { x: 2408, y: 680, w: 1020, h: 700 } : { x: 2988, y: 740, w: 440, h: 640 })
+      return update({ mode, ...(state.hwnd ? { [`${mode}Bounds`]: rect } : {}) })
+    },
+    async getState() { return state },
+    async restore(prefs) { return update(prefs) },
+    onEvent(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    async dispose() { calls.dispose++ }
+  }
+  return {
+    controller, calls,
+    move(bounds: FloatingBounds) { rect = bounds },
+    cover() { foreground = false },
+    minimize() { update({ iconic: true }) }
+  }
+}
+
 async function createFixture(options?: {
   raw?: Measurement[]
   extraHistory?: HistorySession[]
@@ -210,6 +267,9 @@ async function createFixture(options?: {
   storage?: Record<string, JsonValue>
   settings?: Record<string, JsonValue>
   codexConfigPath?: string
+  floating?: FloatingWindowController
+  panelBridge?: ReturnType<typeof createPanelBridge>
+  skipPanelRequests?: boolean
 }) {
   const rawList = options?.raw ?? []
   const historyRows = [...rawList.map(row => history(row.id, { agent: row.agent, title: row.title ?? row.id })), ...(options?.extraHistory ?? [])]
@@ -255,14 +315,20 @@ async function createFixture(options?: {
   const analysisHome = await mkdtemp(join(tmpdir(), 'omcz-worker-'))
   const ownsCodexDir = options?.codexConfigPath === undefined
   const codexConfigPath = options?.codexConfigPath ?? join(await mkdtemp(join(tmpdir(), 'omtc-codex-')), 'config.toml')
-  const cleanup = async () => {
-    main.deactivate()
-    await rm(analysisHome, { recursive: true, force: true })
-    if (ownsCodexDir) await rm(dirname(codexConfigPath), { recursive: true, force: true })
-  }
+  let runtime!: ReturnType<typeof main.createWorker>
+  let bridge!: ReturnType<typeof createPanelBridge>
+  let cleaned: Promise<void> | undefined
+  const cleanup = () => cleaned ??= (async () => {
+    try { await runtime?.dispose() }
+    finally {
+      await rm(analysisHome, { recursive: true, force: true })
+      if (ownsCodexDir) await rm(dirname(codexConfigPath), { recursive: true, force: true })
+    }
+  })()
   const worker = await mountWorker({
-    default: (orca: OrcaWorkerApi) =>
-      main.default(orca, {
+    default: (orca: OrcaWorkerApi) => {
+      bridge = options?.panelBridge ?? createPanelBridge(orca)
+      runtime = main.createWorker(orca, {
         files: {
           async scan(_signal, publish) {
             const rows = options?.onScan ? await options.onScan() : rawList
@@ -273,19 +339,26 @@ async function createFixture(options?: {
         readSessionLinks: async () => options?.links ?? new Map(),
         now: options?.now,
         analysisHome,
-        codexConfigPath
-      }),
+        codexConfigPath,
+        floating: options?.floating ?? fakeFloatingController().controller,
+        floatingHttpPort: 0,
+        panelBridge: bridge
+      })
+    },
     deactivate: cleanup
   }, { host }).catch(async error => {
     await cleanup()
     throw error
   })
 
-  await worker.request('dispatch.get')
-  if (rawList.length || options?.onScan) {
-    await worker.request('dispatch.refresh')
+  try {
+    if (!options?.skipPanelRequests) await worker.request('dispatch.get')
+    if (rawList.length || options?.onScan) await worker.request('dispatch.refresh')
+  } catch (error) {
+    await worker.deactivate()
+    throw error
   }
-  return { worker, host, kernel, analysisHome, codexConfigPath }
+  return { worker, host, kernel, analysisHome, codexConfigPath, runtime, bridge }
 }
 
 test('contains zero deprecated billing, pool, gateway, handoff, or launch-override concepts', () => {
@@ -323,12 +396,13 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.3.5')
+  assert.equal(manifest.version, '0.3.6')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
-  assert.equal(manifest.contributes.panels[0].ui, 'html')
-  assert.equal(manifest.contributes.panels[0].whenHidden, 'keep')
+  assert.equal(manifest.contributes.panels, undefined)
+  assert.equal(manifest.contributes.statusBarItems[0].command, 'dispatch.toggleFloating')
+  assert.deepEqual(manifest.contributes.commands.map((command: { id: string }) => command.id), ['dispatch.refresh', 'dispatch.toggleFloating'])
   const [mcp] = manifest.contributes.mcpServers
   assert.equal(mcp.name, 'omtc-orchestration')
   assert.equal(mcp.command, 'node')
@@ -341,6 +415,266 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
     'enablePromptInjection', 'autoCompactEnabled', 'maxContextTokens', 'guardShowWaiting', 'maxTurnsInterval',
     'compactCommand', 'extraOrchestrationNotes', 'agentRoutesIngestMode', 'syncCodexAutoCompactLimit'
   ])
+})
+
+test('status bar toggles a single floating window and keeps refresh independent', async () => {
+  const fake = fakeFloatingController()
+  const { worker, host, runtime } = await createFixture({ floating: fake.controller })
+  try {
+    assert.equal(runtime.floatingHttp.listening, false)
+    await worker.command('dispatch.refresh')
+    assert.equal(runtime.floatingHttp.listening, false)
+    assert.equal(fake.calls.toggle, 0)
+    assert.match(String(await worker.command('dispatch.toggleFloating')), /已显示/)
+    assert.equal(runtime.floatingHttp.listening, true)
+    const shown = await worker.request('window.getState')
+    assert.equal(shown.visible, true)
+    assert.equal(shown.topmost, true)
+    assert.match(String(await worker.command('dispatch.toggleFloating')), /已隐藏/)
+    assert.equal((await worker.request('window.getState')).visible, false)
+    await worker.command('dispatch.toggleFloating')
+    assert.equal((await worker.request('window.getState')).hwnd, shown.hwnd)
+    await worker.request('window.setTopmost', { value: false })
+    fake.cover()
+    await worker.command('dispatch.toggleFloating')
+    assert.equal((await worker.request('window.getState')).visible, true)
+    fake.minimize()
+    await worker.command('dispatch.toggleFloating')
+    assert.equal((await worker.request('window.getState')).iconic, false)
+    assert.equal(fake.calls.toggle, 5)
+    assert.equal(fake.calls.launch, 1)
+    assert.ok(host.callsOf('statusBar.update').some(call => (call as { id?: string }).id === 'dispatch-guard'))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('floating window persists topmost and both bounds and restores them on hydrate', async () => {
+  const fake = fakeFloatingController()
+  const first = await createFixture({ floating: fake.controller })
+  const { worker, host, runtime } = first
+  const compactBounds = { x: 2800, y: 730, w: 440, h: 640 }
+  const wideBounds = { x: 2300, y: 600, w: 1020, h: 700 }
+  try {
+    assert.deepEqual(floatingPrefs(await worker.request('window.getState')), floatingPrefs(null))
+    assert.equal(runtime.floatingHttp.listening, true)
+    for (const value of [false, true]) {
+      assert.equal((await worker.request('window.setTopmost', { value })).topmost, value)
+      assert.equal(floatingPrefs(host.data().storage.floatingWindow).topmost, value)
+    }
+    await worker.command('dispatch.toggleFloating')
+    fake.move(compactBounds)
+    await worker.command('dispatch.toggleFloating')
+    assert.deepEqual(floatingPrefs(host.data().storage.floatingWindow).compactBounds, compactBounds)
+    await worker.command('dispatch.toggleFloating')
+    const wide = await worker.request('window.setMode', { mode: 'wide' })
+    assert.equal(wide.mode, 'wide')
+    assert.deepEqual(wide.wideBounds, { x: 2408, y: 680, w: 1020, h: 700 })
+    fake.move(wideBounds)
+    assert.deepEqual(floatingPrefs(await worker.request('window.setMode', { mode: 'compact' })), {
+      mode: 'compact', topmost: true, compactBounds, wideBounds
+    })
+    await worker.request('window.setMode', { mode: 'wide' })
+    await worker.request('window.setTopmost', { value: false })
+    assert.deepEqual(host.data().storage.floatingWindow, { mode: 'wide', topmost: false, compactBounds, wideBounds })
+  } finally {
+    await worker.deactivate()
+  }
+  const restarted = await createFixture({ storage: host.data().storage })
+  try {
+    assert.equal(restarted.runtime.floatingHttp.listening, false)
+    assert.deepEqual(floatingPrefs(await restarted.worker.request('window.getState')), {
+      mode: 'wide', topmost: false, compactBounds, wideBounds
+    })
+  } finally {
+    await restarted.worker.deactivate()
+  }
+})
+
+const browserHeaders = { 'Sec-Fetch-Site': 'same-origin' }
+type FloatingHttp = ReturnType<typeof main.createWorker>['floatingHttp']
+
+async function floatingCookie(http: FloatingHttp) {
+  const response = await fetch(http.launchUrl, { headers: { 'Sec-Fetch-Site': 'none' }, redirect: 'manual' })
+  const cookie = response.headers.get('set-cookie') ?? ''
+  assert.equal(response.status, 303)
+  assert.equal(response.headers.get('location'), '/')
+  assert.match(cookie, /^omtc_sid=[0-9a-f]{48}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=86400$/)
+  assert.equal(response.headers.get('access-control-allow-origin'), null)
+  await response.text()
+  return cookie.split(';')[0]!
+}
+
+async function readEventStream(http: FloatingHttp, cookie: string) {
+  const response = await fetch(`${http.origin}/api/events`, { headers: { ...browserHeaders, Cookie: cookie } })
+  assert.equal(response.status, 200)
+  assert.match(response.headers.get('content-type') ?? '', /^text\/event-stream/)
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
+  let buffered = ''
+  return {
+    reader,
+    async next() {
+      while (!buffered.includes('\n\n')) {
+        const { value, done } = await within(reader.read(), 1000, () => { throw new Error('SSE event timed out') })
+        if (done) throw new Error('SSE ended before the next event')
+        buffered += value
+      }
+      const boundary = buffered.indexOf('\n\n')
+      const event = buffered.slice(0, boundary)
+      buffered = buffered.slice(boundary + 2)
+      return event
+    }
+  }
+}
+
+test('loopback HTTP authenticates its whitelist and fans out RPC and SSE on an ephemeral port', async () => {
+  const { worker, runtime, bridge } = await createFixture()
+  const http = runtime.floatingHttp
+  let first: Awaited<ReturnType<typeof readEventStream>> | undefined
+  let second: Awaited<ReturnType<typeof readEventStream>> | undefined
+  try {
+    await worker.request('window.getState')
+    assert.match(http.origin, /^http:\/\/127\.0\.0\.1:\d+$/)
+    assert.match(new URL(http.launchUrl).searchParams.get('token') ?? '', /^[0-9a-f]{64}$/)
+    const post = (name: string, input?: unknown, headers: Record<string, string> = {}) => fetch(`${http.origin}/api/rpc`, {
+      method: 'POST', headers: { ...browserHeaders, 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ name, input })
+    })
+    const deny = async (response: Response) => {
+      assert.equal(response.status, 403)
+      assert.deepEqual(await response.json(), { error: 'forbidden' })
+      assert.equal(response.headers.get('access-control-allow-origin'), null)
+      assert.equal(response.headers.get('access-control-allow-credentials'), null)
+    }
+    await deny(await post('dispatch.get'))
+    await deny(await post('dispatch.get', {}, { Cookie: 'omtc_sid=' + 'a'.repeat(48) }))
+    for (const token of ['bad', 'z'.repeat(64)]) {
+      await deny(await fetch(`${http.origin}/?token=${token}`, { headers: browserHeaders, redirect: 'manual' }))
+    }
+    await deny(await fetch(http.launchUrl, { headers: { ...browserHeaders, Origin: 'http://evil.example' }, redirect: 'manual' }))
+    const cookie = await floatingCookie(http)
+    const headers = { ...browserHeaders, Cookie: cookie }
+    await deny(await post('dispatch.get', {}, { Cookie: cookie, Origin: 'http://evil.example' }))
+    await deny(await fetch(http.origin, { headers: { Cookie: cookie } }))
+    await deny(await fetch(http.origin, { headers: { ...headers, 'Sec-Fetch-Site': 'cross-site' } }))
+    await deny(await fetch(`${http.origin}/api/rpc`, { method: 'OPTIONS', headers }))
+    await deny(await fetch(`${http.origin}/unknown`, { headers }))
+    await deny(await fetch(`${http.origin}/panel.css`, { headers: browserHeaders }))
+    await new Promise<void>((resolve, reject) => {
+      httpGet(http.origin, { headers: { ...headers, Host: 'localhost' } }, response => {
+        response.resume()
+        try { assert.equal(response.statusCode, 403); resolve() } catch (error) { reject(error) }
+      }).on('error', reject)
+    })
+    const response = await post('dispatch.get', {}, { Cookie: cookie, Origin: http.origin })
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { ok: true, output: await worker.request('dispatch.get', {}) })
+    const unknown = await post('unregistered', {}, { Cookie: cookie })
+    assert.deepEqual(await unknown.json(), { ok: false, error: { message: 'unknown_method', code: 'unknown_method' } })
+    const tooLarge = await post('dispatch.get', 'x'.repeat(2 * 1024 * 1024), { Cookie: cookie })
+    assert.equal(tooLarge.status, 413)
+    await tooLarge.text()
+
+    const html = await (await fetch(http.origin, { headers })).text()
+    assert.match(html, /<html lang="zh-CN" class="(?:dark|light)">/)
+    assert.deepEqual(html.match(/<title>[^<]*<\/title>/g), [`<title>${http.title}</title>`])
+    assert.match(http.title, /^omtc-floating-[0-9a-f]+$/)
+    assert.ok(html.indexOf('<script src="/shim.js"></script>') > 0)
+    assert.ok(html.indexOf('/shim.js') < html.indexOf('/panel-ui.js'))
+    const shim = await (await fetch(`${http.origin}/shim.js`, { headers })).text()
+    assert.match(shim, /window\.__OMTC_FLOATING__ = true/)
+    for (const asset of ['panel.css', 'panel-ui.js']) {
+      const resource = await fetch(`${http.origin}/${asset}`, { headers })
+      assert.equal(resource.status, 200)
+      await resource.text()
+    }
+
+    first = await readEventStream(http, cookie)
+    assert.equal(await first.next(), 'event: ready\ndata: {}')
+    assert.match(await first.next(), /^event: window\.state\.changed\ndata: .*"connected":true/)
+    second = await readEventStream(http, cookie)
+    assert.equal(await second.next(), 'event: ready\ndata: {}')
+    assert.match(await second.next(), /^event: window\.state\.changed/)
+    assert.match(await first.next(), /^event: window\.state\.changed/)
+    bridge.events.emit('dispatch.changed', { revision: 101 })
+    for (const stream of [first, second]) assert.equal(await stream.next(), 'event: dispatch.changed\ndata: {"revision":101}')
+    await post('window.setTopmost', { value: false }, { Cookie: cookie }).then(res => res.text())
+    assert.match(await first.next(), /^event: window\.state\.changed\ndata: .*"topmost":false/)
+    await second.reader.cancel()
+    assert.match(await first.next(), /^event: window\.state\.changed/)
+    assert.equal(http.sseClientCount, 1)
+    const disconnected = new Promise<void>(resolve => {
+      const unsubscribe = bridge.events.subscribe((event, payload) => {
+        if (event !== 'window.state.changed' || (payload as FloatingWindowSnapshot).connected) return
+        unsubscribe()
+        resolve()
+      })
+    })
+    await first.reader.cancel()
+    await within(disconnected, 1000, () => { throw new Error('SSE disconnect was not observed') })
+    assert.equal(http.sseClientCount, 0)
+  } finally {
+    await Promise.allSettled([first?.reader.cancel(), second?.reader.cancel()])
+    await worker.deactivate()
+  }
+})
+
+test('all worker RPCs and events work when the Orca panel mirror throws', async () => {
+  const bridge = createPanelBridge({ panels: {
+    handle: () => { throw new Error('No panel contribution') },
+    post: () => { throw new Error('No panel contribution') }
+  } })
+  const { worker } = await createFixture({ panelBridge: bridge, skipPanelRequests: true })
+  try {
+    for (const name of [
+      'dispatch.get', 'dispatch.config.get', 'dispatch.config.save', 'dispatch.openSession', 'routes.export',
+      'routes.import', 'analysis.preparePrompt', 'analysis.loadRoutesFile', 'kernel.getModels', 'kernel.refreshModels',
+      'guard.getState', 'session.sendCompact', 'dispatch.refresh', 'window.getState', 'window.setTopmost', 'window.setMode'
+    ]) assert.ok(bridge.rpc.has(name), name)
+    const signal = new AbortController().signal
+    const result = await bridge.rpc.invoke('dispatch.get', {}, signal)
+    assert.ok(result && typeof result === 'object' && 'sessions' in result)
+    await assert.rejects(bridge.rpc.invoke('unknown', undefined, signal), { code: 'unknown_method', message: 'unknown_method' })
+    const received: unknown[] = []
+    const stopBroken = bridge.events.subscribe(() => { throw new Error('Listener disconnected') })
+    const stopRecording = bridge.events.subscribe((name, payload) => received.push([name, payload]))
+    bridge.events.emit('dispatch.changed', { revision: 101 })
+    stopRecording()
+    stopBroken()
+    bridge.events.emit('dispatch.changed', { revision: 102 })
+    assert.deepEqual(received, [['dispatch.changed', { revision: 101 }]])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('async deactivation closes SSE, the listener and sessions and disposes the controller once', async () => {
+  const fake = fakeFloatingController()
+  const { worker, runtime } = await createFixture({ floating: fake.controller })
+  const http = runtime.floatingHttp
+  let stream: Awaited<ReturnType<typeof readEventStream>> | undefined
+  try {
+    await worker.command('dispatch.toggleFloating')
+    const cookie = await floatingCookie(http)
+    stream = await readEventStream(http, cookie)
+    assert.equal(await stream.next(), 'event: ready\ndata: {}')
+    assert.match(await stream.next(), /^event: window\.state\.changed/)
+    assert.equal(http.sseClientCount, 1)
+    assert.equal(http.sessionCount, 1)
+    const stopping = worker.deactivate()
+    assert.ok(stopping instanceof Promise)
+    await stopping
+    await Promise.all([runtime.dispose(), runtime.dispose()])
+    assert.equal((await within(stream.reader.read(), 1000, () => { throw new Error('SSE still open') })).done, true)
+    assert.equal(http.listening, false)
+    assert.equal(http.sseClientCount, 0)
+    assert.equal(http.sessionCount, 0)
+    assert.equal(fake.calls.dispose, 1)
+  } finally {
+    await stream?.reader.cancel().catch(() => {})
+    await worker.deactivate()
+  }
 })
 
 test('updates only the underscored Codex TOML value and preserves BOM, comments, tables, and mixed line endings', async () => {
@@ -2059,15 +2393,15 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   }
 })
 
-test('panel UI exposes v0.3.5 runtime injection scope switcher, dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
+test('panel UI exposes v0.3.6 runtime injection scope switcher, dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
   const root = process.cwd()
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')) as { version?: string }
   const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
   const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
   const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
 
-  assert.equal(manifest.version, '0.3.5')
-  assert.ok(html.includes('v0.3.5'))
+  assert.equal(manifest.version, '0.3.6')
+  assert.ok(html.includes('v0.3.6'))
   for (const staleVer of ['0.3.4', '0.3.3', '0.3.2']) {
     assert.equal(html.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel.html`)
     assert.equal(js.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel-ui.js`)

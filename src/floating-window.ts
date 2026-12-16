@@ -1,0 +1,1030 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { access, readFile, writeFile } from 'node:fs/promises'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
+import type { JsonValue, PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca/host'
+import type { OrcaWorkerApi, PanelCaller } from 'orca/worker'
+
+type RpcContext = { signal: AbortSignal; caller: PanelCaller }
+type RpcInput<K> = K extends keyof PluginRequests ? PluginRequestInput<K> : unknown
+type RpcOutput<K> = K extends keyof PluginRequests ? PluginRequestOutput<K> : unknown
+type RpcHandler<K extends string> = (input: RpcInput<K>, context: RpcContext) => RpcOutput<K> | Promise<RpcOutput<K>>
+type EventListener = (event: string, payload: unknown) => void
+
+export type RpcRegistry = {
+  register<K extends string>(name: K, handler: RpcHandler<K>): () => void
+  invoke(name: string, input: unknown, signal: AbortSignal): Promise<unknown>
+  has(name: string): boolean
+}
+
+export type EventFanout = {
+  subscribe(listener: EventListener): () => void
+  emit(event: string, payload: unknown): void
+}
+
+export function createPanelBridge(orca: Pick<OrcaWorkerApi, 'panels'>): { rpc: RpcRegistry; events: EventFanout } {
+  const handlers = new Map<string, RpcHandler<string>>()
+  const listeners = new Set<EventListener>()
+  return {
+    rpc: {
+      register<K extends string>(name: K, handler: RpcHandler<K>) {
+        const invoke: RpcHandler<string> = (input, context) => handler(input as RpcInput<K>, context)
+        handlers.set(name, invoke)
+        let mirror: ReturnType<OrcaWorkerApi['panels']['handle']> | undefined
+        try {
+          mirror = orca.panels.handle(name as string, (input, { signal, panel }) => invoke(input, { signal, caller: panel }))
+        } catch {}
+        return () => {
+          if (handlers.get(name) === invoke) handlers.delete(name)
+          try { mirror?.dispose() } catch {}
+        }
+      },
+      async invoke(name, input, signal) {
+        const handler = handlers.get(name)
+        if (!handler) throw rpcError('unknown_method')
+        signal.throwIfAborted()
+        return handler(input, { signal, caller: { id: 'floating', surface: 'panel', contributionId: 'console' } })
+      },
+      has: name => handlers.has(name)
+    },
+    events: {
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      emit(event, payload) {
+        for (const listener of listeners) {
+          try { listener(event, payload) } catch {}
+        }
+        try { orca.panels.post(event, payload as JsonValue | undefined) } catch {}
+      }
+    }
+  }
+}
+
+function rpcError(code: string) {
+  return Object.assign(new Error(code), { code })
+}
+
+export type FloatingWindowMode = 'compact' | 'wide'
+export type FloatingBounds = { x: number; y: number; w: number; h: number }
+export type FloatingWindowPrefs = {
+  mode: FloatingWindowMode
+  topmost: boolean
+  compactBounds: FloatingBounds | null
+  wideBounds: FloatingBounds | null
+}
+export type FloatingWindowSnapshot = FloatingWindowPrefs & {
+  connected: boolean
+  hwnd: string | null
+  visible: boolean
+  iconic: boolean
+}
+export type FloatingControllerEvent =
+  | { type: 'state'; snapshot: FloatingWindowSnapshot }
+  | { type: 'connection'; connected: boolean }
+
+export type FloatingWindowController = {
+  toggle(): Promise<FloatingWindowSnapshot>
+  show(): Promise<FloatingWindowSnapshot>
+  hide(): Promise<FloatingWindowSnapshot>
+  setTopmost(value: boolean): Promise<FloatingWindowSnapshot>
+  setMode(mode: FloatingWindowMode): Promise<FloatingWindowSnapshot>
+  getState(): Promise<FloatingWindowSnapshot>
+  restore(prefs: FloatingWindowPrefs): Promise<FloatingWindowSnapshot>
+  onEvent(listener: (event: FloatingControllerEvent) => void): () => void
+  dispose(): Promise<void>
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'window.getState': { output: FloatingWindowSnapshot }
+    'window.setTopmost': { input: { value: boolean }; output: FloatingWindowSnapshot }
+    'window.setMode': { input: { mode: FloatingWindowMode }; output: FloatingWindowSnapshot }
+  }
+  interface PluginPanelEvents {
+    'window.state.changed': FloatingWindowSnapshot
+  }
+}
+
+const EMPTY_WINDOW = { connected: false, hwnd: null, visible: false, iconic: false }
+
+function normalizeBounds(raw: unknown): FloatingBounds | null {
+  if (!raw || typeof raw !== 'object') return null
+  const { x, y, w, h } = raw as FloatingBounds
+  if (![x, y, w, h].every(value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647)) return null
+  return w >= 120 && h >= 120 ? { x, y, w, h } : null
+}
+
+export function floatingPrefs(raw: unknown): FloatingWindowPrefs {
+  const value = (raw ?? {}) as Partial<FloatingWindowPrefs>
+  return {
+    mode: value.mode === 'wide' ? 'wide' : 'compact',
+    topmost: value.topmost !== false,
+    compactBounds: normalizeBounds(value.compactBounds),
+    wideBounds: normalizeBounds(value.wideBounds)
+  }
+}
+
+export function initialFloatingState(): FloatingWindowSnapshot {
+  return { ...floatingPrefs(null), ...EMPTY_WINDOW }
+}
+
+const LOOPBACK = '127.0.0.1'
+const BODY_LIMIT = 2 * 1024 * 1024
+const SESSION_SECONDS = 86400
+const WINDOW_EVENT = 'window.state.changed'
+const PANEL_PATH = fileURLToPath(new URL('./panel.html', import.meta.url))
+const STATIC_ASSETS = {
+  '/panel.css': { path: fileURLToPath(new URL('./panel.css', import.meta.url)), contentType: 'text/css' },
+  '/panel-ui.js': { path: fileURLToPath(new URL('./panel-ui.js', import.meta.url)), contentType: 'text/javascript' }
+} as const
+
+const SHIM = `(() => {
+  const source = new EventSource('/api/events')
+  const listeners = new Map()
+  const scheme = window.matchMedia('(prefers-color-scheme: light)')
+  let lastState
+  function applyScheme() {
+    document.documentElement.classList.toggle('light', scheme.matches)
+    document.documentElement.classList.toggle('dark', !scheme.matches)
+  }
+  applyScheme()
+  scheme.addEventListener('change', applyScheme)
+  source.addEventListener('window.state.changed', event => { lastState = JSON.parse(event.data) })
+  source.addEventListener('error', () => {
+    if (!lastState) return
+    for (const handler of listeners.get('window.state.changed')?.handlers ?? []) {
+      try { handler({ ...lastState, connected: false }) } catch {}
+    }
+  })
+
+  window.__OMTC_FLOATING__ = true
+  window.orca = {
+    plugin: {
+      async request(name, input, options) {
+        const response = await fetch('/api/rpc', {
+          method: 'POST', credentials: 'same-origin', signal: options?.signal,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name, input, timeoutMs: options?.timeoutMs })
+        })
+        const body = await response.json().catch(() => ({}))
+        if (!body.ok) {
+          const code = body.error?.code ?? body.error ?? 'action_failed'
+          throw Object.assign(new Error(body.error?.message ?? code), { code })
+        }
+        return body.output
+      },
+      on(name, handler) {
+        if (!listeners.has(name)) {
+          const handlers = new Set()
+          const receive = event => {
+            const payload = JSON.parse(event.data)
+            for (const fn of handlers) { try { fn(payload) } catch {} }
+          }
+          listeners.set(name, { handlers, receive })
+          source.addEventListener(name, receive)
+        }
+        const { handlers, receive } = listeners.get(name)
+        handlers.add(handler)
+        if (name === 'window.state.changed' && lastState) handler(lastState)
+        return { dispose() {
+          handlers.delete(handler)
+          if (!handlers.size) {
+            source.removeEventListener(name, receive)
+            listeners.delete(name)
+          }
+        } }
+      }
+    },
+    on(name, handler) {
+      const notify = () => handler({ colorScheme: scheme.matches ? 'light' : 'dark' })
+      if (name === 'theme') {
+        scheme.addEventListener('change', notify)
+        notify()
+      }
+      return { dispose() { scheme.removeEventListener('change', notify) } }
+    }
+  }
+})()`
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload)
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(body)
+}
+
+function sendText(res: ServerResponse, contentType: string, value: string): void {
+  res.writeHead(200, { 'Content-Type': `${contentType}; charset=utf-8` }).end(value)
+}
+
+export function createFloatingHttpServer(options: {
+  port?: number
+  themeClass?: 'dark' | 'light'
+  rpc: RpcRegistry
+  events: EventFanout
+  getWindowState(): FloatingWindowSnapshot
+  signal?: AbortSignal
+}) {
+  const instanceTag = randomBytes(8).toString('hex')
+  const title = `omtc-floating-${instanceTag}`
+  const token = Buffer.from(randomBytes(32).toString('hex'))
+  const sessions = new Map<string, number>()
+  const clients = new Set<ServerResponse>()
+  const sockets = new Set<import('node:net').Socket>()
+  let origin = ''
+  let host = ''
+  let closing = false
+  let starting: Promise<void> | undefined
+  let stopping: Promise<void> | undefined
+  let unsubscribe: (() => void) | undefined
+
+  function writeEvent(res: ServerResponse, event: string, payload: unknown): void {
+    if (res.writableNeedDrain) res.destroy()
+    else res.write(`event: ${event}\ndata: ${JSON.stringify(payload ?? null)}\n\n`)
+  }
+
+  function windowState(): FloatingWindowSnapshot {
+    return { ...options.getWindowState(), connected: clients.size > 0 }
+  }
+
+  function broadcastWindowState(): void {
+    options.events.emit(WINDOW_EVENT, windowState())
+  }
+
+  function subscribeSse(res: ServerResponse, sid: string): void {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-store',
+      Connection: 'keep-alive', 'X-Accel-Buffering': 'no'
+    })
+    const heartbeat = setInterval(() => {
+      if ((sessions.get(sid) ?? 0) <= Date.now() || res.writableNeedDrain) res.destroy()
+      else res.write(': ping\n\n')
+    }, 25_000)
+    res.once('close', () => {
+      clearInterval(heartbeat)
+      if (clients.delete(res)) broadcastWindowState()
+    })
+    clients.add(res)
+    writeEvent(res, 'ready', {})
+    broadcastWindowState()
+  }
+
+  async function handleRpc(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const tooLarge = () => {
+      res.setHeader('Connection', 'close')
+      sendJson(res, 413, { ok: false, error: { code: 'payload_too_large', message: 'payload_too_large' } })
+      req.resume()
+    }
+    if (Number(req.headers['content-length']) > BODY_LIMIT) return tooLarge()
+    const chunks: Buffer[] = []
+    let length = 0
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      length += chunk.length
+      if (length > BODY_LIMIT) return tooLarge()
+      chunks.push(chunk)
+    }
+
+    let input: { name?: unknown; input?: unknown; timeoutMs?: unknown } | null
+    try { input = JSON.parse(Buffer.concat(chunks, length).toString('utf8')) }
+    catch { input = null }
+    if (!input || typeof input.name !== 'string' || !input.name) {
+      sendJson(res, 400, { ok: false, error: { code: 'invalid_params', message: 'invalid_params' } })
+      return
+    }
+    const controller = new AbortController()
+    const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal
+    const onClose = () => controller.abort(rpcError('cancelled'))
+    const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs)
+      ? Math.min(120_000, Math.max(1, Math.trunc(input.timeoutMs))) : 30_000
+    const deadline = setTimeout(() => controller.abort(rpcError('timeout')), timeoutMs)
+    res.once('close', onClose)
+    let onAbort: () => void = () => {}
+    try {
+      signal.throwIfAborted()
+      const aborted = new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(signal.reason)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+      const output = await Promise.race([options.rpc.invoke(input.name, input.input, signal), aborted])
+      if (!res.destroyed) sendJson(res, 200, { ok: true, output })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'action_failed'
+      const code = (error as { code?: unknown } | null)?.code
+      if (!res.destroyed) sendJson(res, 200, { ok: false, error: { message, code: typeof code === 'string' ? code : 'action_failed' } })
+    } finally {
+      clearTimeout(deadline)
+      res.removeListener('close', onClose)
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('Referrer-Policy', 'no-referrer')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+    const forbidden = () => sendJson(res, 403, { error: 'forbidden' })
+    const site = req.headers['sec-fetch-site']
+    const mode = req.headers['sec-fetch-mode']
+    if (closing || !host || req.headers.host !== host || req.method === 'OPTIONS' ||
+      (req.headers.origin !== undefined && req.headers.origin !== origin) ||
+      (site !== 'same-origin' && site !== 'none') ||
+      (mode !== undefined && mode !== 'cors' && mode !== 'same-origin' && mode !== 'navigate' && mode !== 'no-cors')) {
+      return forbidden()
+    }
+    const target = req.url ?? ''
+    if (req.method === 'GET' && target.startsWith('/?')) {
+      const query = new URLSearchParams(target.slice(2))
+      const values = query.getAll('token')
+      const candidate = Buffer.from(values[0] ?? '')
+      if (query.size !== 1 || candidate.length !== token.length || !timingSafeEqual(candidate, token)) return forbidden()
+      const now = Date.now()
+      for (const [sid, expires] of sessions) if (expires <= now) sessions.delete(sid)
+      const sid = randomBytes(24).toString('hex')
+      sessions.set(sid, now + SESSION_SECONDS * 1000)
+      res.writeHead(303, {
+        'Set-Cookie': `omtc_sid=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_SECONDS}`,
+        Location: '/'
+      }).end()
+      return
+    }
+    const sid = /(?:^|;\s*)omtc_sid=([a-f0-9]{48})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1]
+    if (!sid || (sessions.get(sid) ?? 0) <= Date.now()) {
+      if (sid) sessions.delete(sid)
+      return forbidden()
+    }
+
+    if (req.method === 'POST' && target === '/api/rpc') return handleRpc(req, res)
+    if (req.method !== 'GET') return forbidden()
+    switch (target) {
+      case '/api/events': return subscribeSse(res, sid)
+      case '/shim.js': return sendText(res, 'text/javascript', SHIM)
+      case '/': {
+        const html = await readFile(PANEL_PATH, 'utf8')
+        sendText(res, 'text/html', html
+          .replace('<html lang="zh-CN">', `<html lang="zh-CN" class="${options.themeClass ?? 'dark'}">`)
+          .replace('<title>omtc</title>', `<title>${title}</title>`)
+          .replace('</head>', '<script src="/shim.js"></script>\n  </head>'))
+        return
+      }
+      case '/panel.css':
+      case '/panel-ui.js': {
+        const asset = STATIC_ASSETS[target]
+        return sendText(res, asset.contentType, await readFile(asset.path, 'utf8'))
+      }
+      default: return forbidden()
+    }
+  }
+
+  const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
+    void serve(req, res).catch(() => {
+      if (res.destroyed) return
+      if (res.headersSent) res.destroy()
+      else sendJson(res, 500, { error: 'internal_error' })
+    })
+  })
+  server.on('connection', socket => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+  })
+
+  function closeAllSse(): void {
+    if (!clients.size) return
+    const open = [...clients]
+    clients.clear()
+    for (const res of open) res.end()
+    broadcastWindowState()
+  }
+
+  return {
+    start(): Promise<void> {
+      if (closing || options.signal?.aborted) return Promise.reject(rpcError('cancelled'))
+      return starting ??= new Promise<void>((resolve, reject) => {
+        function onError(error: Error) { reject(error) }
+        server.once('error', onError)
+        server.listen(options.port ?? 0, LOOPBACK, () => {
+          server.removeListener('error', onError)
+          const address = server.address()
+          if (!address || typeof address === 'string') return reject(new Error('Loopback address unavailable'))
+          host = `${LOOPBACK}:${address.port}`
+          origin = `http://${host}`
+          unsubscribe = options.events.subscribe((event, payload) => {
+            if (!/^[\w.-]+$/.test(event)) return
+            for (const res of clients) writeEvent(res, event, payload)
+          })
+          resolve()
+        })
+      }).catch(error => {
+        starting = undefined
+        throw error
+      })
+    },
+    get origin() { return origin },
+    get launchUrl() { return `${origin}/?token=${token.toString()}` },
+    get title() { return title },
+    get listening() { return server.listening },
+    get sseClientCount() { return clients.size },
+    get sessionCount() { return sessions.size },
+    windowState,
+    broadcastWindowState,
+    closeAllSse,
+    close(): Promise<void> {
+      closing = true
+      closeAllSse()
+      return stopping ??= Promise.resolve(starting).catch(() => {}).then(() => new Promise<void>(resolve => {
+        unsubscribe?.()
+        if (!server.listening) return resolve()
+        const timeout = setTimeout(() => {
+          server.closeAllConnections()
+          for (const socket of sockets) socket.destroy()
+          resolve()
+        }, 500)
+        server.close(() => {
+          clearTimeout(timeout)
+          resolve()
+        })
+      }))
+    },
+    clearSessions() { sessions.clear() }
+  }
+}
+
+const CONTROLLER_SCRIPT = String.raw`
+param([string]$ProfileDir)
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class OmtcWindow {
+  public delegate bool EnumProc(IntPtr h, IntPtr param);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr param);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder text, int capacity);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder text, int capacity);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT rect);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, out RECT rect, uint flags);
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint message, IntPtr w, IntPtr l);
+  [DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern IntPtr CommandLineToArgvW(string command, out int argc);
+  [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+
+  public static bool UsesProfile(string command, string profile) {
+    if (String.IsNullOrEmpty(command)) return false;
+    int count;
+    IntPtr args = CommandLineToArgvW(command, out count);
+    if (args == IntPtr.Zero) return false;
+    try {
+      bool match = false;
+      for (int i = 1; i < count; i++) {
+        string arg = Marshal.PtrToStringUni(Marshal.ReadIntPtr(args, i * IntPtr.Size));
+        if (arg.StartsWith("--user-data-dir=", StringComparison.OrdinalIgnoreCase))
+          match = String.Equals(arg.Substring(16), profile, StringComparison.OrdinalIgnoreCase);
+      }
+      return match;
+    } finally { LocalFree(args); }
+  }
+
+  public static uint Owner(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); return pid; }
+
+  public static bool MatchesWindow(IntPtr h, string title) {
+    if (!IsWindow(h)) return false;
+    var text = new StringBuilder(256);
+    GetClassName(h, text, text.Capacity);
+    if (text.ToString() != "Chrome_WidgetWin_1") return false;
+    GetWindowText(h, text, text.Capacity);
+    return text.ToString().StartsWith(title, StringComparison.Ordinal);
+  }
+
+  public static IntPtr[] FindCandidates(string title) {
+    var result = new List<IntPtr>();
+    EnumWindows((h, param) => {
+      if (!MatchesWindow(h, title)) return true;
+      int ex = GetWindowLong(h, -20);
+      if ((ex & 0x80) != 0 && (ex & 0x40000) == 0) return true;
+      RECT rect;
+      if (!GetWindowRect(h, out rect)) return true;
+      if (!IsIconic(h) && (rect.Right - rect.Left < 120 || rect.Bottom - rect.Top < 120)) return true;
+      result.Add(h);
+      return true;
+    }, IntPtr.Zero);
+    return result.ToArray();
+  }
+
+  public static void Activate(IntPtr h) {
+    uint pid;
+    uint foreground = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+    uint current = GetCurrentThreadId();
+    bool attached = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true);
+    try { BringWindowToTop(h); SetForegroundWindow(h); }
+    finally { if (attached) AttachThreadInput(current, foreground, false); }
+  }
+
+  [StructLayout(LayoutKind.Sequential)] struct JobLimits {
+    public long ProcessUserTime, JobUserTime;
+    public uint Flags;
+    public UIntPtr MinWorkingSet, MaxWorkingSet;
+    public uint ActiveProcessLimit;
+    public UIntPtr Affinity;
+    public uint PriorityClass, SchedulingClass;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct JobInfo {
+    public JobLimits Limits;
+    public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+    public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct StartupInfo {
+    public int Size;
+    public IntPtr Reserved, Desktop, Title;
+    public uint X, Y, Width, Height, XCount, YCount, FillAttribute, Flags;
+    public ushort ShowWindow, ReservedSize;
+    public IntPtr ReservedData, StandardInput, StandardOutput, StandardError;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct ProcessInfo {
+    public IntPtr Process, Thread;
+    public uint ProcessId, ThreadId;
+  }
+  [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr security, IntPtr name);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int kind, ref JobInfo info, int size);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool CreateProcess(
+    string path, StringBuilder command, IntPtr ps, IntPtr ts, bool inherit, uint flags, IntPtr env,
+    string directory, ref StartupInfo startup, out ProcessInfo process);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
+  [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr process, uint code);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+
+  public static IntPtr CreateEdgeJob() {
+    IntPtr job = CreateJobObject(IntPtr.Zero, IntPtr.Zero);
+    if (job == IntPtr.Zero) throw new Win32Exception();
+    var info = new JobInfo();
+    info.Limits.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if (SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(JobInfo)))) return job;
+    var error = new Win32Exception();
+    CloseHandle(job);
+    throw error;
+  }
+
+  public static void StartEdge(IntPtr job, string path, string args) {
+    var startup = new StartupInfo();
+    startup.Size = Marshal.SizeOf(typeof(StartupInfo));
+    ProcessInfo process;
+    var command = new StringBuilder("\"" + path + "\" " + args);
+    // Assign the suspended process before Edge can start its own children.
+    if (!CreateProcess(path, command, IntPtr.Zero, IntPtr.Zero, false, 0x4, IntPtr.Zero, null, ref startup, out process))
+      throw new Win32Exception();
+    try {
+      if (!AssignProcessToJobObject(job, process.Process) || ResumeThread(process.Thread) == UInt32.MaxValue)
+        throw new Win32Exception();
+    } catch {
+      TerminateProcess(process.Process, 1);
+      throw;
+    } finally {
+      CloseHandle(process.Thread);
+      CloseHandle(process.Process);
+    }
+  }
+}
+'@
+
+if (-not [OmtcWindow]::SetProcessDpiAwarenessContext([IntPtr](-4))) {
+  [OmtcWindow]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
+}
+
+$script:hwnd = [IntPtr]::Zero
+$script:owner = 0
+$script:edgeJob = [IntPtr]::Zero
+$script:pendingResize = $false
+$script:prefs = $null
+$script:edgePath = ''
+$script:title = ''
+
+function Get-LiveWindow {
+  if (-not $script:title) { return [IntPtr]::Zero }
+  if ([OmtcWindow]::MatchesWindow($script:hwnd, $script:title) -and [OmtcWindow]::Owner($script:hwnd) -eq $script:owner) {
+    return $script:hwnd
+  }
+  $script:hwnd = [IntPtr]::Zero
+  foreach ($candidate in [OmtcWindow]::FindCandidates($script:title)) {
+    $ownerId = [OmtcWindow]::Owner($candidate)
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerId AND Name='msedge.exe'" -OperationTimeoutSec 2
+    if ($proc -and [OmtcWindow]::UsesProfile($proc.CommandLine, $ProfileDir)) {
+      $script:hwnd = $candidate
+      $script:owner = $ownerId
+      break
+    }
+  }
+  return $script:hwnd
+}
+
+function Get-Snapshot {
+  $window = Get-LiveWindow
+  $live = $window -ne [IntPtr]::Zero
+  return @{
+    connected = $true; hwnd = $(if ($live) { $window.ToInt64().ToString() } else { $null })
+    visible = $live -and [OmtcWindow]::IsWindowVisible($window)
+    iconic = $live -and [OmtcWindow]::IsIconic($window)
+    mode = $script:prefs.mode; topmost = $script:prefs.topmost
+    compactBounds = $script:prefs.compactBounds; wideBounds = $script:prefs.wideBounds
+  }
+}
+
+function Save-Bounds([IntPtr]$window) {
+  if ([OmtcWindow]::IsIconic($window)) { return }
+  $rect = New-Object OmtcWindow+RECT
+  if ([OmtcWindow]::GetWindowRect($window, [ref]$rect)) {
+    $script:prefs."$($script:prefs.mode)Bounds" = @{ x = $rect.Left; y = $rect.Top; w = $rect.Right - $rect.Left; h = $rect.Bottom - $rect.Top }
+  }
+}
+
+function Get-Bounds([string]$mode) {
+  $saved = $script:prefs."$($mode)Bounds"
+  if ($saved) { return $saved }
+  $work = New-Object OmtcWindow+RECT
+  if (-not [OmtcWindow]::SystemParametersInfo(0x30, 0, [ref]$work, 0)) { throw 'work_area_unavailable' }
+  $width = if ($mode -eq 'wide') { 1020 } else { 440 }
+  $height = if ($mode -eq 'wide') { 700 } else { 640 }
+  return @{ x = $work.Right - $width - 12; y = $work.Bottom - $height - 12; w = $width; h = $height }
+}
+
+function Resize-Window([IntPtr]$window, $bounds) {
+  if (-not [OmtcWindow]::SetWindowPos($window, [IntPtr]::Zero, $bounds.x, $bounds.y, $bounds.w, $bounds.h, 0x14)) {
+    throw 'window_resize_failed'
+  }
+}
+
+function Set-WindowTopmost([IntPtr]$window, [bool]$value) {
+  $order = if ($value) { [IntPtr](-1) } else { [IntPtr](-2) }
+  if (-not [OmtcWindow]::SetWindowPos($window, $order, 0, 0, 0, 0, 0x13)) { throw 'window_topmost_failed' }
+}
+
+function Close-EdgeJob {
+  if ($script:edgeJob -ne [IntPtr]::Zero) { [OmtcWindow]::CloseHandle($script:edgeJob) | Out-Null }
+  $script:edgeJob = [IntPtr]::Zero
+  $script:hwnd = [IntPtr]::Zero
+}
+
+function Launch-Window([string]$url) {
+  $bounds = Get-Bounds $script:prefs.mode
+  Close-EdgeJob
+  $script:edgeJob = [OmtcWindow]::CreateEdgeJob()
+  $arguments = @(
+    ('"--user-data-dir=' + $ProfileDir + '"'), ('"--app=' + $url + '"'),
+    "--window-size=$($bounds.w),$($bounds.h)", "--window-position=$($bounds.x),$($bounds.y)",
+    '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-breakpad',
+    '--disable-background-mode', '--disable-features=msEdgeStartupBoost'
+  )
+  try {
+    [OmtcWindow]::StartEdge($script:edgePath, ($arguments -join ' '))
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+      $window = Get-LiveWindow
+      if ($window -ne [IntPtr]::Zero) { break }
+      Start-Sleep -Milliseconds 60
+    } while ($watch.ElapsedMilliseconds -lt 15000)
+    if ($window -eq [IntPtr]::Zero) { throw 'window_launch_timeout' }
+    Resize-Window $window $bounds
+    $script:pendingResize = $false
+    Set-WindowTopmost $window $script:prefs.topmost
+    if ($script:prefs.topmost) {
+      Start-Sleep -Milliseconds 350
+      Set-WindowTopmost $window $true
+      Start-Sleep -Milliseconds 150
+      Set-WindowTopmost $window $true
+    }
+  } catch {
+    Close-EdgeJob
+    throw
+  }
+}
+
+function Show-Floating([IntPtr]$window, [string]$url) {
+  if ($window -eq [IntPtr]::Zero) { Launch-Window $url; return }
+  $showMode = if ([OmtcWindow]::IsIconic($window)) { 9 } else { 5 }
+  [OmtcWindow]::ShowWindow($window, $showMode) | Out-Null
+  if ($script:pendingResize) {
+    Resize-Window $window (Get-Bounds $script:prefs.mode)
+    $script:pendingResize = $false
+    Save-Bounds $window
+  }
+  if ($script:prefs.topmost) { Set-WindowTopmost $window $true }
+  [OmtcWindow]::Activate($window)
+}
+
+function Hide-Floating([IntPtr]$window) {
+  if ($window -eq [IntPtr]::Zero) { return }
+  Save-Bounds $window
+  [OmtcWindow]::ShowWindow($window, 0) | Out-Null
+}
+
+function Destroy-Floating {
+  $window = Get-LiveWindow
+  if ($window -ne [IntPtr]::Zero) {
+    [OmtcWindow]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ([OmtcWindow]::IsWindow($window) -and $watch.ElapsedMilliseconds -lt 200) { Start-Sleep -Milliseconds 25 }
+  }
+  Close-EdgeJob
+}
+
+$pidFile = "$ProfileDir.pid.json"
+$profileLock = $null
+try {
+  # The lock is held by the controller process so it releases on forced exit.
+  # A PID left after acquiring the lock belongs to an earlier controller.
+  $profileLock = [IO.File]::Open("$ProfileDir.lock", [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+  if ([IO.File]::Exists($pidFile)) {
+    Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -OperationTimeoutSec 2 | ForEach-Object {
+      if ([OmtcWindow]::UsesProfile($_.CommandLine, $ProfileDir)) {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+      }
+    }
+    [IO.File]::Delete($pidFile)
+  }
+  [IO.File]::WriteAllText($pidFile, (@{ psPid = $PID; profileDir = $ProfileDir } | ConvertTo-Json -Compress))
+  [Console]::WriteLine('{"event":"ready"}')
+  while ($null -ne ($line = [Console]::ReadLine())) {
+    $request = $null
+    try {
+      $request = $line | ConvertFrom-Json
+      $parameters = $request.params
+      $window = Get-LiveWindow
+      switch ($request.cmd) {
+        'init' {
+          $script:edgePath = $parameters.edgePath
+          $script:title = $parameters.title
+          $script:prefs = $parameters.prefs
+        }
+        'toggle' {
+          if ($window -ne [IntPtr]::Zero -and [OmtcWindow]::IsWindowVisible($window) -and -not [OmtcWindow]::IsIconic($window) -and
+              (([OmtcWindow]::GetWindowLong($window, -20) -band 8) -ne 0 -or [OmtcWindow]::GetForegroundWindow() -eq $window)) {
+            Hide-Floating $window
+          } else { Show-Floating $window $parameters.url }
+        }
+        'show' { Show-Floating $window $parameters.url }
+        'hide' { Hide-Floating $window }
+        'state' {}
+        'setTopmost' {
+          if ($window -ne [IntPtr]::Zero) { Set-WindowTopmost $window $parameters.value }
+          $script:prefs.topmost = $parameters.value
+        }
+        'setMode' {
+          if ($script:prefs.mode -ne $parameters.mode) {
+            if ($window -ne [IntPtr]::Zero) {
+              Save-Bounds $window
+              $script:pendingResize = [OmtcWindow]::IsIconic($window)
+              if (-not $script:pendingResize) { Resize-Window $window (Get-Bounds $parameters.mode) }
+            }
+            $script:prefs.mode = $parameters.mode
+            if ($window -ne [IntPtr]::Zero -and -not $script:pendingResize) { Save-Bounds $window }
+          }
+        }
+        'restore' {
+          $script:prefs = $parameters.prefs
+          if ($window -ne [IntPtr]::Zero) {
+            Set-WindowTopmost $window $script:prefs.topmost
+            $script:pendingResize = [OmtcWindow]::IsIconic($window)
+            if (-not $script:pendingResize) { Resize-Window $window (Get-Bounds $script:prefs.mode) }
+          }
+        }
+        'destroy' { Destroy-Floating }
+        'quit' { return }
+        default { throw 'unknown_controller_command' }
+      }
+      [Console]::WriteLine((@{ id = $request.id; state = (Get-Snapshot) } | ConvertTo-Json -Depth 6 -Compress))
+    } catch {
+      # Never echo an exception that could include the launch URL.
+      $code = $_.Exception.Message
+      if ($code -notmatch '^[a-z_]+$') { $code = 'window_operation_failed' }
+      [Console]::WriteLine((@{ id = $request.id; error = $code } | ConvertTo-Json -Compress))
+    }
+  }
+} finally {
+  Close-EdgeJob
+  if ($profileLock) {
+    try { [IO.File]::Delete($pidFile) } finally { $profileLock.Dispose() }
+  }
+}
+`
+
+const PROFILE_DIR = join(tmpdir(), 'omtc-floating-edge-profile')
+const CONTROLLER_PATH = join(tmpdir(), `omtc-floating-${createHash('sha256').update(CONTROLLER_SCRIPT).digest('hex').slice(0, 16)}.ps1`)
+
+export async function within<T>(promise: Promise<T>, timeoutMs: number, onTimeout: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([promise, new Promise<T>((resolve, reject) => {
+      timer = setTimeout(() => {
+        try { resolve(onTimeout()) } catch (error) { reject(error) }
+      }, timeoutMs)
+    })])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function edgeBinary(): Promise<string> {
+  for (const root of [process.env['PROGRAMFILES(X86)'], process.env.PROGRAMFILES, process.env.LOCALAPPDATA]) {
+    if (!root) continue
+    const candidate = join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe')
+    if (await access(candidate).then(() => true, () => false)) return candidate
+  }
+  throw rpcError('edge_not_found')
+}
+
+type ControllerReply = { id: number; state?: FloatingWindowSnapshot; error?: string }
+
+function connectController() {
+  const child: ChildProcessWithoutNullStreams = spawn('powershell.exe', [
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', CONTROLLER_PATH, '-ProfileDir', PROFILE_DIR
+  ], { windowsHide: true })
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+  let sequence = 0
+  let readySignal: ((ready: boolean) => void) | undefined
+  const ready = new Promise<boolean>(resolve => { readySignal = resolve })
+  const pending = new Map<number, (reply: ControllerReply | undefined) => void>()
+  function kill() { child.kill('SIGKILL') }
+  process.once('exit', kill)
+  child.on('error', () => {})
+  child.stderr.resume()
+  child.stdin.on('error', () => {})
+
+  const exited = new Promise<void>(resolve => {
+    child.once('close', resolve)
+  }).finally(() => {
+    process.removeListener('exit', kill)
+    lines.close()
+    readySignal?.(false)
+    for (const resolve of pending.values()) resolve(undefined)
+  })
+
+  lines.on('line', line => {
+    if (line.length > 8192) return child.kill('SIGKILL')
+    try {
+      const reply: ControllerReply & { event?: string } = JSON.parse(line)
+      if (reply.event === 'ready') readySignal?.(true)
+      else pending.get(reply.id)?.(reply)
+    } catch {}
+  })
+
+  function unavailable(): never {
+    kill()
+    throw rpcError('window_controller_unavailable')
+  }
+  function write(packet: object): void {
+    if (!child.stdin.writable) unavailable()
+    child.stdin.write(`${JSON.stringify(packet)}\n`)
+  }
+
+  return {
+    exited,
+    async ready(): Promise<void> {
+      if (!await within(ready, 5000, unavailable)) unavailable()
+    },
+    async request(cmd: string, params?: object): Promise<FloatingWindowSnapshot> {
+      const id = ++sequence
+      const reply = new Promise<ControllerReply | undefined>(resolve => pending.set(id, resolve))
+      try {
+        write({ id, cmd, params })
+        const result = await within(reply, cmd === 'toggle' || cmd === 'show' ? 18_000 : 5000, unavailable)
+        if (!result) unavailable()
+        if (!result.state) throw rpcError(result.error ?? 'window_operation_failed')
+        return result.state
+      } finally {
+        pending.delete(id)
+      }
+    },
+    async dispose(): Promise<void> {
+      try {
+        write({ cmd: 'destroy' })
+        write({ cmd: 'quit' })
+        child.stdin.end()
+        await within(exited, 1000, kill)
+      } finally {
+        kill()
+      }
+    },
+    kill
+  }
+}
+
+export function createFloatingWindowController(options: { getLaunchUrl(): string; title: string }): FloatingWindowController {
+  let state = initialFloatingState()
+  let connection: ReturnType<typeof connectController> | undefined
+  let disposed: Promise<void> | undefined
+  let queue = Promise.resolve()
+  let watchTimer: ReturnType<typeof setTimeout> | undefined
+  const listeners = new Set<(event: FloatingControllerEvent) => void>()
+
+  function update(next: FloatingWindowSnapshot): FloatingWindowSnapshot {
+    const ordered = { ...floatingPrefs(next), connected: next.connected, hwnd: next.hwnd, visible: next.visible, iconic: next.iconic }
+    const changed = JSON.stringify(state) !== JSON.stringify(ordered)
+    state = ordered
+    if (changed) {
+      for (const listener of listeners) {
+        try { listener({ type: 'state', snapshot: state }) } catch {}
+      }
+    }
+    return state
+  }
+
+  async function ensureConnected() {
+    if (connection) return connection
+    if (process.platform !== 'win32') throw rpcError('unsupported_platform')
+    const edgePath = await edgeBinary()
+    await writeFile(CONTROLLER_PATH, CONTROLLER_SCRIPT, { flag: 'wx' }).catch(async error => {
+      if (error.code !== 'EEXIST' || await readFile(CONTROLLER_PATH, 'utf8') !== CONTROLLER_SCRIPT) throw error
+    })
+    if (disposed) throw rpcError('cancelled')
+    const current = connectController()
+    connection = current
+    void current.exited.then(() => {
+      if (connection !== current) return
+      connection = undefined
+      update({ ...state, ...EMPTY_WINDOW })
+    })
+    try {
+      await current.ready()
+      if (disposed) throw rpcError('cancelled')
+      update(await current.request('init', { edgePath, title: options.title, prefs: floatingPrefs(state) }))
+      return current
+    } catch (error) {
+      if (!disposed) current.kill()
+      throw error
+    }
+  }
+
+  function run(task: () => FloatingWindowSnapshot | Promise<FloatingWindowSnapshot>): Promise<FloatingWindowSnapshot> {
+    const result = queue.then(() => {
+      if (disposed) throw rpcError('cancelled')
+      return task()
+    })
+    queue = result.then(() => {}, () => {})
+    return result
+  }
+
+  function action(cmd: string, params?: object) {
+    return run(async () => {
+      const next = update(await (await ensureConnected()).request(cmd, params))
+      watchWindow()
+      return next
+    })
+  }
+
+  function watchWindow(): void {
+    if (!state.hwnd || watchTimer || disposed) return
+    watchTimer = setTimeout(() => {
+      void run(async () => connection && state.hwnd ? update(await connection.request('state')) : state)
+        .catch(() => {}).finally(() => {
+          watchTimer = undefined
+          watchWindow()
+        })
+    }, 750)
+    watchTimer.unref()
+  }
+
+  return {
+    toggle: () => action('toggle', { url: options.getLaunchUrl() }),
+    show: () => action('show', { url: options.getLaunchUrl() }),
+    hide: () => action('hide'),
+    setTopmost: value => action('setTopmost', { value }),
+    setMode: mode => action('setMode', { mode }),
+    getState: () => action('state'),
+    restore: prefs => run(async () => connection
+      ? update(await connection.request('restore', { prefs })) : update({ ...state, ...prefs })),
+    onEvent(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    dispose() {
+      return disposed ??= Promise.resolve().then(async () => {
+        clearTimeout(watchTimer)
+        listeners.clear()
+        await connection?.dispose()
+      })
+    }
+  }
+}

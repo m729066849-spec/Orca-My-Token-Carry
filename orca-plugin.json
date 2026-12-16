@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "token-dispatch-console",
   "name": "omtc",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "omtc (orca My Token Cary) — 会话内容占用解剖、原生窗口深链、排队压缩与全链路运行时拆单防越界编排",
   "engines": {
     "orca": ">=1.4.291"
@@ -11,16 +11,6 @@
   "pluginApi": 1,
   "main": "src/worker.ts",
   "contributes": {
-    "panels": [
-      {
-        "id": "console",
-        "title": "omtc",
-        "icon": "gauge",
-        "entry": "src/panel.html",
-        "ui": "html",
-        "whenHidden": "keep"
-      }
-    ],
     "statusBarItems": [
       {
         "id": "dispatch-guard",
@@ -28,13 +18,17 @@
         "icon": "gauge",
         "tone": "neutral",
         "tooltip": "查看会话内容占用解剖、编排模型路由与自动 /compact 水位",
-        "command": "dispatch.refresh"
+        "command": "dispatch.toggleFloating"
       }
     ],
     "commands": [
       {
         "id": "dispatch.refresh",
         "title": "刷新会话内容占用剖析与自动压缩水位"
+      },
+      {
+        "id": "dispatch.toggleFloating",
+        "title": "切换 omtc 独立悬浮窗"
       }
     ],
     "events": [

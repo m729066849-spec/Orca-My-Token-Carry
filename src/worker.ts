@@ -18,6 +18,10 @@ import { createFileAudit, type AuditSnapshot } from './audit-files'
 import { defaultCodexConfigPath, writeCodexAutoCompactLimit, type CodexSyncResult } from './codex-config'
 import { planCompact } from './compact-channel'
 import {
+  createFloatingHttpServer, createFloatingWindowController, createPanelBridge,
+  floatingPrefs, initialFloatingState, within, type FloatingWindowController, type FloatingWindowSnapshot
+} from './floating-window'
+import {
   catalogFromSessions, createKernelBridge, mergeKernelAgents, normalizeCatalog,
   type BotChatInfo, type InjectionScopeIndex, type KernelBridge, type KernelDeps, type TerminalIdentity
 } from './kernel'
@@ -56,6 +60,7 @@ import {
 } from './protocol'
 
 export { RULE_MARKER }
+export type { FloatingBounds, FloatingWindowController, FloatingWindowMode, FloatingWindowPrefs, FloatingWindowSnapshot } from './floating-window'
 
 const PAGE_SIZE = 24
 const MAX_COMPACT_LOGS = 20
@@ -69,6 +74,7 @@ const STORAGE_COOLDOWNS = 'compactCooldowns'
 const STORAGE_ASSIST_AT = 'compactAssistAt'
 const STORAGE_DAILY_STAT = 'compactDailyStat'
 const STORAGE_ROUTES_MTIME = 'lastAgentRoutesMtimeMs'
+const STORAGE_FLOATING = 'floatingWindow'
 const COMPACT_ACCEPTED_DETAIL = '已自动下发 /compact 指令（渠道已接收，当前轮收尾执行）'
 const COMPACT_ASSIST_DETAIL = '请在原生 Chat 输入框粘贴 /compact 并回车执行压缩'
 
@@ -99,6 +105,9 @@ export type WorkerDeps = {
   now?: () => number
   analysisHome?: string
   codexConfigPath?: string
+  floating?: FloatingWindowController
+  floatingHttpPort?: number
+  panelBridge?: ReturnType<typeof createPanelBridge>
 }
 
 function normalizeRules(raw: unknown): RoutingRule[] {
@@ -262,7 +271,7 @@ function normalizeCompactDailyStat(raw: unknown, at: number): CompactDailyStat {
   return { day, autoOk: 0, manualRemind: 0 }
 }
 
-function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
+export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const files = deps.files ?? createFileAudit()
   const now = deps.now ?? (() => Date.now())
   const kernel = deps.kernel ?? createKernelBridge({ now, ...deps.kernelDeps })
@@ -330,6 +339,46 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let pollingRoutesFile = false
   const controller = new AbortController()
   const signal = controller.signal
+  const bridge = deps.panelBridge ?? createPanelBridge(orca)
+  let windowState = initialFloatingState()
+  const floatingHttp = createFloatingHttpServer({
+    ...bridge, port: deps.floatingHttpPort, signal, getWindowState: () => windowState
+  })
+  const floating = deps.floating ?? createFloatingWindowController({
+    getLaunchUrl: () => floatingHttp.launchUrl, title: floatingHttp.title
+  })
+  let windowActions = Promise.resolve()
+
+  function updateWindowState(next: FloatingWindowSnapshot) {
+    if (signal.aborted || JSON.stringify(windowState) === JSON.stringify(next)) return
+    windowState = next
+    floatingHttp.broadcastWindowState()
+  }
+
+  const unsubscribeWindow = floating.onEvent(event => {
+    if (event.type === 'state') updateWindowState(event.snapshot)
+  })
+
+  async function ensureFloatingStarted() {
+    await hydrate
+    signal.throwIfAborted()
+    await floatingHttp.start()
+    signal.throwIfAborted()
+  }
+
+  function windowAction(action: () => Promise<FloatingWindowSnapshot>, persist = true): Promise<FloatingWindowSnapshot> {
+    const result = windowActions.then(async () => {
+      await ensureFloatingStarted()
+      const next = await action()
+      signal.throwIfAborted()
+      updateWindowState(next)
+      if (persist) await orca.storage.set(STORAGE_FLOATING, floatingPrefs(next)).catch(() => {})
+      signal.throwIfAborted()
+      return floatingHttp.windowState()
+    })
+    windowActions = result.then(() => {}, () => {})
+    return result
+  }
 
   function updateStatus(): void {
     let highest: LedgerSession | undefined
@@ -451,8 +500,8 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     bindTerminals()
     summary = summarize(ledger)
     updateStatus()
-    orca.panels.post('dispatch.changed', { revision: ++revision })
-    orca.panels.post('guard.changed', { revision: ++guardRevision })
+    bridge.events.emit('dispatch.changed', { revision: ++revision })
+    bridge.events.emit('guard.changed', { revision: ++guardRevision })
   }
 
   function applyConfig(next: DispatchConfig, syncRefreshed = false): void {
@@ -462,7 +511,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       compiledPrompt = compile()
     }
     if (changed || syncRefreshed) publish()
-    if (changed) orca.panels.post('dispatch.config.changed', config)
+    if (changed) bridge.events.emit('dispatch.config.changed', config)
   }
 
   async function syncCodexEngine(next: DispatchConfig): Promise<CodexSyncResult> {
@@ -523,7 +572,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       injectionScope: result.injectionScope ?? config.injectionScope
     })
     const saved = { ...result, saved: true }
-    orca.panels.post('dispatch.routes.updated', saved)
+    bridge.events.emit('dispatch.routes.updated', saved)
     return saved
   }
 
@@ -574,7 +623,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const result = { found: true, mtimeMs, ...mapped }
     if (confirm) {
       pendingAgentRoutes = result
-      orca.panels.post('dispatch.agentRoutes.detected', result)
+      bridge.events.emit('dispatch.agentRoutes.detected', result)
     }
     return result
   }
@@ -618,7 +667,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       entry = { ...previous, timestamp, turns, contextTokens, detail }
     }
     compactLogs = [entry, ...remaining].slice(0, MAX_COMPACT_LOGS)
-    orca.panels.post('guard.changed', { revision: ++guardRevision })
+    bridge.events.emit('guard.changed', { revision: ++guardRevision })
     return entry
   }
 
@@ -884,7 +933,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     clearTimeout(scanTimer)
     scanAt = Infinity
     scanning = true
-    orca.panels.post('dispatch.changed', { revision: ++revision })
+    bridge.events.emit('dispatch.changed', { revision: ++revision })
     scanDone = files.scan(signal, next => {
       audit = next
       publish()
@@ -896,7 +945,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       hasScanned = true
       scanDone = undefined
       if (signal.aborted) return
-      orca.panels.post('dispatch.changed', { revision: ++revision })
+      bridge.events.emit('dispatch.changed', { revision: ++revision })
       scheduleHost()
       scheduleScan(rescanning ? 500 : 30_000)
       rescanning = false
@@ -911,7 +960,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   function pushCatalog(next: KernelCatalog): void {
     if (signal.aborted) return
     catalog = { ...next, agents: mergeKernelAgents(catalog.agents, next.agents) }
-    orca.panels.post('kernel.models.changed', catalog)
+    bridge.events.emit('kernel.models.changed', catalog)
   }
 
   function refreshLocalCatalog(cached: KernelCatalog | null): Promise<void> {
@@ -1045,6 +1094,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   })
 
   orca.settings.onDidChange(() => {
+    if (signal.aborted) return
     clearTimeout(settingsChangedTimer)
     settingsChangedTimer = setTimeout(() => {
       void queueSettings(async () => {
@@ -1098,7 +1148,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const hydrate = queueSettings(async () => {
     const [
       storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime,
-      storedStageFence, storedPrompts, storedInjectionScope
+      storedStageFence, storedPrompts, storedInjectionScope, storedWindow
     ] = await Promise.all([
       orca.settings.get().catch(() => ({})),
       orca.storage.get(STORAGE_RULES).catch(() => null),
@@ -1109,9 +1159,11 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       orca.storage.get(STORAGE_ROUTES_MTIME).catch(() => null),
       orca.storage.get(STORAGE_STAGE_FENCE).catch(() => null),
       orca.storage.get(STORAGE_PROMPTS).catch(() => config.prompts),
-      orca.storage.get(STORAGE_INJECTION_SCOPE).catch(() => null)
+      orca.storage.get(STORAGE_INJECTION_SCOPE).catch(() => null),
+      orca.storage.get(STORAGE_FLOATING).catch(() => null)
     ])
     if (signal.aborted) return
+    updateWindowState(await floating.restore(floatingPrefs(storedWindow)))
     injectionScopeIndex = kernel.readInjectionScopeIndex()
     compactLogs = normalizeCompactLogs(storedLogs)
     cooldowns = normalizeCooldowns(storedCooldowns)
@@ -1137,7 +1189,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (!signal.aborted) routesFileTimer = setInterval(pollAgentRoutesFile, 2500)
   }).catch(() => {})
 
-  orca.panels.handle('dispatch.get', async (input: LedgerQuery = {}): Promise<LedgerPage> => {
+  bridge.rpc.register('dispatch.get', async (input: LedgerQuery = {}): Promise<LedgerPage> => {
     await ready
     const q = (input.search ?? '').trim().toLowerCase()
     const filtered = ledger.filter(row => {
@@ -1171,12 +1223,12 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return { summary, sessions, totalMatches: filtered.length, page, pageSize, scanning }
   })
 
-  orca.panels.handle('dispatch.config.get', async () => {
+  bridge.rpc.register('dispatch.config.get', async () => {
     await settingsQueue
     return config
   })
 
-  orca.panels.handle('dispatch.config.save', async input => {
+  bridge.rpc.register('dispatch.config.save', async input => {
     const raw = input?.config
     if (!raw || typeof raw !== 'object') throw new Error('配置载荷无效')
     return queueSettings(async () => {
@@ -1218,12 +1270,12 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     })
   })
 
-  orca.panels.handle('dispatch.openSession', async (input, { signal: requestSignal }) => {
+  bridge.rpc.register('dispatch.openSession', async (input, { signal: requestSignal }) => {
     await ready
     return openSession(input, requestSignal)
   })
 
-  orca.panels.handle('routes.export', async (): Promise<OmczRoutesExportPayload> => {
+  bridge.rpc.register('routes.export', async (): Promise<OmczRoutesExportPayload> => {
     await settingsQueue
     const exportTarget = (target: RouteTarget): RouteTarget => ({
       ...target,
@@ -1243,7 +1295,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
   })
 
-  orca.panels.handle('routes.import', async ({ json, persist }) => {
+  bridge.rpc.register('routes.import', async ({ json, persist }) => {
     await localCatalogReady
     return queueSettings(async () => {
       const result = mapImportedRoutes(json, currentCatalog())
@@ -1251,29 +1303,29 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     })
   })
 
-  orca.panels.handle('analysis.preparePrompt', async () => {
+  bridge.rpc.register('analysis.preparePrompt', async () => {
     await Promise.all([ready, localCatalogReady])
     await (scanDone ?? (hasScanned ? undefined : startScan()))
     return prepareAnalysisPrompt(analysisHome, ledger, summary, currentCatalog())
   })
 
-  orca.panels.handle('analysis.loadRoutesFile', async input => {
+  bridge.rpc.register('analysis.loadRoutesFile', async input => {
     await localCatalogReady
     return queueSettings(() => loadAgentRoutesFile(input?.apply === true))
   })
 
-  orca.panels.handle('kernel.getModels', async () => {
+  bridge.rpc.register('kernel.getModels', async () => {
     await localCatalogReady
     return currentCatalog()
   })
 
-  orca.panels.handle('kernel.refreshModels', async () => {
+  bridge.rpc.register('kernel.refreshModels', async () => {
     await localCatalogReady
     await refreshLocalCatalog(catalog)
     return syncKernelModels()
   })
 
-  orca.panels.handle('guard.getState', async (): Promise<GuardState> => {
+  bridge.rpc.register('guard.getState', async (): Promise<GuardState> => {
     await ready
     const waiting = (row: LedgerSession) => (row.liveState === 'waiting' || row.liveState === 'blocked') &&
       Boolean(row.terminalId || row.orcaSessionId)
@@ -1307,7 +1359,7 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
   })
 
-  orca.panels.handle('session.sendCompact', async ({ key }, { signal: requestSignal }): Promise<CompactActionResult> => {
+  bridge.rpc.register('session.sendCompact', async ({ key }, { signal: requestSignal }): Promise<CompactActionResult> => {
     await ready
     const row = byKey.get(key)
     if (!row) throw new Error('未找到目标会话，请刷新后重试')
@@ -1320,28 +1372,62 @@ function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return { scanning }
   }
 
-  orca.panels.handle('dispatch.refresh', refresh)
+  bridge.rpc.register('window.getState', () => windowAction(() => floating.getState(), false))
+  bridge.rpc.register('window.setTopmost', input => {
+    if (typeof input?.value !== 'boolean') throw Object.assign(new Error('invalid_params'), { code: 'invalid_params' })
+    return windowAction(() => floating.setTopmost(input.value))
+  })
+  bridge.rpc.register('window.setMode', input => {
+    if (input?.mode !== 'compact' && input?.mode !== 'wide') throw Object.assign(new Error('invalid_params'), { code: 'invalid_params' })
+    return windowAction(() => floating.setMode(input.mode))
+  })
+  bridge.rpc.register('dispatch.refresh', refresh)
   orca.commands.register('dispatch.refresh', () => {
     refresh()
     return '正在增量刷新会话内容占用剖析与自动压缩水位'
   })
+  orca.commands.register('dispatch.toggleFloating', async () => {
+    const state = await windowAction(() => floating.toggle())
+    return state.visible ? '已显示 omtc 悬浮窗' : '已隐藏 omtc 悬浮窗'
+  })
 
-  return () => {
-    controller.abort()
-    clearTimeout(refreshTimer)
-    clearTimeout(scanTimer)
-    clearTimeout(settingsChangedTimer)
-    clearInterval(routesFileTimer)
+  let stopping: Promise<void> | undefined
+  return {
+    floatingHttp,
+    dispose() {
+      return stopping ??= (async () => {
+        controller.abort()
+        floatingHttp.closeAllSse()
+        try {
+          await floatingHttp.close()
+        } finally {
+          floatingHttp.clearSessions()
+          try {
+            await within(floating.dispose(), 1200, () => {})
+          } finally {
+            unsubscribeWindow()
+            clearTimeout(refreshTimer)
+            clearTimeout(scanTimer)
+            clearTimeout(settingsChangedTimer)
+            clearInterval(routesFileTimer)
+          }
+        }
+      })()
+    }
   }
 }
 
-let stop: (() => void) | undefined
+let activeWorker: ReturnType<typeof createWorker> | undefined
 
 export default function activate(orca: OrcaWorkerApi, deps?: WorkerDeps): void {
-  stop = createWorker(orca, deps)
+  activeWorker = createWorker(orca, deps)
 }
 
-export function deactivate(): void {
-  stop?.()
-  stop = undefined
+export async function deactivate(): Promise<void> {
+  const worker = activeWorker
+  try {
+    await worker?.dispose()
+  } finally {
+    if (activeWorker === worker) activeWorker = undefined
+  }
 }

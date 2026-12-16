@@ -71,13 +71,10 @@ function rpcError(code: string) {
   return Object.assign(new Error(code), { code })
 }
 
-export type FloatingWindowMode = 'compact' | 'wide'
 export type FloatingBounds = { x: number; y: number; w: number; h: number }
 export type FloatingWindowPrefs = {
-  mode: FloatingWindowMode
   topmost: boolean
   compactBounds: FloatingBounds | null
-  wideBounds: FloatingBounds | null
 }
 export type FloatingWindowSnapshot = FloatingWindowPrefs & {
   connected: boolean
@@ -93,8 +90,9 @@ export type FloatingWindowController = {
   toggle(): Promise<FloatingWindowSnapshot>
   show(): Promise<FloatingWindowSnapshot>
   hide(): Promise<FloatingWindowSnapshot>
+  close(): Promise<FloatingWindowSnapshot>
   setTopmost(value: boolean): Promise<FloatingWindowSnapshot>
-  setMode(mode: FloatingWindowMode): Promise<FloatingWindowSnapshot>
+  move(x: number, y: number): Promise<FloatingWindowSnapshot>
   getState(): Promise<FloatingWindowSnapshot>
   restore(prefs: FloatingWindowPrefs): Promise<FloatingWindowSnapshot>
   onEvent(listener: (event: FloatingControllerEvent) => void): () => void
@@ -105,7 +103,9 @@ declare module 'orca' {
   interface PluginRequests {
     'window.getState': { output: FloatingWindowSnapshot }
     'window.setTopmost': { input: { value: boolean }; output: FloatingWindowSnapshot }
-    'window.setMode': { input: { mode: FloatingWindowMode }; output: FloatingWindowSnapshot }
+    'window.minimize': { output: FloatingWindowSnapshot }
+    'window.close': { output: FloatingWindowSnapshot }
+    'window.move': { input: { x: number; y: number }; output: FloatingWindowSnapshot }
   }
   interface PluginPanelEvents {
     'window.state.changed': FloatingWindowSnapshot
@@ -118,16 +118,14 @@ function normalizeBounds(raw: unknown): FloatingBounds | null {
   if (!raw || typeof raw !== 'object') return null
   const { x, y, w, h } = raw as FloatingBounds
   if (![x, y, w, h].every(value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647)) return null
-  return w >= 120 && h >= 120 ? { x, y, w, h } : null
+  return w >= 120 && h >= 120 ? { x, y, w: 440, h: 640 } : null
 }
 
 export function floatingPrefs(raw: unknown): FloatingWindowPrefs {
   const value = (raw ?? {}) as Partial<FloatingWindowPrefs>
   return {
-    mode: value.mode === 'wide' ? 'wide' : 'compact',
     topmost: value.topmost !== false,
-    compactBounds: normalizeBounds(value.compactBounds),
-    wideBounds: normalizeBounds(value.wideBounds)
+    compactBounds: normalizeBounds(value.compactBounds)
   }
 }
 
@@ -504,6 +502,7 @@ public static class OmtcWindow {
   public delegate bool EnumProc(IntPtr h, IntPtr param);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr param);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr param);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder text, int capacity);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder text, int capacity);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -513,6 +512,7 @@ public static class OmtcWindow {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT rect);
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+  [DllImport("user32.dll", SetLastError=true)] static extern int SetWindowLong(IntPtr h, int index, int value);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
@@ -525,6 +525,11 @@ public static class OmtcWindow {
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint message, IntPtr w, IntPtr l);
   [DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern IntPtr CommandLineToArgvW(string command, out int argc);
   [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+  [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr h, IntPtr region, bool redraw);
+  [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr h, IntPtr region);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+  [DllImport("gdi32.dll")] static extern int GetRgnBox(IntPtr region, out RECT rect);
+  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr handle);
 
   public static bool UsesProfile(string command, string profile) {
     if (String.IsNullOrEmpty(command)) return false;
@@ -544,6 +549,75 @@ public static class OmtcWindow {
 
   public static uint Owner(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); return pid; }
 
+  public static void StyleFloating(IntPtr h) {
+    const int WS_CAPTION = 0x00C00000, WS_THICKFRAME = 0x00040000;
+    const int WS_EX_APPWINDOW = 0x00040000, WS_EX_TOOLWINDOW = 0x00000080;
+    // Hide before changing shell membership; apply again before every restore.
+    ShowWindow(h, 0);
+    SetWindowLong(h, -20, (GetWindowLong(h, -20) & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW);
+    SetWindowLong(h, -16, (GetWindowLong(h, -16) & ~(WS_CAPTION | WS_THICKFRAME | 0x000B0000)) | unchecked((int)0x80000000));
+    // SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE.
+    if (!SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, 0x37) ||
+        (GetWindowLong(h, -16) & (WS_CAPTION | WS_THICKFRAME)) != 0 ||
+        (GetWindowLong(h, -20) & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW)) != WS_EX_TOOLWINDOW)
+      throw new Exception("window_style_failed");
+  }
+
+  public static bool ContentRect(IntPtr h, out RECT rect) {
+    IntPtr content = IntPtr.Zero;
+    EnumChildWindows(h, (child, param) => {
+      var name = new StringBuilder(128);
+      GetClassName(child, name, name.Capacity);
+      if (name.ToString() != "Chrome_RenderWidgetHostHWND") return true;
+      content = child;
+      return false;
+    }, IntPtr.Zero);
+    rect = new RECT();
+    if (content != IntPtr.Zero && GetWindowRect(content, out rect) && rect.Right > rect.Left && rect.Bottom > rect.Top) return true;
+    // Chromium may remove the legacy renderer HWND after its first paint.
+    // The region then remains the authoritative visible page rectangle.
+    IntPtr region = CreateRectRgn(0, 0, 0, 0);
+    if (region == IntPtr.Zero) return false;
+    try {
+      RECT outer, clip;
+      if (GetWindowRgn(h, region) <= 1 || GetRgnBox(region, out clip) <= 1 || !GetWindowRect(h, out outer)) return false;
+      rect.Left = outer.Left + clip.Left; rect.Top = outer.Top + clip.Top;
+      rect.Right = outer.Left + clip.Right; rect.Bottom = outer.Top + clip.Bottom;
+      return true;
+    } finally { DeleteObject(region); }
+  }
+
+  public static void FitContent(IntPtr h, int x, int y, int width, int height) {
+    // Edge paints its own caption inside the HWND even without WS_CAPTION.
+    // Measure the real renderer, compensate the outer rect, and clip the HWND
+    // to the page. Stored coordinates always refer to this visible card.
+    for (int attempt = 0; attempt < 30; attempt++) {
+      RECT outer, content;
+      if (!GetWindowRect(h, out outer) || !ContentRect(h, out content)) {
+        System.Threading.Thread.Sleep(30);
+        continue;
+      }
+      int left = content.Left - outer.Left, top = content.Top - outer.Top;
+      int right = outer.Right - content.Right, bottom = outer.Bottom - content.Bottom;
+      if (left < 0 || top < 0 || right < 0 || bottom < 0) throw new Exception("window_content_bounds_failed");
+      if (content.Left != x || content.Top != y || content.Right - content.Left != width || content.Bottom - content.Top != height) {
+        if (!SetWindowPos(h, IntPtr.Zero, x - left, y - top, width + left + right, height + top + bottom, 0x14))
+          throw new Exception("window_resize_failed");
+        System.Threading.Thread.Sleep(30);
+        continue;
+      }
+      IntPtr region = CreateRectRgn(left, top, left + width, top + height);
+      if (region == IntPtr.Zero) throw new Exception("window_region_failed");
+      if (SetWindowRgn(h, region, true) == 0) {
+        DeleteObject(region);
+        throw new Exception("window_region_failed");
+      }
+      // Windows owns the region after a successful SetWindowRgn.
+      return;
+    }
+    throw new Exception("window_content_timeout");
+  }
+
   public static bool MatchesWindow(IntPtr h, string title) {
     if (!IsWindow(h)) return false;
     var text = new StringBuilder(256);
@@ -557,8 +631,6 @@ public static class OmtcWindow {
     var result = new List<IntPtr>();
     EnumWindows((h, param) => {
       if (!MatchesWindow(h, title)) return true;
-      int ex = GetWindowLong(h, -20);
-      if ((ex & 0x80) != 0 && (ex & 0x40000) == 0) return true;
       RECT rect;
       if (!GetWindowRect(h, out rect)) return true;
       if (!IsIconic(h) && (rect.Right - rect.Left < 120 || rect.Bottom - rect.Top < 120)) return true;
@@ -626,6 +698,9 @@ public static class OmtcWindow {
   public static void StartEdge(IntPtr job, string path, string args) {
     var startup = new StartupInfo();
     startup.Size = Marshal.SizeOf(typeof(StartupInfo));
+    // Request a hidden first show, then establish shell/frame styles before exposing the card.
+    startup.Flags = 1; // STARTF_USESHOWWINDOW
+    startup.ShowWindow = 0; // SW_HIDE
     ProcessInfo process;
     var command = new StringBuilder("\"" + path + "\" " + args);
     // Assign the suspended process before Edge can start its own children.
@@ -669,7 +744,6 @@ if (-not [OmtcWindow]::SetProcessDpiAwarenessContext([IntPtr](-4))) {
 $script:hwnd = [IntPtr]::Zero
 $script:owner = 0
 $script:edgeJob = [IntPtr]::Zero
-$script:pendingResize = $false
 $script:prefs = $null
 $script:edgePath = ''
 $script:title = ''
@@ -699,33 +773,31 @@ function Get-Snapshot {
     connected = $true; hwnd = $(if ($live) { $window.ToInt64().ToString() } else { $null })
     visible = $live -and [OmtcWindow]::IsWindowVisible($window)
     iconic = $live -and [OmtcWindow]::IsIconic($window)
-    mode = $script:prefs.mode; topmost = $script:prefs.topmost
-    compactBounds = $script:prefs.compactBounds; wideBounds = $script:prefs.wideBounds
+    topmost = $script:prefs.topmost
+    compactBounds = $script:prefs.compactBounds
   }
 }
 
 function Save-Bounds([IntPtr]$window) {
   if ([OmtcWindow]::IsIconic($window)) { return }
   $rect = New-Object OmtcWindow+RECT
-  if ([OmtcWindow]::GetWindowRect($window, [ref]$rect)) {
-    $script:prefs."$($script:prefs.mode)Bounds" = @{ x = $rect.Left; y = $rect.Top; w = $rect.Right - $rect.Left; h = $rect.Bottom - $rect.Top }
+  if ([OmtcWindow]::ContentRect($window, [ref]$rect)) {
+    $script:prefs.compactBounds = @{ x = $rect.Left; y = $rect.Top; w = 440; h = 640 }
   }
 }
 
-function Get-Bounds([string]$mode) {
-  $saved = $script:prefs."$($mode)Bounds"
+function Get-Bounds {
+  $saved = $script:prefs.compactBounds
   if ($saved) { return $saved }
   $work = New-Object OmtcWindow+RECT
   if (-not [OmtcWindow]::SystemParametersInfo(0x30, 0, [ref]$work, 0)) { throw 'work_area_unavailable' }
-  $width = if ($mode -eq 'wide') { 1020 } else { 440 }
-  $height = if ($mode -eq 'wide') { 700 } else { 640 }
+  $width = 440
+  $height = 640
   return @{ x = $work.Right - $width - 12; y = $work.Bottom - $height - 12; w = $width; h = $height }
 }
 
 function Resize-Window([IntPtr]$window, $bounds) {
-  if (-not [OmtcWindow]::SetWindowPos($window, [IntPtr]::Zero, $bounds.x, $bounds.y, $bounds.w, $bounds.h, 0x14)) {
-    throw 'window_resize_failed'
-  }
+  [OmtcWindow]::FitContent($window, $bounds.x, $bounds.y, 440, 640)
 }
 
 function Set-WindowTopmost([IntPtr]$window, [bool]$value) {
@@ -747,7 +819,7 @@ function Close-EdgeJob {
 }
 
 function Launch-Window([string]$url) {
-  $bounds = Get-Bounds $script:prefs.mode
+  $bounds = Get-Bounds
   Close-EdgeJob
   $script:edgeJob = [OmtcWindow]::CreateEdgeJob()
   $arguments = @(
@@ -765,8 +837,10 @@ function Launch-Window([string]$url) {
       Start-Sleep -Milliseconds 60
     } while ($watch.ElapsedMilliseconds -lt 15000)
     if ($window -eq [IntPtr]::Zero) { throw 'window_launch_timeout' }
+    [OmtcWindow]::StyleFloating($window)
     Resize-Window $window $bounds
-    $script:pendingResize = $false
+    Save-Bounds $window
+    [OmtcWindow]::ShowWindow($window, 5) | Out-Null
     [OmtcWindow]::Activate($window)
     Set-WindowTopmost $window $script:prefs.topmost
     if ($script:prefs.topmost) {
@@ -784,12 +858,10 @@ function Launch-Window([string]$url) {
 function Show-Floating([IntPtr]$window, [string]$url) {
   if ($window -eq [IntPtr]::Zero) { Launch-Window $url; return }
   $showMode = if ([OmtcWindow]::IsIconic($window)) { 9 } else { 5 }
+  [OmtcWindow]::StyleFloating($window)
   [OmtcWindow]::ShowWindow($window, $showMode) | Out-Null
-  if ($script:pendingResize) {
-    Resize-Window $window (Get-Bounds $script:prefs.mode)
-    $script:pendingResize = $false
-    Save-Bounds $window
-  }
+  Resize-Window $window (Get-Bounds)
+  Save-Bounds $window
   [OmtcWindow]::Activate($window)
   Set-WindowTopmost $window $script:prefs.topmost
 }
@@ -803,6 +875,7 @@ function Hide-Floating([IntPtr]$window) {
 function Destroy-Floating {
   $window = Get-LiveWindow
   if ($window -ne [IntPtr]::Zero) {
+    Save-Bounds $window
     [OmtcWindow]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ([OmtcWindow]::IsWindow($window) -and $watch.ElapsedMilliseconds -lt 200) { Start-Sleep -Milliseconds 25 }
@@ -851,23 +924,17 @@ try {
           if ($window -ne [IntPtr]::Zero) { Set-WindowTopmost $window $parameters.value }
           $script:prefs.topmost = $parameters.value
         }
-        'setMode' {
-          if ($script:prefs.mode -ne $parameters.mode) {
-            if ($window -ne [IntPtr]::Zero) {
-              Save-Bounds $window
-              $script:pendingResize = [OmtcWindow]::IsIconic($window)
-              if (-not $script:pendingResize) { Resize-Window $window (Get-Bounds $parameters.mode) }
-            }
-            $script:prefs.mode = $parameters.mode
-            if ($window -ne [IntPtr]::Zero -and -not $script:pendingResize) { Save-Bounds $window }
+        'move' {
+          if ($window -ne [IntPtr]::Zero) {
+            Resize-Window $window @{ x = $parameters.x; y = $parameters.y; w = 440; h = 640 }
+            Save-Bounds $window
           }
         }
         'restore' {
           $script:prefs = $parameters.prefs
           if ($window -ne [IntPtr]::Zero) {
             Set-WindowTopmost $window $script:prefs.topmost
-            $script:pendingResize = [OmtcWindow]::IsIconic($window)
-            if (-not $script:pendingResize) { Resize-Window $window (Get-Bounds $script:prefs.mode) }
+            if (-not [OmtcWindow]::IsIconic($window)) { Resize-Window $window (Get-Bounds) }
           }
         }
         'destroy' { Destroy-Floating }
@@ -1089,9 +1156,20 @@ export function createFloatingWindowController(options: {
     toggle: () => action('toggle', { url: options.getLaunchUrl() }),
     show: () => action('show', { url: options.getLaunchUrl() }),
     hide: () => action('hide'),
+    close: () => run(async () => {
+      clearTimeout(watchTimer)
+      watchTimer = undefined
+      const current = connection
+      if (current) {
+        update(await current.request('destroy'))
+        await current.dispose()
+        if (connection === current) connection = undefined
+      }
+      return update({ ...state, ...EMPTY_WINDOW })
+    }),
     setTopmost: value => action('setTopmost', { value }),
-    setMode: mode => action('setMode', { mode }),
-    getState: () => action('state'),
+    move: (x, y) => action('move', { x, y }),
+    getState: () => run(async () => connection ? update(await connection.request('state')) : state),
     restore: prefs => run(async () => connection
       ? update(await connection.request('restore', { prefs })) : update({ ...state, ...prefs })),
     onEvent(listener) {

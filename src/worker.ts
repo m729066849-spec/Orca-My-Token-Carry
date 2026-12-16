@@ -60,7 +60,7 @@ import {
 } from './protocol'
 
 export { RULE_MARKER }
-export type { FloatingBounds, FloatingWindowController, FloatingWindowMode, FloatingWindowPrefs, FloatingWindowSnapshot } from './floating-window'
+export type { FloatingBounds, FloatingWindowController, FloatingWindowPrefs, FloatingWindowSnapshot } from './floating-window'
 
 const PAGE_SIZE = 24
 const MAX_COMPACT_LOGS = 20
@@ -1423,9 +1423,13 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (typeof input?.value !== 'boolean') throw Object.assign(new Error('invalid_params'), { code: 'invalid_params' })
     return windowAction(() => floating.setTopmost(input.value))
   })
-  bridge.rpc.register('window.setMode', input => {
-    if (input?.mode !== 'compact' && input?.mode !== 'wide') throw Object.assign(new Error('invalid_params'), { code: 'invalid_params' })
-    return windowAction(() => floating.setMode(input.mode))
+  bridge.rpc.register('window.minimize', () => windowAction(() => floating.hide()))
+  bridge.rpc.register('window.close', () => windowAction(() => floating.close()))
+  bridge.rpc.register('window.move', input => {
+    if (![input?.x, input?.y].every(value => Number.isInteger(value) && Math.abs(value) <= 100000)) {
+      throw Object.assign(new Error('invalid_params'), { code: 'invalid_params' })
+    }
+    return windowAction(() => floating.move(input.x, input.y))
   })
   bridge.rpc.register('dispatch.refresh', refresh)
   orca.commands.register('dispatch.refresh', () => {

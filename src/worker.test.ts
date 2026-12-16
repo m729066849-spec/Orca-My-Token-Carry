@@ -212,7 +212,7 @@ function fakeFloatingController() {
     return state
   }
   function saveBounds() {
-    if (state.hwnd && !state.iconic) update({ [`${state.mode}Bounds`]: rect })
+    if (state.hwnd && !state.iconic) update({ compactBounds: rect })
   }
   const controller: FloatingWindowController = {
     async toggle() {
@@ -229,12 +229,14 @@ function fakeFloatingController() {
       return update({ visible: false })
     },
     async setTopmost(topmost) { return update({ topmost }) },
-    async setMode(mode) {
-      if (mode === state.mode) return state
+    async close() {
       saveBounds()
-      rect = state[`${mode}Bounds`] ?? (mode === 'wide'
-        ? { x: 2408, y: 680, w: 1020, h: 700 } : { x: 2988, y: 740, w: 440, h: 640 })
-      return update({ mode, ...(state.hwnd ? { [`${mode}Bounds`]: rect } : {}) })
+      return update({ hwnd: null, connected: false, visible: false, iconic: false })
+    },
+    async move(x, y) {
+      rect = { x, y, w: 440, h: 640 }
+      saveBounds()
+      return state
     },
     async getState() { return state },
     async restore(prefs) { return update(prefs) },
@@ -399,7 +401,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.3.7')
+  assert.equal(manifest.version, '0.3.8')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -523,6 +525,19 @@ $calls = $ast.FindAll({ param($node)
 }, $true)
 if ($calls.Count -ne 1 -or $calls[0].Arguments.Count -ne 3 -or
     $calls[0].Arguments[0].Extent.Text -ne '$script:edgeJob') { throw 'StartEdge must receive the Edge job handle' }
+$styleCalls = $ast.FindAll({ param($node)
+  $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+  $node.Static -and $node.Expression.Extent.Text -eq '[OmtcWindow]' -and $node.Member.Value -eq 'StyleFloating'
+}, $true)
+if ($styleCalls.Count -ne 2) { throw 'StyleFloating must run on launch and restore' }
+$fitCalls = $ast.FindAll({ param($node)
+  $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+  $node.Static -and $node.Expression.Extent.Text -eq '[OmtcWindow]' -and $node.Member.Value -eq 'FitContent'
+}, $true)
+if ($fitCalls.Count -ne 1 -or $fitCalls[0].Arguments.Count -ne 5 -or
+    $fitCalls[0].Arguments[3].Extent.Text -ne '440' -or $fitCalls[0].Arguments[4].Extent.Text -ne '640') {
+  throw 'Visible content must always be fixed at 440 by 640'
+}
 `
     const parsed = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
       Buffer.from(parse, 'utf16le').toString('base64')
@@ -542,10 +557,17 @@ if ($calls.Count -ne 1 -or $calls[0].Arguments.Count -ne 3 -or
       const controller = createController()
       let pid: number
       try {
-        assert.deepEqual(await controller.getState(), { ...initialFloatingState(), connected: true })
+        assert.deepEqual(await controller.setTopmost(true), { ...initialFloatingState(), connected: true })
         pid = JSON.parse(await readFile(pidFile, 'utf8')).psPid
         assert.ok(Number.isInteger(pid) && pid > 0)
         assert.equal(process.kill(pid, 0), true)
+        assert.equal((await controller.close()).connected, false)
+        assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+        await assert.rejects(readFile(pidFile), { code: 'ENOENT' })
+        assert.equal((await controller.getState()).connected, false)
+        await assert.rejects(readFile(pidFile), { code: 'ENOENT' })
+        assert.equal((await controller.setTopmost(false)).connected, true)
+        pid = JSON.parse(await readFile(pidFile, 'utf8')).psPid
       } finally {
         await controller.dispose()
       }
@@ -556,7 +578,7 @@ if ($calls.Count -ne 1 -or $calls[0].Arguments.Count -ne 3 -or
       const compiledAt = (await stat(dll)).mtimeMs
       const restarted = createController()
       try {
-        assert.deepEqual(await restarted.getState(), { ...initialFloatingState(), connected: true })
+        assert.deepEqual(await restarted.setTopmost(true), { ...initialFloatingState(), connected: true })
         assert.equal((await stat(dll)).mtimeMs, compiledAt)
         assert.deepEqual(diagnostics, [])
       } finally {
@@ -568,48 +590,34 @@ if ($calls.Count -ne 1 -or $calls[0].Arguments.Count -ne 3 -or
   })
 }
 
-test('floating window persists topmost and both bounds and restores them on hydrate', async () => {
+test('floating window persists only compact coordinates and topmost; minimize restores and close relaunches', async () => {
   const fake = fakeFloatingController()
-  const first = await createFixture({ floating: fake.controller })
-  const { worker, host, runtime } = first
+  const { worker, host } = await createFixture({ floating: fake.controller })
   const compactBounds = { x: 2800, y: 730, w: 440, h: 640 }
-  const wideBounds = { x: 2300, y: 600, w: 1020, h: 700 }
   try {
-    assert.deepEqual(floatingPrefs(await worker.request('window.getState')), floatingPrefs(null))
-    assert.equal(runtime.floatingHttp.listening, true)
-    for (const value of [false, true]) {
-      assert.equal((await worker.request('window.setTopmost', { value })).topmost, value)
-      assert.equal(floatingPrefs(host.data().storage.floatingWindow).topmost, value)
-    }
+    assert.deepEqual(floatingPrefs({ mode: 'wide', wideBounds: compactBounds, compactBounds: { ...compactBounds, w: 1020 } }), { topmost: true, compactBounds })
     await worker.command('dispatch.toggleFloating')
     await worker.request('window.getState')
-    fake.move(compactBounds)
+    assert.equal((await worker.request('window.move', { x: 2800, y: 730 })).visible, true)
+    assert.equal((await worker.request('window.minimize')).visible, false)
     await worker.command('dispatch.toggleFloating')
-    await worker.request('window.getState')
-    assert.deepEqual(floatingPrefs(host.data().storage.floatingWindow).compactBounds, compactBounds)
+    assert.equal((await worker.request('window.getState')).visible, true)
+    assert.equal(fake.calls.launch, 1)
+    assert.equal((await worker.request('window.close')).hwnd, null)
+    assert.equal((await worker.request('window.getState')).connected, false)
     await worker.command('dispatch.toggleFloating')
-    const wide = await worker.request('window.setMode', { mode: 'wide' })
-    assert.equal(wide.mode, 'wide')
-    assert.deepEqual(wide.wideBounds, { x: 2408, y: 680, w: 1020, h: 700 })
-    fake.move(wideBounds)
-    assert.deepEqual(floatingPrefs(await worker.request('window.setMode', { mode: 'compact' })), {
-      mode: 'compact', topmost: true, compactBounds, wideBounds
-    })
-    await worker.request('window.setMode', { mode: 'wide' })
+    assert.equal((await worker.request('window.getState')).visible, true)
+    assert.equal(fake.calls.launch, 2)
     await worker.request('window.setTopmost', { value: false })
-    assert.deepEqual(host.data().storage.floatingWindow, { mode: 'wide', topmost: false, compactBounds, wideBounds })
-  } finally {
-    await worker.deactivate()
-  }
+    assert.deepEqual(host.data().storage.floatingWindow, { topmost: false, compactBounds })
+    await assert.rejects(worker.request('window.move', { x: NaN, y: 2 }), { code: 'invalid_params' })
+    await assert.rejects(worker.request('window.move', { x: 1, y: 100001 }), { code: 'invalid_params' })
+  } finally { await worker.deactivate() }
   const restarted = await createFixture({ storage: host.data().storage })
   try {
     assert.equal(restarted.runtime.floatingHttp.listening, false)
-    assert.deepEqual(floatingPrefs(await restarted.worker.request('window.getState')), {
-      mode: 'wide', topmost: false, compactBounds, wideBounds
-    })
-  } finally {
-    await restarted.worker.deactivate()
-  }
+    assert.deepEqual(floatingPrefs(await restarted.worker.request('window.getState')), { topmost: false, compactBounds })
+  } finally { await restarted.worker.deactivate() }
 })
 
 const browserHeaders = { 'Sec-Fetch-Site': 'same-origin' }
@@ -750,7 +758,7 @@ test('all worker RPCs and events work when the Orca panel mirror throws', async 
     for (const name of [
       'dispatch.get', 'dispatch.config.get', 'dispatch.config.save', 'dispatch.openSession', 'routes.export',
       'routes.import', 'analysis.preparePrompt', 'analysis.loadRoutesFile', 'kernel.getModels', 'kernel.refreshModels',
-      'guard.getState', 'session.sendCompact', 'dispatch.refresh', 'window.getState', 'window.setTopmost', 'window.setMode'
+      'guard.getState', 'session.sendCompact', 'dispatch.refresh', 'window.getState', 'window.setTopmost', 'window.minimize', 'window.close', 'window.move'
     ]) assert.ok(bridge.rpc.has(name), name)
     const signal = new AbortController().signal
     const result = await bridge.rpc.invoke('dispatch.get', {}, signal)
@@ -2514,16 +2522,16 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   }
 })
 
-test('panel UI exposes v0.3.7 runtime injection scope switcher, dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
+test('panel UI exposes v0.3.8 runtime injection scope switcher, dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
   const root = process.cwd()
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')) as { version?: string }
   const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
   const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
   const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
 
-  assert.equal(manifest.version, '0.3.7')
-  assert.ok(html.includes('v0.3.7'))
-  assert.ok(html.includes('aria-label="omtc v0.3.7"'))
+  assert.equal(manifest.version, '0.3.8')
+  assert.ok(html.includes('v0.3.8'))
+  assert.ok(html.includes('aria-label="omtc v0.3.8"'))
   for (const staleVer of ['0.3.5', '0.3.4', '0.3.3', '0.3.2']) {
     assert.equal(html.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel.html`)
     assert.equal(js.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel-ui.js`)
@@ -2532,7 +2540,8 @@ test('panel UI exposes v0.3.7 runtime injection scope switcher, dual prompt boxe
   for (const id of [
     'float-window-controls',
     'btn-float-topmost',
-    'btn-float-mode',
+    'btn-float-minimize',
+    'btn-float-close',
     'float-sync-status',
     'injection-scope-row',
     'injection-scope-badge',
@@ -2680,69 +2689,31 @@ test('panel-ui.js default prompt constants and injectionScope normalizer stay sy
   assert.deepEqual(structuredClone(extracted.DEFAULT_PROMPTS), defaultPrompts)
 })
 
-test('floating window frontend UI contract aligns HTML controls, panel-ui.js RPC/SSE sync, /shim.js forwarding, and responsive CSS', () => {
-  const root = process.cwd()
-  const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
-  const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
-  const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
-  const floatingTs = readFileSync(join(root, 'src/floating-window.ts'), 'utf8')
-
-  for (const snippet of [
-    'id="float-window-controls"',
-    'role="group" aria-label="悬浮窗控制"',
-    'id="btn-float-topmost"',
-    'id="btn-float-mode"',
-    'id="float-sync-status"',
-    'aria-live="polite"',
-    '📌 已置顶',
-    '⤢ 宽屏'
-  ]) {
-    assert.ok(html.includes(snippet), `Missing "${snippet}" in src/panel.html`)
+test('floating UI has exactly three icon buttons, drag RPC, SSE, and no size switch', () => {
+  const html = readFileSync(join(process.cwd(), 'src/panel.html'), 'utf8')
+  const js = readFileSync(join(process.cwd(), 'src/panel-ui.js'), 'utf8')
+  const css = readFileSync(join(process.cwd(), 'src/panel.css'), 'utf8')
+  const controls = html.match(/id="float-window-controls"[\s\S]*?<\/div>/)?.[0] ?? ''
+  const buttons = [...controls.matchAll(/<button[^>]*id="([^"]+)"[^>]*>([\s\S]*?)<\/button>/g)]
+  assert.deepEqual(buttons.map(match => match[1]), ['btn-float-minimize', 'btn-float-topmost', 'btn-float-close'])
+  for (const button of buttons) {
+    assert.match(button[2], /<svg/)
+    assert.equal(button[2].replace(/<[^>]+>/g, '').trim(), '')
+    assert.match(button[0], /aria-label=/)
   }
-
-  for (const token of [
-    'window.__OMTC_FLOATING__',
-    "orca.plugin.request('window.getState')",
-    "orca.plugin.request('window.setTopmost'",
-    "orca.plugin.request('window.setMode'",
-    "orca.plugin.on('window.state.changed'",
-    'renderFloatingControls',
-    'refreshFloatingState',
-    'handleToggleFloatingTopmost',
-    'handleToggleFloatingMode',
-    '#float-window-controls',
-    '#btn-float-topmost',
-    '#btn-float-mode',
-    '#float-sync-status',
-    "document.body.classList.toggle('is-wide'",
-    '📌 已开启置顶悬浮',
-    '📍 已取消置顶悬浮',
-    '⤢ 已切换至宽屏大窗',
-    '⤡ 已切回紧凑悬浮卡'
-  ]) {
-    assert.ok(js.includes(token), `Missing "${token}" in src/panel-ui.js`)
+  for (const token of ['window.getState', 'window.setTopmost', 'window.minimize', 'window.close', 'window.move', "orca.plugin.on('window.state.changed'", 'setPointerCapture', 'devicePixelRatio']) {
+    assert.ok(js.includes(token), token)
   }
-
-  // Verify /shim.js in src/floating-window.ts forwards window.state.changed via EventSource + plugin.on
-  assert.ok(floatingTs.includes("source.addEventListener('window.state.changed'"))
-  assert.ok(floatingTs.includes('source.addEventListener(name, receive)'))
-  assert.ok(floatingTs.includes("if (name === 'window.state.changed' && lastState) handler(lastState)"))
-  assert.ok(floatingTs.includes('window.__OMTC_FLOATING__ = true'))
-
-  // Verify compact (440x640) and wide (1020x700) responsive rules + floating control styles
-  for (const rule of [
-    'flex-wrap: wrap;',
-    '.float-window-controls',
-    '.float-ctl-btn',
-    '.float-ctl-btn[aria-pressed="true"]',
-    '.float-sync-dot',
-    '@media (max-width: 480px)',
-    'body.is-wide',
-    '@media (min-width: 760px)',
-    'max-width: 980px;'
-  ]) {
-    assert.ok(css.includes(rule), `Missing "${rule}" in src/panel.css`)
+  for (const source of [html, js, css, CONTROLLER_SCRIPT]) {
+    assert.doesNotMatch(source, /setMode|wideBounds|is-wide|1020|btn-float-mode/)
   }
+  for (const token of ['WS_EX_TOOLWINDOW', 'WS_EX_APPWINDOW', 'WS_CAPTION', 'WS_THICKFRAME', 'StyleFloating', '0x37']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
+  assert.match(css, /\.float-ctl-btn\[aria-pressed="true"\]/)
+  assert.match(css, /cursor: move/)
+  const floating = readFileSync(join(process.cwd(), 'src/floating-window.ts'), 'utf8')
+  assert.ok(floating.includes("source.addEventListener('window.state.changed'"))
+  assert.ok(floating.includes('source.addEventListener(name, receive)'))
+  assert.ok(floating.includes("if (name === 'window.state.changed' && lastState) handler(lastState)"))
 })
 
 test('leaves the host Codex config byte-for-byte unchanged across worker tests', () => {

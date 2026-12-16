@@ -123,7 +123,7 @@ const state = {
   pendingAgentRoutes: null,
   lastRoutesNoticeSig: '',
   lastRoutesNoticeAt: 0,
-  floating: { connected: false, topmost: true, mode: 'compact' },
+  floating: { connected: false, topmost: true },
   floatingBusy: false
 }
 
@@ -1509,31 +1509,28 @@ function renderFloatingControls() {
   const wrap = $('#float-window-controls')
   if (!window.__OMTC_FLOATING__) {
     wrap?.classList.add('hidden')
-    document.body.classList.remove('is-wide')
     return
   }
   if (!wrap) return
   wrap.classList.remove('hidden')
+  document.body.classList.add('is-floating')
 
   const topmost = state.floating.topmost !== false
-  const isWide = state.floating.mode === 'wide'
   const connected = Boolean(state.floating.connected)
   const busy = Boolean(state.floatingBusy)
 
   const topBtn = $('#btn-float-topmost')
   if (topBtn) {
     topBtn.setAttribute('aria-pressed', String(topmost))
-    topBtn.textContent = topmost ? '📌 已置顶' : '📍 未置顶'
+    topBtn.title = topmost ? '取消置顶' : '置顶悬浮窗'
+    topBtn.setAttribute('aria-label', topBtn.title)
     topBtn.disabled = busy
     topBtn.classList.toggle('is-busy', busy)
   }
 
-  const modeBtn = $('#btn-float-mode')
-  if (modeBtn) {
-    modeBtn.setAttribute('aria-pressed', String(isWide))
-    modeBtn.textContent = isWide ? '⤡ 紧凑' : '⤢ 宽屏'
-    modeBtn.disabled = busy
-    modeBtn.classList.toggle('is-busy', busy)
+  for (const id of ['btn-float-minimize', 'btn-float-close']) {
+    const button = document.getElementById(id)
+    if (button) button.disabled = busy
   }
 
   const dot = $('#float-sync-status')
@@ -1543,8 +1540,6 @@ function renderFloatingControls() {
     dot.classList.toggle('is-disconnected', !connected)
     dot.title = connected ? '独立悬浮窗实时连接已建立' : '独立悬浮窗实时连接重连中…'
   }
-
-  document.body.classList.toggle('is-wide', isWide)
 }
 
 function applyFloatingState(snapshot) {
@@ -1553,8 +1548,7 @@ function applyFloatingState(snapshot) {
     ...state.floating,
     ...snapshot,
     connected: Boolean(snapshot.connected),
-    topmost: snapshot.topmost !== false,
-    mode: snapshot.mode === 'wide' ? 'wide' : 'compact'
+    topmost: snapshot.topmost !== false
   }
   renderFloatingControls()
 }
@@ -1587,20 +1581,55 @@ async function handleToggleFloatingTopmost() {
   }
 }
 
-async function handleToggleFloatingMode() {
+async function handleFloatingAction(method) {
   if (!window.__OMTC_FLOATING__ || state.floatingBusy) return
-  const nextMode = state.floating.mode === 'wide' ? 'compact' : 'wide'
   state.floatingBusy = true
   renderFloatingControls()
   try {
-    const snapshot = await orca.plugin.request('window.setMode', { mode: nextMode })
+    const snapshot = await orca.plugin.request(method)
     applyFloatingState(snapshot)
-    showToast(state.floating.mode === 'wide' ? '⤢ 已切换至宽屏大窗' : '⤡ 已切回紧凑悬浮卡', 'ok')
   } catch (err) {
-    showToast(`切换窗口尺寸失败: ${err?.message || err}`, 'err')
+    showToast(`窗口操作失败: ${err?.message || err}`, 'err')
   } finally {
     state.floatingBusy = false
     renderFloatingControls()
+  }
+}
+
+function bindFloatingDrag() {
+  const bar = $('.topbar-row')
+  if (!bar || !window.__OMTC_FLOATING__) return
+  let drag
+  let pending
+  let sending = false
+  async function flush() {
+    if (sending) return
+    sending = true
+    try {
+      while (pending) {
+        const position = pending
+        pending = undefined
+        applyFloatingState(await orca.plugin.request('window.move', position))
+      }
+    } catch (err) {
+      pending = undefined
+      showToast(`移动窗口失败: ${err?.message || err}`, 'err')
+    } finally { sending = false }
+  }
+  bar.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || event.target.closest('button, input, select, a') || !state.floating.compactBounds) return
+    drag = { id: event.pointerId, screenX: event.screenX, screenY: event.screenY, ...state.floating.compactBounds }
+    bar.setPointerCapture(event.pointerId)
+    event.preventDefault()
+  })
+  bar.addEventListener('pointermove', event => {
+    if (!drag || drag.id !== event.pointerId) return
+    const scale = window.devicePixelRatio || 1
+    pending = { x: Math.round(drag.x + (event.screenX - drag.screenX) * scale), y: Math.round(drag.y + (event.screenY - drag.screenY) * scale) }
+    void flush()
+  })
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    bar.addEventListener(name, () => { drag = undefined })
   }
 }
 
@@ -1909,9 +1938,13 @@ function bindEvents() {
     void handleToggleFloatingTopmost()
   })
 
-  $('#btn-float-mode')?.addEventListener('click', () => {
-    void handleToggleFloatingMode()
+  $('#btn-float-minimize')?.addEventListener('click', () => {
+    void handleFloatingAction('window.minimize')
   })
+  $('#btn-float-close')?.addEventListener('click', () => {
+    void handleFloatingAction('window.close')
+  })
+  bindFloatingDrag()
 
   // Search & filters
   $('#filter-search').addEventListener('input', (e) => {

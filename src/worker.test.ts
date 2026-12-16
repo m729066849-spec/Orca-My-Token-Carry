@@ -1,4 +1,5 @@
 ﻿import { readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { get as httpGet } from 'node:http'
@@ -57,7 +58,7 @@ import {
 import { defaultCodexConfigPath, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { CLAUDE_COMPACT_INSTRUCTION, planCompact } from './compact-channel'
 import {
-  createPanelBridge, floatingPrefs, initialFloatingState, within,
+  CONTROLLER_SCRIPT, createFloatingWindowController, createPanelBridge, floatingPrefs, initialFloatingState, within,
   type FloatingBounds, type FloatingControllerEvent, type FloatingWindowController, type FloatingWindowSnapshot
 } from './floating-window'
 import { readSessionLinks, type SessionLink } from './session-links'
@@ -449,6 +450,51 @@ test('status bar toggles a single floating window and keeps refresh independent'
     await worker.deactivate()
   }
 })
+
+if (process.platform === 'win32') {
+  test('floating PowerShell controller parses, compiles, and exits without opening Edge', async () => {
+    const parse = String.raw`
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+$tokens = $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput([Console]::In.ReadToEnd(), [ref]$tokens, [ref]$errors)
+if ($errors.Length -ne 0) { throw ($errors.Message -join ', ') }
+$calls = $ast.FindAll({ param($node)
+  $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+  $node.Static -and $node.Expression.Extent.Text -eq '[OmtcWindow]' -and $node.Member.Value -eq 'StartEdge'
+}, $true)
+if ($calls.Count -ne 1 -or $calls[0].Arguments.Count -ne 3 -or
+    $calls[0].Arguments[0].Extent.Text -ne '$script:edgeJob') { throw 'StartEdge must receive the Edge job handle' }
+`
+    const parsed = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+      Buffer.from(parse, 'utf16le').toString('base64')
+    ], { input: CONTROLLER_SCRIPT, encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+    assert.equal(parsed.status, 0, parsed.error?.message ?? parsed.stderr)
+
+    const directory = await mkdtemp(join(tmpdir(), 'omtc-floating-ready-'))
+    const profileDir = join(directory, 'profile')
+    const pidFile = `${profileDir}.pid.json`
+    const controller = createFloatingWindowController({
+      title: 'omtc-floating-ready-test', profileDir,
+      getLaunchUrl() { throw new Error('This test must never open an Edge window') }
+    })
+    try {
+      let pid: number
+      try {
+        assert.deepEqual(await controller.getState(), { ...initialFloatingState(), connected: true })
+        pid = JSON.parse(await readFile(pidFile, 'utf8')).psPid
+        assert.ok(Number.isInteger(pid) && pid > 0)
+        assert.equal(process.kill(pid, 0), true)
+      } finally {
+        await controller.dispose()
+      }
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+      await assert.rejects(readFile(pidFile), { code: 'ENOENT' })
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+}
 
 test('floating window persists topmost and both bounds and restores them on hydrate', async () => {
   const fake = fakeFloatingController()

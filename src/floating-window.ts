@@ -3,7 +3,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { access, readFile, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import type { JsonValue, PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca/host'
@@ -453,7 +453,7 @@ export function createFloatingHttpServer(options: {
   }
 }
 
-const CONTROLLER_SCRIPT = String.raw`
+export const CONTROLLER_SCRIPT = String.raw`
 param([string]$ProfileDir)
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
@@ -581,6 +581,7 @@ public static class OmtcWindow {
     IntPtr job = CreateJobObject(IntPtr.Zero, IntPtr.Zero);
     if (job == IntPtr.Zero) throw new Win32Exception();
     var info = new JobInfo();
+    // Allow Edge's nested sandbox jobs to stay in this process tree.
     info.Limits.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     if (SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(JobInfo)))) return job;
     var error = new Win32Exception();
@@ -679,6 +680,13 @@ function Resize-Window([IntPtr]$window, $bounds) {
 function Set-WindowTopmost([IntPtr]$window, [bool]$value) {
   $order = if ($value) { [IntPtr](-1) } else { [IntPtr](-2) }
   if (-not [OmtcWindow]::SetWindowPos($window, $order, 0, 0, 0, 0, 0x13)) { throw 'window_topmost_failed' }
+  # A background window can retain its previous z-order despite a successful call.
+  if ((([OmtcWindow]::GetWindowLong($window, -20) -band 8) -ne 0) -ne $value -and
+      [OmtcWindow]::IsWindowVisible($window)) {
+    [OmtcWindow]::Activate($window)
+    if (-not [OmtcWindow]::SetWindowPos($window, $order, 0, 0, 0, 0, 0x13) -or
+        (([OmtcWindow]::GetWindowLong($window, -20) -band 8) -ne 0) -ne $value) { throw 'window_topmost_failed' }
+  }
 }
 
 function Close-EdgeJob {
@@ -698,7 +706,7 @@ function Launch-Window([string]$url) {
     '--disable-background-mode', '--disable-features=msEdgeStartupBoost'
   )
   try {
-    [OmtcWindow]::StartEdge($script:edgePath, ($arguments -join ' '))
+    [OmtcWindow]::StartEdge($script:edgeJob, $script:edgePath, ($arguments -join ' '))
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
       $window = Get-LiveWindow
@@ -708,6 +716,7 @@ function Launch-Window([string]$url) {
     if ($window -eq [IntPtr]::Zero) { throw 'window_launch_timeout' }
     Resize-Window $window $bounds
     $script:pendingResize = $false
+    [OmtcWindow]::Activate($window)
     Set-WindowTopmost $window $script:prefs.topmost
     if ($script:prefs.topmost) {
       Start-Sleep -Milliseconds 350
@@ -730,8 +739,8 @@ function Show-Floating([IntPtr]$window, [string]$url) {
     $script:pendingResize = $false
     Save-Bounds $window
   }
-  if ($script:prefs.topmost) { Set-WindowTopmost $window $true }
   [OmtcWindow]::Activate($window)
+  Set-WindowTopmost $window $script:prefs.topmost
 }
 
 function Hide-Floating([IntPtr]$window) {
@@ -831,7 +840,7 @@ try {
 `
 
 const PROFILE_DIR = join(tmpdir(), 'omtc-floating-edge-profile')
-const CONTROLLER_PATH = join(tmpdir(), `omtc-floating-${createHash('sha256').update(CONTROLLER_SCRIPT).digest('hex').slice(0, 16)}.ps1`)
+const CONTROLLER_FILENAME = `omtc-floating-${createHash('sha256').update(CONTROLLER_SCRIPT).digest('hex').slice(0, 16)}.ps1`
 
 export async function within<T>(promise: Promise<T>, timeoutMs: number, onTimeout: () => T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -857,9 +866,9 @@ async function edgeBinary(): Promise<string> {
 
 type ControllerReply = { id: number; state?: FloatingWindowSnapshot; error?: string }
 
-function connectController() {
+function connectController(controllerPath: string, profileDir: string) {
   const child: ChildProcessWithoutNullStreams = spawn('powershell.exe', [
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', CONTROLLER_PATH, '-ProfileDir', PROFILE_DIR
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', controllerPath, '-ProfileDir', profileDir
   ], { windowsHide: true })
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
   let sequence = 0
@@ -919,19 +928,24 @@ function connectController() {
     },
     async dispose(): Promise<void> {
       try {
-        write({ cmd: 'destroy' })
-        write({ cmd: 'quit' })
-        child.stdin.end()
+        if (child.stdin.writable) {
+          write({ cmd: 'destroy' })
+          write({ cmd: 'quit' })
+          child.stdin.end()
+        }
         await within(exited, 1000, kill)
       } finally {
         kill()
+        await exited
       }
     },
     kill
   }
 }
 
-export function createFloatingWindowController(options: { getLaunchUrl(): string; title: string }): FloatingWindowController {
+export function createFloatingWindowController(options: { getLaunchUrl(): string; title: string; profileDir?: string }): FloatingWindowController {
+  const profileDir = options.profileDir ?? PROFILE_DIR
+  const controllerPath = join(dirname(profileDir), CONTROLLER_FILENAME)
   let state = initialFloatingState()
   let connection: ReturnType<typeof connectController> | undefined
   let disposed: Promise<void> | undefined
@@ -955,11 +969,11 @@ export function createFloatingWindowController(options: { getLaunchUrl(): string
     if (connection) return connection
     if (process.platform !== 'win32') throw rpcError('unsupported_platform')
     const edgePath = await edgeBinary()
-    await writeFile(CONTROLLER_PATH, CONTROLLER_SCRIPT, { flag: 'wx' }).catch(async error => {
-      if (error.code !== 'EEXIST' || await readFile(CONTROLLER_PATH, 'utf8') !== CONTROLLER_SCRIPT) throw error
+    await writeFile(controllerPath, CONTROLLER_SCRIPT, { flag: 'wx' }).catch(async error => {
+      if (error.code !== 'EEXIST' || await readFile(controllerPath, 'utf8') !== CONTROLLER_SCRIPT) throw error
     })
     if (disposed) throw rpcError('cancelled')
-    const current = connectController()
+    const current = connectController(controllerPath, profileDir)
     connection = current
     void current.exited.then(() => {
       if (connection !== current) return

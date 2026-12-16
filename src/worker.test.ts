@@ -1,11 +1,12 @@
 ﻿import { readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { get as httpGet } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca/host'
@@ -58,7 +59,8 @@ import {
 import { defaultCodexConfigPath, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { CLAUDE_COMPACT_INSTRUCTION, planCompact } from './compact-channel'
 import {
-  CONTROLLER_SCRIPT, createFloatingWindowController, createPanelBridge, floatingPrefs, initialFloatingState, within,
+  CONTROLLER_SCRIPT, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
+  initialFloatingState, resolvePanelAssetDir, within,
   type FloatingBounds, type FloatingControllerEvent, type FloatingWindowController, type FloatingWindowSnapshot
 } from './floating-window'
 import { readSessionLinks, type SessionLink } from './session-links'
@@ -397,7 +399,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.3.6')
+  assert.equal(manifest.version, '0.3.7')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -426,12 +428,12 @@ test('status bar toggles a single floating window and keeps refresh independent'
     await worker.command('dispatch.refresh')
     assert.equal(runtime.floatingHttp.listening, false)
     assert.equal(fake.calls.toggle, 0)
-    assert.match(String(await worker.command('dispatch.toggleFloating')), /已显示/)
-    assert.equal(runtime.floatingHttp.listening, true)
+    assert.equal(await worker.command('dispatch.toggleFloating'), '已提交 omtc 悬浮窗切换')
     const shown = await worker.request('window.getState')
+    assert.equal(runtime.floatingHttp.listening, true)
     assert.equal(shown.visible, true)
     assert.equal(shown.topmost, true)
-    assert.match(String(await worker.command('dispatch.toggleFloating')), /已隐藏/)
+    await worker.command('dispatch.toggleFloating')
     assert.equal((await worker.request('window.getState')).visible, false)
     await worker.command('dispatch.toggleFloating')
     assert.equal((await worker.request('window.getState')).hwnd, shown.hwnd)
@@ -451,7 +453,63 @@ test('status bar toggles a single floating window and keeps refresh independent'
   }
 })
 
+test('floating assets fall back to the installed plugin when the module directory has no panel', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'omtc-floating-assets-'))
+  const previous = process.env.ORCA_USER_DATA_PATH
+  try {
+    const hash = 'a'.repeat(64)
+    const root = join(directory, 'plugins', 'local.token-dispatch-console')
+    const installed = join(root, hash, 'src')
+    await mkdir(installed, { recursive: true })
+    await writeFile(join(root, 'current'), `${hash}\n`)
+    for (const name of ['panel.html', 'panel.css', 'panel-ui.js']) await writeFile(join(installed, name), name)
+    process.env.ORCA_USER_DATA_PATH = directory
+    assert.equal(resolvePanelAssetDir(undefined, join(directory, 'transpiled', 'panel.html')), installed)
+  } finally {
+    if (previous === undefined) delete process.env.ORCA_USER_DATA_PATH
+    else process.env.ORCA_USER_DATA_PATH = previous
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('a five-second cold toggle returns immediately and reports a background failure', async () => {
+  const fake = fakeFloatingController()
+  fake.controller.toggle = async () => {
+    await delay(5000)
+    throw new Error('cold controller failed')
+  }
+  const { worker, host } = await createFixture({ floating: fake.controller })
+  try {
+    const started = performance.now()
+    assert.equal(await worker.command('dispatch.toggleFloating'), '已提交 omtc 悬浮窗切换')
+    const elapsed = performance.now() - started
+    assert.ok(elapsed < 200, `Command response took ${elapsed}ms`)
+    assert.equal(host.callsOf('notifications.show').length, 0)
+    await worker.request('window.getState')
+    assert.ok(worker.logs.some(line => line.includes('dispatch.toggleFloating') && line.includes('cold controller failed')))
+    assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'omtc · 悬浮窗启动失败', body: 'cold controller failed' }])
+    const status = host.callsOf('statusBar.update') as { text: string }[]
+    assert.ok(status.some(item => item.text.includes('正在唤起悬浮窗')))
+    assert.ok(!status.at(-1)?.text.includes('正在唤起悬浮窗'))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 if (process.platform === 'win32') {
+  test('Edge resolves from SystemDrive under the Orca worker environment allowlist', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'omtc-edge-lookup-'))
+    try {
+      const app = join(directory, 'Program Files (x86)', 'Microsoft', 'Edge', 'Application')
+      const binary = join(app, 'msedge.exe')
+      await mkdir(app, { recursive: true })
+      await writeFile(binary, '')
+      assert.equal(await edgeBinary({ SYSTEMDRIVE: directory, LOCALAPPDATA: join(directory, 'local') }), binary)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   test('floating PowerShell controller parses, compiles, and exits without opening Edge', async () => {
     const parse = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -474,11 +532,14 @@ if ($calls.Count -ne 1 -or $calls[0].Arguments.Count -ne 3 -or
     const directory = await mkdtemp(join(tmpdir(), 'omtc-floating-ready-'))
     const profileDir = join(directory, 'profile')
     const pidFile = `${profileDir}.pid.json`
-    const controller = createFloatingWindowController({
+    const diagnostics: string[] = []
+    const createController = () => createFloatingWindowController({
       title: 'omtc-floating-ready-test', profileDir,
-      getLaunchUrl() { throw new Error('This test must never open an Edge window') }
+      getLaunchUrl() { throw new Error('This test must never open an Edge window') },
+      log: line => diagnostics.push(line)
     })
     try {
+      const controller = createController()
       let pid: number
       try {
         assert.deepEqual(await controller.getState(), { ...initialFloatingState(), connected: true })
@@ -490,6 +551,17 @@ if ($calls.Count -ne 1 -or $calls[0].Arguments.Count -ne 3 -or
       }
       assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
       await assert.rejects(readFile(pidFile), { code: 'ENOENT' })
+      const hash = createHash('sha256').update(CONTROLLER_SCRIPT).digest('hex')
+      const dll = join(directory, `omtc-floating-${hash}.dll`)
+      const compiledAt = (await stat(dll)).mtimeMs
+      const restarted = createController()
+      try {
+        assert.deepEqual(await restarted.getState(), { ...initialFloatingState(), connected: true })
+        assert.equal((await stat(dll)).mtimeMs, compiledAt)
+        assert.deepEqual(diagnostics, [])
+      } finally {
+        await restarted.dispose()
+      }
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
@@ -510,8 +582,10 @@ test('floating window persists topmost and both bounds and restores them on hydr
       assert.equal(floatingPrefs(host.data().storage.floatingWindow).topmost, value)
     }
     await worker.command('dispatch.toggleFloating')
+    await worker.request('window.getState')
     fake.move(compactBounds)
     await worker.command('dispatch.toggleFloating')
+    await worker.request('window.getState')
     assert.deepEqual(floatingPrefs(host.data().storage.floatingWindow).compactBounds, compactBounds)
     await worker.command('dispatch.toggleFloating')
     const wide = await worker.request('window.setMode', { mode: 'wide' })
@@ -702,6 +776,7 @@ test('async deactivation closes SSE, the listener and sessions and disposes the 
   let stream: Awaited<ReturnType<typeof readEventStream>> | undefined
   try {
     await worker.command('dispatch.toggleFloating')
+    await worker.request('window.getState')
     const cookie = await floatingCookie(http)
     stream = await readEventStream(http, cookie)
     assert.equal(await stream.next(), 'event: ready\ndata: {}')
@@ -2439,16 +2514,16 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   }
 })
 
-test('panel UI exposes v0.3.6 runtime injection scope switcher, dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
+test('panel UI exposes v0.3.7 runtime injection scope switcher, dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
   const root = process.cwd()
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')) as { version?: string }
   const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
   const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
   const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
 
-  assert.equal(manifest.version, '0.3.6')
-  assert.ok(html.includes('v0.3.6'))
-  assert.ok(html.includes('aria-label="omtc v0.3.6"'))
+  assert.equal(manifest.version, '0.3.7')
+  assert.ok(html.includes('v0.3.7'))
+  assert.ok(html.includes('aria-label="omtc v0.3.7"'))
   for (const staleVer of ['0.3.5', '0.3.4', '0.3.3', '0.3.2']) {
     assert.equal(html.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel.html`)
     assert.equal(js.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel-ui.js`)

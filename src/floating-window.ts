@@ -1,9 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { access, readFile, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import type { JsonValue, PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca/host'
@@ -138,11 +139,40 @@ const LOOPBACK = '127.0.0.1'
 const BODY_LIMIT = 2 * 1024 * 1024
 const SESSION_SECONDS = 86400
 const WINDOW_EVENT = 'window.state.changed'
-const PANEL_PATH = fileURLToPath(new URL('./panel.html', import.meta.url))
 const STATIC_ASSETS = {
-  '/panel.css': { path: fileURLToPath(new URL('./panel.css', import.meta.url)), contentType: 'text/css' },
-  '/panel-ui.js': { path: fileURLToPath(new URL('./panel-ui.js', import.meta.url)), contentType: 'text/javascript' }
+  '/panel.css': 'text/css',
+  '/panel-ui.js': 'text/javascript'
 } as const
+const PANEL_FILES = ['panel.html', 'panel.css', 'panel-ui.js']
+
+export function resolvePanelAssetDir(
+  assetDir?: string,
+  modulePanelPath = fileURLToPath(new URL('./panel.html', import.meta.url))
+): string {
+  const hasAssets = (directory: string) => PANEL_FILES.every(file => existsSync(join(directory, file)))
+  for (const directory of [assetDir, dirname(modulePanelPath)]) {
+    if (directory && hasAssets(directory)) return directory
+  }
+
+  const data = process.env.ORCA_USER_DATA_PATH || (process.env.APPDATA && join(process.env.APPDATA, 'orca'))
+  let installError: unknown
+  if (data && isAbsolute(data)) {
+    const root = join(data, 'plugins', 'local.token-dispatch-console')
+    let hash: string | undefined
+    try {
+      hash = readFileSync(join(root, 'current'), 'utf8').trim()
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') installError = error
+    }
+    if (hash && /^[a-f0-9]{64}$/.test(hash)) {
+      const directory = join(root, hash, 'src')
+      if (hasAssets(directory)) return directory
+    }
+  }
+  const source = join(process.cwd(), 'src')
+  if (hasAssets(source)) return source
+  throw new Error(`omtc panel assets are unavailable (${PANEL_FILES.join(', ')})`, { cause: installError })
+}
 
 const SHIM = `(() => {
   const source = new EventSource('/api/events')
@@ -222,6 +252,8 @@ function sendText(res: ServerResponse, contentType: string, value: string): void
 }
 
 export function createFloatingHttpServer(options: {
+  assetDir?: string
+  log?(message: string): void
   port?: number
   themeClass?: 'dark' | 'light'
   rpc: RpcRegistry
@@ -241,6 +273,7 @@ export function createFloatingHttpServer(options: {
   let starting: Promise<void> | undefined
   let stopping: Promise<void> | undefined
   let unsubscribe: (() => void) | undefined
+  let assetDir: string
 
   function writeEvent(res: ServerResponse, event: string, payload: unknown): void {
     if (res.writableNeedDrain) res.destroy()
@@ -364,7 +397,7 @@ export function createFloatingHttpServer(options: {
       case '/api/events': return subscribeSse(res, sid)
       case '/shim.js': return sendText(res, 'text/javascript', SHIM)
       case '/': {
-        const html = await readFile(PANEL_PATH, 'utf8')
+        const html = await readFile(join(assetDir, 'panel.html'), 'utf8')
         sendText(res, 'text/html', html
           .replace('<html lang="zh-CN">', `<html lang="zh-CN" class="${options.themeClass ?? 'dark'}">`)
           .replace('<title>omtc</title>', `<title>${title}</title>`)
@@ -373,15 +406,15 @@ export function createFloatingHttpServer(options: {
       }
       case '/panel.css':
       case '/panel-ui.js': {
-        const asset = STATIC_ASSETS[target]
-        return sendText(res, asset.contentType, await readFile(asset.path, 'utf8'))
+        return sendText(res, STATIC_ASSETS[target], await readFile(join(assetDir, target.slice(1)), 'utf8'))
       }
       default: return forbidden()
     }
   }
 
   const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
-    void serve(req, res).catch(() => {
+    void serve(req, res).catch(error => {
+      options.log?.(`omtc floating HTTP: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
       if (res.destroyed) return
       if (res.headersSent) res.destroy()
       else sendJson(res, 500, { error: 'internal_error' })
@@ -404,6 +437,7 @@ export function createFloatingHttpServer(options: {
     start(): Promise<void> {
       if (closing || options.signal?.aborted) return Promise.reject(rpcError('cancelled'))
       return starting ??= new Promise<void>((resolve, reject) => {
+        assetDir = resolvePanelAssetDir(options.assetDir)
         function onError(error: Error) { reject(error) }
         server.once('error', onError)
         server.listen(options.port ?? 0, LOOPBACK, () => {
@@ -454,12 +488,12 @@ export function createFloatingHttpServer(options: {
 }
 
 export const CONTROLLER_SCRIPT = String.raw`
-param([string]$ProfileDir)
+param([string]$ProfileDir, [string]$AssemblyCachePath)
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 
-Add-Type -TypeDefinition @'
+$source = @'
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -610,6 +644,23 @@ public static class OmtcWindow {
   }
 }
 '@
+
+try {
+  if (-not [IO.File]::Exists($AssemblyCachePath)) {
+    $staging = Join-Path ([IO.Path]::GetDirectoryName($AssemblyCachePath)) ("omtc-floating-$([guid]::NewGuid()).dll")
+    try {
+      Add-Type -TypeDefinition $source -OutputAssembly $staging
+      try { [IO.File]::Move($staging, $AssemblyCachePath) }
+      catch { if (-not [IO.File]::Exists($AssemblyCachePath)) { throw } }
+    } finally {
+      Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue
+    }
+  }
+  Add-Type -Path $AssemblyCachePath
+} catch {
+  [Console]::Error.WriteLine("omtc controller assembly cache: $($_.Exception.Message)")
+  Add-Type -TypeDefinition $source
+}
 
 if (-not [OmtcWindow]::SetProcessDpiAwarenessContext([IntPtr](-4))) {
   [OmtcWindow]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
@@ -840,7 +891,8 @@ try {
 `
 
 const PROFILE_DIR = join(tmpdir(), 'omtc-floating-edge-profile')
-const CONTROLLER_FILENAME = `omtc-floating-${createHash('sha256').update(CONTROLLER_SCRIPT).digest('hex').slice(0, 16)}.ps1`
+const CONTROLLER_HASH = createHash('sha256').update(CONTROLLER_SCRIPT).digest('hex')
+const CONTROLLER_READY_TIMEOUT_MS = 25_000
 
 export async function within<T>(promise: Promise<T>, timeoutMs: number, onTimeout: () => T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -855,9 +907,13 @@ export async function within<T>(promise: Promise<T>, timeoutMs: number, onTimeou
   }
 }
 
-async function edgeBinary(): Promise<string> {
-  for (const root of [process.env['PROGRAMFILES(X86)'], process.env.PROGRAMFILES, process.env.LOCALAPPDATA]) {
-    if (!root) continue
+export async function edgeBinary(env = process.env): Promise<string> {
+  // Orca forwards SystemDrive but filters both ProgramFiles variables from its worker environment.
+  const systemRoot = env.SYSTEMDRIVE ? `${env.SYSTEMDRIVE}${sep}` : undefined
+  const roots = [env['PROGRAMFILES(X86)'], env.PROGRAMFILES, env.LOCALAPPDATA]
+  if (systemRoot) roots.push(join(systemRoot, 'Program Files (x86)'), join(systemRoot, 'Program Files'))
+  for (const root of new Set(roots)) {
+    if (!root || !isAbsolute(root)) continue
     const candidate = join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe')
     if (await access(candidate).then(() => true, () => false)) return candidate
   }
@@ -866,26 +922,29 @@ async function edgeBinary(): Promise<string> {
 
 type ControllerReply = { id: number; state?: FloatingWindowSnapshot; error?: string }
 
-function connectController(controllerPath: string, profileDir: string) {
+function connectController(controllerPath: string, profileDir: string, assemblyCachePath: string, log?: (message: string) => void) {
   const child: ChildProcessWithoutNullStreams = spawn('powershell.exe', [
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', controllerPath, '-ProfileDir', profileDir
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', controllerPath, '-ProfileDir', profileDir,
+    '-AssemblyCachePath', assemblyCachePath
   ], { windowsHide: true })
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+  const diagnostics = createInterface({ input: child.stderr, crlfDelay: Infinity })
   let sequence = 0
   let readySignal: ((ready: boolean) => void) | undefined
   const ready = new Promise<boolean>(resolve => { readySignal = resolve })
   const pending = new Map<number, (reply: ControllerReply | undefined) => void>()
   function kill() { child.kill('SIGKILL') }
   process.once('exit', kill)
-  child.on('error', () => {})
-  child.stderr.resume()
-  child.stdin.on('error', () => {})
+  child.on('error', error => log?.(`omtc PowerShell launch: ${error.message}`))
+  diagnostics.on('line', line => { if (line.trim()) log?.(`omtc PowerShell: ${line.slice(0, 2048)}`) })
+  child.stdin.on('error', error => log?.(`omtc PowerShell stdin: ${error.message}`))
 
   const exited = new Promise<void>(resolve => {
     child.once('close', resolve)
   }).finally(() => {
     process.removeListener('exit', kill)
     lines.close()
+    diagnostics.close()
     readySignal?.(false)
     for (const resolve of pending.values()) resolve(undefined)
   })
@@ -911,7 +970,7 @@ function connectController(controllerPath: string, profileDir: string) {
   return {
     exited,
     async ready(): Promise<void> {
-      if (!await within(ready, 5000, unavailable)) unavailable()
+      if (!await within(ready, CONTROLLER_READY_TIMEOUT_MS, unavailable)) unavailable()
     },
     async request(cmd: string, params?: object): Promise<FloatingWindowSnapshot> {
       const id = ++sequence
@@ -943,9 +1002,15 @@ function connectController(controllerPath: string, profileDir: string) {
   }
 }
 
-export function createFloatingWindowController(options: { getLaunchUrl(): string; title: string; profileDir?: string }): FloatingWindowController {
+export function createFloatingWindowController(options: {
+  getLaunchUrl(): string
+  title: string
+  profileDir?: string
+  log?(message: string): void
+}): FloatingWindowController {
   const profileDir = options.profileDir ?? PROFILE_DIR
-  const controllerPath = join(dirname(profileDir), CONTROLLER_FILENAME)
+  const controllerBase = join(dirname(profileDir), `omtc-floating-${CONTROLLER_HASH}`)
+  const controllerPath = `${controllerBase}.ps1`
   let state = initialFloatingState()
   let connection: ReturnType<typeof connectController> | undefined
   let disposed: Promise<void> | undefined
@@ -973,7 +1038,7 @@ export function createFloatingWindowController(options: { getLaunchUrl(): string
       if (error.code !== 'EEXIST' || await readFile(controllerPath, 'utf8') !== CONTROLLER_SCRIPT) throw error
     })
     if (disposed) throw rpcError('cancelled')
-    const current = connectController(controllerPath, profileDir)
+    const current = connectController(controllerPath, profileDir, `${controllerBase}.dll`, options.log)
     connection = current
     void current.exited.then(() => {
       if (connection !== current) return

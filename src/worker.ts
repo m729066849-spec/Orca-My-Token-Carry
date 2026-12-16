@@ -341,13 +341,20 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const signal = controller.signal
   const bridge = deps.panelBridge ?? createPanelBridge(orca)
   let windowState = initialFloatingState()
+  let floatingTogglesPending = 0
+  let floatingProgressTimer: ReturnType<typeof setTimeout> | undefined
+  let floatingProgressVisible = false
   const floatingHttp = createFloatingHttpServer({
-    ...bridge, port: deps.floatingHttpPort, signal, getWindowState: () => windowState
+    ...bridge, port: deps.floatingHttpPort, signal, getWindowState: () => windowState, log: message => orca.log(message)
   })
   const floating = deps.floating ?? createFloatingWindowController({
-    getLaunchUrl: () => floatingHttp.launchUrl, title: floatingHttp.title
+    getLaunchUrl: () => floatingHttp.launchUrl, title: floatingHttp.title, log: message => orca.log(message)
   })
   let windowActions = Promise.resolve()
+
+  function logError(action: string, error: unknown): void {
+    orca.log(`omtc ${action}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
+  }
 
   function updateWindowState(next: FloatingWindowSnapshot) {
     if (signal.aborted || JSON.stringify(windowState) === JSON.stringify(next)) return
@@ -372,7 +379,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const next = await action()
       signal.throwIfAborted()
       updateWindowState(next)
-      if (persist) await orca.storage.set(STORAGE_FLOATING, floatingPrefs(next)).catch(() => {})
+      if (persist) await orca.storage.set(STORAGE_FLOATING, floatingPrefs(next)).catch(error => {
+        if (!signal.aborted) logError('悬浮窗设置保存', error)
+      })
       signal.throwIfAborted()
       return floatingHttp.windowState()
     })
@@ -395,12 +404,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       highest = row
       highestRatio = row.waterlineRatio
     }
-    const status = statusLine(highest, config)
+    const status = floatingProgressVisible
+      ? { text: '⚡ omtc · 正在唤起悬浮窗…', tone: 'neutral' as const }
+      : statusLine(highest, config)
     const tooltip = `单轮红线 ${tokenLabel(config.maxContextTokens)} · 轮次红线 ${config.maxTurnsInterval}轮 · ${config.autoCompactEnabled ? '自动 /compact 开启' : '自动 /compact 关闭'}`
     const key = `${status.text}|${status.tone}|${tooltip}`
     if (key !== statusKey && orca.host.has('statusBar.update')) {
       statusKey = key
-      void orca.host.call('statusBar.update', { id: 'dispatch-guard', ...status, tooltip }).catch(() => {
+      void orca.host.call('statusBar.update', { id: 'dispatch-guard', ...status, tooltip }).catch(error => {
+        if (!signal.aborted) logError('statusBar.update', error)
         if (statusKey === key) statusKey = ''
       })
     }
@@ -940,7 +952,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const nextCatalog = currentCatalog()
       const modelCount = (value: KernelCatalog) => value.agents.reduce((sum, agent) => sum + agent.models.length, 0)
       if (modelCount(nextCatalog) > modelCount(catalog)) pushCatalog(nextCatalog)
-    }).catch(() => {}).finally(() => {
+    }).catch(error => {
+      if (!signal.aborted) logError('dispatch.refresh scan', error)
+    }).finally(() => {
       scanning = false
       hasScanned = true
       scanDone = undefined
@@ -1367,9 +1381,41 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   })
 
   function refresh(): { scanning: boolean } {
-    void refreshHost(true)
+    void refreshHost(true).catch(error => {
+      if (!signal.aborted) logError('dispatch.refresh host', error)
+    })
     startScan()
     return { scanning }
+  }
+
+  async function toggleFloating(): Promise<void> {
+    try {
+      if (++floatingTogglesPending === 1) {
+        floatingProgressTimer = setTimeout(() => {
+          if (signal.aborted) return
+          floatingProgressVisible = true
+          updateStatus()
+        }, windowState.connected && windowState.hwnd ? 800 : 0)
+      }
+      await windowAction(() => floating.toggle())
+    } catch (error) {
+      if (signal.aborted) return
+      logError('dispatch.toggleFloating', error)
+      if (orca.host.has('notifications.show')) {
+        void orca.host.call('notifications.show', {
+          title: 'omtc · 悬浮窗启动失败',
+          body: error instanceof Error ? error.message : String(error)
+        }).catch(error => { if (!signal.aborted) logError('notifications.show', error) })
+      }
+    } finally {
+      if (--floatingTogglesPending === 0) {
+        clearTimeout(floatingProgressTimer)
+        if (floatingProgressVisible) {
+          floatingProgressVisible = false
+          if (!signal.aborted) updateStatus()
+        }
+      }
+    }
   }
 
   bridge.rpc.register('window.getState', () => windowAction(() => floating.getState(), false))
@@ -1383,12 +1429,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   })
   bridge.rpc.register('dispatch.refresh', refresh)
   orca.commands.register('dispatch.refresh', () => {
-    refresh()
+    setImmediate(() => {
+      if (signal.aborted) return
+      try { refresh() } catch (error) { logError('dispatch.refresh', error) }
+    })
     return '正在增量刷新会话内容占用剖析与自动压缩水位'
   })
-  orca.commands.register('dispatch.toggleFloating', async () => {
-    const state = await windowAction(() => floating.toggle())
-    return state.visible ? '已显示 omtc 悬浮窗' : '已隐藏 omtc 悬浮窗'
+  orca.commands.register('dispatch.toggleFloating', () => {
+    void toggleFloating()
+    return '已提交 omtc 悬浮窗切换'
   })
 
   let stopping: Promise<void> | undefined

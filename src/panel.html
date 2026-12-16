@@ -23,6 +23,11 @@
                 <polyline points="21 3 21 9 15 9" />
               </svg>
             </button>
+            <div class="float-window-controls hidden" id="float-window-controls" role="group" aria-label="悬浮窗控制">
+              <button type="button" class="float-ctl-btn" id="btn-float-topmost" aria-pressed="true" title="切换窗口置顶悬浮">📌 已置顶</button>
+              <button type="button" class="float-ctl-btn" id="btn-float-mode" aria-pressed="false" title="切换紧凑悬浮卡 (440×640) 与宽屏大窗 (1020×700)">⤢ 宽屏</button>
+              <span class="float-sync-dot" id="float-sync-status" aria-live="polite" title="独立悬浮窗实时连接状态">●</span>
+            </div>
           </div>
         </div>
         <nav class="tabbar" role="tablist" aria-label="omtc 视图">

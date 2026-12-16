@@ -2402,12 +2402,17 @@ test('panel UI exposes v0.3.6 runtime injection scope switcher, dual prompt boxe
 
   assert.equal(manifest.version, '0.3.6')
   assert.ok(html.includes('v0.3.6'))
-  for (const staleVer of ['0.3.4', '0.3.3', '0.3.2']) {
+  assert.ok(html.includes('aria-label="omtc v0.3.6"'))
+  for (const staleVer of ['0.3.5', '0.3.4', '0.3.3', '0.3.2']) {
     assert.equal(html.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel.html`)
     assert.equal(js.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel-ui.js`)
   }
 
   for (const id of [
+    'float-window-controls',
+    'btn-float-topmost',
+    'btn-float-mode',
+    'float-sync-status',
     'injection-scope-row',
     'injection-scope-badge',
     'injection-scope-hint',
@@ -2552,6 +2557,71 @@ test('panel-ui.js default prompt constants and injectionScope normalizer stay sy
   assert.equal(extracted.DEFAULT_RELAY_PROMPT, defaultRelayPromptText)
   assert.equal(extracted.DEFAULT_WORKER_FENCE_PROMPT, defaultWorkerFencePromptText)
   assert.deepEqual(structuredClone(extracted.DEFAULT_PROMPTS), defaultPrompts)
+})
+
+test('floating window frontend UI contract aligns HTML controls, panel-ui.js RPC/SSE sync, /shim.js forwarding, and responsive CSS', () => {
+  const root = process.cwd()
+  const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
+  const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
+  const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
+  const floatingTs = readFileSync(join(root, 'src/floating-window.ts'), 'utf8')
+
+  for (const snippet of [
+    'id="float-window-controls"',
+    'role="group" aria-label="悬浮窗控制"',
+    'id="btn-float-topmost"',
+    'id="btn-float-mode"',
+    'id="float-sync-status"',
+    'aria-live="polite"',
+    '📌 已置顶',
+    '⤢ 宽屏'
+  ]) {
+    assert.ok(html.includes(snippet), `Missing "${snippet}" in src/panel.html`)
+  }
+
+  for (const token of [
+    'window.__OMTC_FLOATING__',
+    "orca.plugin.request('window.getState')",
+    "orca.plugin.request('window.setTopmost'",
+    "orca.plugin.request('window.setMode'",
+    "orca.plugin.on('window.state.changed'",
+    'renderFloatingControls',
+    'refreshFloatingState',
+    'handleToggleFloatingTopmost',
+    'handleToggleFloatingMode',
+    '#float-window-controls',
+    '#btn-float-topmost',
+    '#btn-float-mode',
+    '#float-sync-status',
+    "document.body.classList.toggle('is-wide'",
+    '📌 已开启置顶悬浮',
+    '📍 已取消置顶悬浮',
+    '⤢ 已切换至宽屏大窗',
+    '⤡ 已切回紧凑悬浮卡'
+  ]) {
+    assert.ok(js.includes(token), `Missing "${token}" in src/panel-ui.js`)
+  }
+
+  // Verify /shim.js in src/floating-window.ts forwards window.state.changed via EventSource + plugin.on
+  assert.ok(floatingTs.includes("source.addEventListener('window.state.changed'"))
+  assert.ok(floatingTs.includes('source.addEventListener(name, receive)'))
+  assert.ok(floatingTs.includes("if (name === 'window.state.changed' && lastState) handler(lastState)"))
+  assert.ok(floatingTs.includes('window.__OMTC_FLOATING__ = true'))
+
+  // Verify compact (440x640) and wide (1020x700) responsive rules + floating control styles
+  for (const rule of [
+    'flex-wrap: wrap;',
+    '.float-window-controls',
+    '.float-ctl-btn',
+    '.float-ctl-btn[aria-pressed="true"]',
+    '.float-sync-dot',
+    '@media (max-width: 480px)',
+    'body.is-wide',
+    '@media (min-width: 760px)',
+    'max-width: 980px;'
+  ]) {
+    assert.ok(css.includes(rule), `Missing "${rule}" in src/panel.css`)
+  }
 })
 
 test('leaves the host Codex config byte-for-byte unchanged across worker tests', () => {

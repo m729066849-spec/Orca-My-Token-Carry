@@ -110,9 +110,11 @@ html, body {
 
 .topbar-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  row-gap: 6px;
 }
 
 .brand {
@@ -177,9 +179,97 @@ html, body {
 
 .topbar-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.float-window-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   flex: 0 0 auto;
+}
+
+.float-ctl-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--muted-fg);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 560;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.float-ctl-btn:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--input-border);
+  color: var(--fg);
+}
+
+.float-ctl-btn:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+.float-ctl-btn[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--tone-accent-bg);
+  color: var(--primary);
+}
+
+.float-ctl-btn[aria-pressed="true"]:hover:not(:disabled) {
+  border-color: var(--primary);
+  filter: brightness(1.06);
+}
+
+html.light .float-ctl-btn[aria-pressed="true"] {
+  border-color: rgba(79, 70, 229, 0.45);
+  color: var(--primary);
+}
+
+.float-ctl-btn:disabled,
+.float-ctl-btn.is-busy {
+  opacity: 0.58;
+  cursor: wait;
+  pointer-events: none;
+}
+
+.float-sync-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  font-size: 9px;
+  line-height: 1;
+  color: var(--muted-fg);
+  flex: 0 0 auto;
+  transition: color 0.2s ease, opacity 0.2s ease;
+}
+
+.float-sync-dot.is-connected {
+  color: var(--tone-ok);
+}
+
+.float-sync-dot.is-disconnected {
+  color: var(--muted-fg);
+  opacity: 0.72;
 }
 
 .icon-btn {
@@ -2231,4 +2321,128 @@ html.light .rule-card.has-unmatched {
   margin-top: 10px;
   padding-top: 9px;
   border-top: 1px solid var(--border);
+}
+
+/* Floating Window Dual-Form Responsive Layout (440x640 Compact & 1020x700 Wide) */
+@media (max-width: 480px) {
+  .topbar {
+    padding: 9px 10px 7px;
+  }
+
+  .topbar-row {
+    gap: 6px;
+    row-gap: 6px;
+  }
+
+  .topbar-actions {
+    gap: 4px;
+  }
+
+  .float-ctl-btn {
+    padding: 0 6px;
+    font-size: 10px;
+  }
+
+  .tab-btn {
+    font-size: 11px;
+    padding: 6px 3px;
+  }
+
+  .main-scroll {
+    padding: 9px 10px 22px;
+  }
+
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .filter-selects {
+    gap: 4px;
+  }
+}
+
+body.is-wide .topbar {
+  padding: 11px 18px 9px;
+}
+
+body.is-wide .topbar > .topbar-row,
+body.is-wide .topbar > .tabbar {
+  max-width: 980px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+body.is-wide .main-scroll {
+  padding: 12px 18px 28px;
+}
+
+body.is-wide .main-scroll > .tab-panel {
+  max-width: 980px;
+  margin: 0 auto;
+  width: 100%;
+  gap: 12px;
+}
+
+body.is-wide .kpi-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+body.is-wide .occ-legend {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px 12px;
+}
+
+body.is-wide .rule-selectors {
+  grid-template-columns: minmax(120px, 0.9fr) minmax(240px, 1.7fr) minmax(110px, 0.8fr);
+  gap: 8px;
+}
+
+body.is-wide .breakdown-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (min-width: 760px) {
+  .topbar {
+    padding: 11px 18px 9px;
+  }
+
+  .topbar > .topbar-row,
+  .topbar > .tabbar {
+    max-width: 980px;
+    margin: 0 auto;
+    width: 100%;
+  }
+
+  .main-scroll {
+    padding: 12px 18px 28px;
+  }
+
+  .main-scroll > .tab-panel {
+    max-width: 980px;
+    margin: 0 auto;
+    width: 100%;
+    gap: 12px;
+  }
+
+  .kpi-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .occ-legend {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px 12px;
+  }
+
+  .rule-selectors {
+    grid-template-columns: minmax(120px, 0.9fr) minmax(240px, 1.7fr) minmax(110px, 0.8fr);
+    gap: 8px;
+  }
+
+  .breakdown-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
 }

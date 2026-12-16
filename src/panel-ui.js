@@ -122,7 +122,9 @@ const state = {
   analysisResult: null,
   pendingAgentRoutes: null,
   lastRoutesNoticeSig: '',
-  lastRoutesNoticeAt: 0
+  lastRoutesNoticeAt: 0,
+  floating: { connected: false, topmost: true, mode: 'compact' },
+  floatingBusy: false
 }
 
 let toastTimer = null
@@ -1503,6 +1505,105 @@ async function handleOpenSession(key) {
   }
 }
 
+function renderFloatingControls() {
+  const wrap = $('#float-window-controls')
+  if (!window.__OMTC_FLOATING__) {
+    wrap?.classList.add('hidden')
+    document.body.classList.remove('is-wide')
+    return
+  }
+  if (!wrap) return
+  wrap.classList.remove('hidden')
+
+  const topmost = state.floating.topmost !== false
+  const isWide = state.floating.mode === 'wide'
+  const connected = Boolean(state.floating.connected)
+  const busy = Boolean(state.floatingBusy)
+
+  const topBtn = $('#btn-float-topmost')
+  if (topBtn) {
+    topBtn.setAttribute('aria-pressed', String(topmost))
+    topBtn.textContent = topmost ? '📌 已置顶' : '📍 未置顶'
+    topBtn.disabled = busy
+    topBtn.classList.toggle('is-busy', busy)
+  }
+
+  const modeBtn = $('#btn-float-mode')
+  if (modeBtn) {
+    modeBtn.setAttribute('aria-pressed', String(isWide))
+    modeBtn.textContent = isWide ? '⤡ 紧凑' : '⤢ 宽屏'
+    modeBtn.disabled = busy
+    modeBtn.classList.toggle('is-busy', busy)
+  }
+
+  const dot = $('#float-sync-status')
+  if (dot) {
+    dot.textContent = connected ? '●' : '◌'
+    dot.classList.toggle('is-connected', connected)
+    dot.classList.toggle('is-disconnected', !connected)
+    dot.title = connected ? '独立悬浮窗实时连接已建立' : '独立悬浮窗实时连接重连中…'
+  }
+
+  document.body.classList.toggle('is-wide', isWide)
+}
+
+function applyFloatingState(snapshot) {
+  if (!window.__OMTC_FLOATING__ || !snapshot || typeof snapshot !== 'object') return
+  state.floating = {
+    ...state.floating,
+    ...snapshot,
+    connected: Boolean(snapshot.connected),
+    topmost: snapshot.topmost !== false,
+    mode: snapshot.mode === 'wide' ? 'wide' : 'compact'
+  }
+  renderFloatingControls()
+}
+
+async function refreshFloatingState() {
+  if (!window.__OMTC_FLOATING__ || !window.orca?.plugin?.request) return
+  renderFloatingControls()
+  try {
+    const snapshot = await orca.plugin.request('window.getState')
+    applyFloatingState(snapshot)
+  } catch {
+    renderFloatingControls()
+  }
+}
+
+async function handleToggleFloatingTopmost() {
+  if (!window.__OMTC_FLOATING__ || state.floatingBusy) return
+  const next = !state.floating.topmost
+  state.floatingBusy = true
+  renderFloatingControls()
+  try {
+    const snapshot = await orca.plugin.request('window.setTopmost', { value: next })
+    applyFloatingState(snapshot)
+    showToast(state.floating.topmost ? '📌 已开启置顶悬浮' : '📍 已取消置顶悬浮', 'ok')
+  } catch (err) {
+    showToast(`切换置顶失败: ${err?.message || err}`, 'err')
+  } finally {
+    state.floatingBusy = false
+    renderFloatingControls()
+  }
+}
+
+async function handleToggleFloatingMode() {
+  if (!window.__OMTC_FLOATING__ || state.floatingBusy) return
+  const nextMode = state.floating.mode === 'wide' ? 'compact' : 'wide'
+  state.floatingBusy = true
+  renderFloatingControls()
+  try {
+    const snapshot = await orca.plugin.request('window.setMode', { mode: nextMode })
+    applyFloatingState(snapshot)
+    showToast(state.floating.mode === 'wide' ? '⤢ 已切换至宽屏大窗' : '⤡ 已切回紧凑悬浮卡', 'ok')
+  } catch (err) {
+    showToast(`切换窗口尺寸失败: ${err?.message || err}`, 'err')
+  } finally {
+    state.floatingBusy = false
+    renderFloatingControls()
+  }
+}
+
 async function handleSendCompact(key) {
   if (!key || state.sendingCompactKey) return
   state.sendingCompactKey = key
@@ -1793,7 +1894,7 @@ function bindEvents() {
     })
   })
 
-  // Top refresh
+  // Top refresh & floating window controls
   $('#btn-refresh').addEventListener('click', async () => {
     try {
       await orca.plugin.request('dispatch.refresh')
@@ -1802,6 +1903,14 @@ function bindEvents() {
     } catch (err) {
       showToast(`刷新失败: ${err?.message || err}`, 'err')
     }
+  })
+
+  $('#btn-float-topmost')?.addEventListener('click', () => {
+    void handleToggleFloatingTopmost()
+  })
+
+  $('#btn-float-mode')?.addEventListener('click', () => {
+    void handleToggleFloatingMode()
   })
 
   // Search & filters
@@ -2341,6 +2450,11 @@ function subscribeWorker() {
     renderKernelStatus()
     refreshRoutingSelectsInPlace()
   })
+  if (window.__OMTC_FLOATING__) {
+    orca.plugin.on('window.state.changed', (snapshot) => {
+      applyFloatingState(snapshot)
+    })
+  }
   orca.on('theme', ({ colorScheme }) => {
     document.documentElement.classList.toggle('light', colorScheme === 'light')
     document.documentElement.classList.toggle('dark', colorScheme === 'dark')
@@ -2351,9 +2465,10 @@ async function boot() {
   initFilterOptions()
   renderPromptBoxes()
   renderInjectionScopeControls()
+  renderFloatingControls()
   bindEvents()
   subscribeWorker()
-  await Promise.all([fetchConfigAndModels(), fetchLedger(), fetchGuard()])
+  await Promise.all([fetchConfigAndModels(), fetchLedger(), fetchGuard(), refreshFloatingState()])
 }
 
 void boot()

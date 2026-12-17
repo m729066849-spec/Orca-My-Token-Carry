@@ -1,0 +1,81 @@
+// Isolated, in-memory HTTP fixture for reproducible floating-card UI checks.
+// Run: node test/guard-ui-server.mjs; open the printed loopback URL at 440x640.
+import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
+import { DEFAULT_COMPACT_RULES_BY_AGENT } from '../src/compact-rules.ts'
+import { defaultPrompts, defaultRoutingRules, defaultStageFenceConfig } from '../src/orchestration.mjs'
+
+const config = {
+  autoCompactEnabled: true, guardShowWaiting: false, syncCodexAutoCompactLimit: true,
+  maxContextTokens: 800000, maxTurnsInterval: 200, compactCommand: '/compact',
+  enablePromptInjection: true, injectionScope: 'bot_only', extraOrchestrationNotes: '', agentRoutesIngestMode: 'auto',
+  routingRules: defaultRoutingRules, stageFenceConfig: defaultStageFenceConfig, prompts: defaultPrompts,
+  compactRulesByAgent: structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT), guardConfigRevision: 1
+}
+const calls = []
+const clients = new Set()
+let revision = 1
+function emit(name, value) {
+  for (const client of clients) client.write(`event: ${name}\ndata: ${JSON.stringify(value)}\n\n`)
+}
+function guard() {
+  return { config, compactRulesByAgent: config.compactRulesByAgent, guardConfigRevision: revision,
+    codexEngineSync: { requested: config.compactRulesByAgent.codex.syncNativeConfig, enabled: true, synced: true, configuredLimit: config.compactRulesByAgent.codex.maxContextTokens,
+      configPath: 'C:/Users/这是一段很长的用户目录名称/包含长路径和中文的隔离布局验证/.codex/config.toml' },
+    onlineSessions: Object.entries(config.compactRulesByAgent).map(([agent, effectiveRule]) => ({
+      key: agent + ':fixture', sessionId: 'fixture', orcaSessionId: agent, agent, title: '真实归属规则水位示例 · ' + agent,
+      workspace: '隔离UI夹具', liveKind: 'chat', liveState: 'working', isActivelyRunning: true, running: true,
+      currentContext: 120000, totalInputTokens: 50000000, turns: 10, toolSteps: 2, effectiveRule, ruleAgent: agent,
+      effectiveGuardEnabled: config.autoCompactEnabled && effectiveRule.enabled, waterlineRatio: 120000 / effectiveRule.maxContextTokens,
+      waterlineTone: 120000 / effectiveRule.maxContextTokens >= 0.75 ? 'warning' : 'success', needsCompact: false,
+      compactStatus: 'waterline_ok', compactCapability: agent === 'codex' ? 'engine_native_auto' : 'auto_supported'
+    })), hiddenIdleCount: 3, waitingCount: 0, compactDailyStat: { day: '2026-12-17', autoOk: 2, manualRemind: 0 }, compactLogs: [], scanning: false }
+}
+function request(name, input) {
+  calls.push({ name, input })
+  if (name === 'dispatch.config.get') return config
+  if (name === 'guard.getState') return guard()
+  if (name === 'dispatch.get') return { sessions: [], totalMatches: 0, page: 0, pageSize: 24, scanning: false, summary: { sessionCount: 3, onlineCount: 3, overThresholdCount: 0, totalTokens: 0, globalOccupancy: [], depthCounts: {} } }
+  if (name === 'kernel.getModels') return { agents: [], syncedAt: Date.now(), source: 'fixture', syncing: false }
+  if (name === 'window.getState') return { connected: true, topmost: true, visible: true, hwnd: 'fixture' }
+  if (name === 'guard.rules.patch' || name === 'guard.rules.reset') {
+    if (input.expectedRevision !== undefined && input.expectedRevision !== revision) throw Object.assign(new Error('revision conflict'), { code: 'revision_conflict' })
+    Object.assign(config.compactRulesByAgent[input.agent], name.endsWith('reset') ? DEFAULT_COMPACT_RULES_BY_AGENT[input.agent] : input.patch)
+    config.guardConfigRevision = ++revision
+    emit('dispatch.config.changed', config)
+    emit('guard.changed', { revision })
+    return { agent: input.agent, rule: config.compactRulesByAgent[input.agent], compactRulesByAgent: config.compactRulesByAgent, guardConfigRevision: revision, mutationId: input.mutationId, codexEngineSync: guard().codexEngineSync }
+  }
+  if (name === 'guard.setEnabled') { config.autoCompactEnabled = input.enabled; return { autoCompactEnabled: input.enabled } }
+  if (name === 'guard.preferences.patch') { config.guardShowWaiting = input.guardShowWaiting; return { guardShowWaiting: config.guardShowWaiting } }
+  if (name === 'dispatch.config.save') { config.compactCommand = input.config.compactCommand; return config }
+  return { ok: true }
+}
+const shim = `window.__OMTC_FLOATING__=true; const events = new EventSource('/events'); const handlers = new Map(); window.orca = {plugin:{async request(name,input){const r=await fetch('/rpc',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name,input})});const v=await r.json();if(v.error)throw Object.assign(new Error(v.error.message),{code:v.error.code});return v.output},on(name,fn){if(!handlers.has(name)){handlers.set(name,new Set());events.addEventListener(name,e=>{for(const h of handlers.get(name))h(JSON.parse(e.data))})}handlers.get(name).add(fn);return{dispose(){handlers.get(name).delete(fn)}}}},on(){}}; window.guardFixture = {async calls(){return (await fetch('/calls')).json()}, emitStorm(){return fetch('/storm',{method:'POST'})}};`
+const server = createServer(async (req, res) => {
+  try {
+    const path = new URL(req.url, 'http://localhost').pathname
+    if (path === '/events') {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }); res.write(': ready\n\n'); clients.add(res); res.on('close', () => clients.delete(res)); return
+    }
+    if (path === '/calls') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(calls)); return }
+    if (path === '/storm') { emit('guard.changed', { revision }); emit('dispatch.config.changed', config); res.end('{}'); return }
+    if (path === '/rpc') {
+      let body = ''; for await (const chunk of req) body += chunk
+      const { name, input } = JSON.parse(body)
+      res.setHeader('content-type', 'application/json')
+      try { res.end(JSON.stringify({ output: request(name, input) })) }
+      catch (error) { res.end(JSON.stringify({ error: { message: error.message, code: error.code } })) }
+      return
+    }
+    if (path === '/fixture.js') { res.setHeader('content-type', 'text/javascript'); res.end(shim); return }
+    const asset = path === '/' ? 'panel.html' : path.slice(1)
+    if (!['panel.html', 'panel-ui.js', 'panel.css'].includes(asset)) { res.writeHead(404).end(); return }
+    let body = await readFile(new URL('../src/' + asset, import.meta.url), 'utf8')
+    if (asset === 'panel.html') body = body.replace('<script type="module"', '<script src="/fixture.js"></script><script type="module"')
+    res.setHeader('content-type', asset.endsWith('.html') ? 'text/html' : asset.endsWith('.css') ? 'text/css' : 'text/javascript')
+    res.end(body)
+  } catch (error) { res.writeHead(500).end(error.message) }
+})
+server.listen(0, '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}/`))
+process.on('SIGINT', () => { for (const client of clients) client.end(); server.close(); })

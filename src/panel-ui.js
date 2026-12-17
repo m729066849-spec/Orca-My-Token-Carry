@@ -112,6 +112,14 @@ const state = {
   promptsDirty: false,
   catalog: null,
   guard: null,
+  guardEditorAgent: 'antigravity',
+  guardDraftByAgent: {},
+  guardDirtyFieldsByAgent: {},
+  guardPendingByAgent: {},
+  guardSavingByAgent: {},
+  guardLocalSeqByAgent: {},
+  guardErrorsByAgent: {},
+  guardConfigRevision: 0,
   expandedKey: null,
   sendingCompactKey: null,
   syncingKernel: false,
@@ -1188,7 +1196,200 @@ function renderRoutingTab() {
   }).join('')
 }
 
+const GUARD_AGENTS = ['antigravity', 'codex', 'claude']
+const GUARD_LABELS = { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude' }
+const GUARD_DEFAULTS = {
+  antigravity: { enabled: true, maxContextTokens: 160000, maxTurnsInterval: 35, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 },
+  codex: { enabled: true, maxContextTokens: 200000, maxTurnsInterval: 50, syncNativeConfig: true, cooldownMs: 180000, cooldownTurns: 8 },
+  claude: { enabled: true, maxContextTokens: 240000, maxTurnsInterval: 50, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 }
+}
+const guardSaveTimers = {}
+let guardMutationSequence = 0
+
+function mergeGuardRules(map, revision) {
+  if (!map || (revision !== undefined && revision < state.guardConfigRevision)) return
+  if (revision !== undefined) state.guardConfigRevision = revision
+  for (const agent of GUARD_AGENTS) {
+    state.guardDraftByAgent[agent] ||= { ...GUARD_DEFAULTS[agent] }
+    state.guardDirtyFieldsByAgent[agent] ||= {}
+    state.guardPendingByAgent[agent] ||= {}
+    state.guardLocalSeqByAgent[agent] ||= {}
+    for (const [field, value] of Object.entries(map[agent] || {})) {
+      if (!state.guardDirtyFieldsByAgent[agent][field]) state.guardDraftByAgent[agent][field] = value
+    }
+  }
+}
+function renderGuardEditor() {
+  mergeGuardRules(state.guard?.compactRulesByAgent, state.guard?.guardConfigRevision)
+  const agent = state.guardEditorAgent
+  const draft = state.guardDraftByAgent[agent] || GUARD_DEFAULTS[agent]
+  for (const button of document.querySelectorAll('#guard-agent-tabs [data-guard-agent]')) {
+    const key = button.dataset.guardAgent, rule = state.guardDraftByAgent[key] || GUARD_DEFAULTS[key]
+    const selected = key === agent
+    button.setAttribute('aria-selected', String(selected))
+    button.tabIndex = selected ? 0 : -1
+    button.classList.toggle('is-disabled', !rule.enabled)
+    button.querySelector('small').textContent = rule.enabled ? `${rule.maxContextTokens / 1000}k · ${rule.maxTurnsInterval}轮` : '已关'
+  }
+  $('#guard-rule-title').textContent = GUARD_LABELS[agent]
+  $('#guard-rule-location').textContent = !draft.enabled ? '已关闭' : agent === 'codex' ? '原生阈值' : draft.action === 'remind' ? '仅提醒' : '自动守卫'
+  $('#guard-balanced-summary').textContent = `${GUARD_DEFAULTS[agent].maxContextTokens / 1000}k / ${GUARD_DEFAULTS[agent].maxTurnsInterval}轮`
+  $('#guard-rule-action-row').classList.toggle('hidden', agent === 'codex')
+  $('#guard-codex-controls').classList.toggle('hidden', agent !== 'codex')
+  for (const element of document.querySelectorAll('#guard-rule-editor [data-rule-field]')) {
+    const field = element.dataset.ruleField
+    if (!(field in draft) || document.activeElement === element || element.dataset.invalid === 'true') continue
+    const value = draft[field]
+    if (element.type === 'checkbox') element.checked = value
+    else element.value = String(element.dataset.unit === 'k' ? value / 1000 : element.dataset.unit === 'seconds' ? value / 1000 : value)
+  }
+  const error = state.guardErrorsByAgent[agent]
+  const dirty = Object.keys(state.guardDirtyFieldsByAgent[agent] || {}).length
+  $('#guard-rule-save-status').textContent = error ? `保存失败：${error}` : state.guardSavingByAgent[agent] ? '正在保存…' : dirty ? '待保存…' : '✓ 已保存 · 即改即存'
+  $('#guard-rule-retry').classList.toggle('hidden', !error)
+}
+function queueGuardPatch(agent, patch, immediate = false) {
+  mergeGuardRules({ [agent]: {} })
+  for (const [field, value] of Object.entries(patch)) {
+    state.guardDraftByAgent[agent][field] = value
+    state.guardPendingByAgent[agent][field] = value
+    state.guardDirtyFieldsByAgent[agent][field] = true
+    state.guardLocalSeqByAgent[agent][field] = ++guardMutationSequence
+  }
+  delete state.guardErrorsByAgent[agent]
+  clearTimeout(guardSaveTimers[agent])
+  renderGuardEditor()
+  if (immediate) void flushGuardRule(agent)
+  else guardSaveTimers[agent] = setTimeout(() => { void flushGuardRule(agent) }, 250)
+}
+async function flushGuardRule(agent) {
+  clearTimeout(guardSaveTimers[agent])
+  if (state.guardSavingByAgent[agent]) return
+  const pending = state.guardPendingByAgent[agent] || {}
+  if (!Object.keys(pending).length) return
+  const patch = { ...pending }, versions = { ...state.guardLocalSeqByAgent[agent] }
+  state.guardPendingByAgent[agent] = {}
+  state.guardSavingByAgent[agent] = true
+  renderGuardEditor()
+  let succeeded = false
+  try {
+    // Only send the changed fields; retries rebase these fields on the latest revision.
+    const mutationId = `${agent}-${++guardMutationSequence}`
+    let result
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        result = await orca.plugin.request('guard.rules.patch', { agent, patch, expectedRevision: state.guardConfigRevision, mutationId })
+        break
+      } catch (error) {
+        if (error.code !== 'revision_conflict' || attempt === 2) throw error
+        const latest = await orca.plugin.request('guard.getState')
+        mergeGuardRules(latest.compactRulesByAgent, latest.guardConfigRevision)
+      }
+    }
+    for (const field of Object.keys(patch)) {
+      if (state.guardLocalSeqByAgent[agent][field] === versions[field]) delete state.guardDirtyFieldsByAgent[agent][field]
+    }
+    mergeGuardRules(result.compactRulesByAgent, result.guardConfigRevision)
+    if (state.guard) {
+      state.guard.compactRulesByAgent = result.compactRulesByAgent
+      state.guard.guardConfigRevision = result.guardConfigRevision
+      state.guard.codexEngineSync = result.codexEngineSync
+    }
+    delete state.guardErrorsByAgent[agent]
+    succeeded = true
+  } catch (error) {
+    state.guardPendingByAgent[agent] = { ...patch, ...state.guardPendingByAgent[agent] }
+    state.guardErrorsByAgent[agent] = error.message || String(error)
+  } finally {
+    state.guardSavingByAgent[agent] = false
+    renderGuardTab()
+    if (succeeded) {
+      if (Object.keys(state.guardPendingByAgent[agent] || {}).length) void flushGuardRule(agent)
+      else void fetchGuard()
+    }
+  }
+}
+function bindGuardEditor() {
+  const tabs = $('#guard-agent-tabs'), editor = $('#guard-rule-editor')
+  function selectAgent(agent, focus = false) {
+    if (!GUARD_AGENTS.includes(agent)) return
+    void flushGuardRule(state.guardEditorAgent)
+    state.guardEditorAgent = agent
+    for (const element of editor.querySelectorAll('[data-invalid]')) delete element.dataset.invalid
+    renderGuardEditor()
+    if (focus) tabs.querySelector(`[data-guard-agent="${agent}"]`).focus()
+  }
+  tabs.addEventListener('click', event => { const button = event.target.closest('[data-guard-agent]'); if (button) selectAgent(button.dataset.guardAgent) })
+  tabs.addEventListener('keydown', event => {
+    if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return
+    event.preventDefault()
+    const at = GUARD_AGENTS.indexOf(state.guardEditorAgent)
+    selectAgent(GUARD_AGENTS[(at + (event.key === 'ArrowRight' ? 1 : 2)) % 3], true)
+  })
+  function readInput(event, immediate = false) {
+    const element = event.target.closest('[data-rule-field]')
+    if (!element) return
+    const field = element.dataset.ruleField, agent = state.guardEditorAgent
+    let value = element.type === 'checkbox' ? element.checked : element.value
+    if (!['enabled', 'action', 'syncNativeConfig'].includes(field)) {
+      const ranges = { maxContextTokens: [20000, 1000000], maxTurnsInterval: [5, 500], cooldownMs: [0, 3600000], cooldownTurns: [0, 500] }
+      const scale = ['k', 'seconds'].includes(element.dataset.unit) ? 1000 : 1
+      const numeric = Number(value) * scale
+      const range = ranges[field]
+      const valid = value !== '' && Number.isFinite(numeric) && Math.abs(numeric - Math.round(numeric)) < 0.00001 && numeric >= range[0] && numeric <= range[1]
+      element.dataset.invalid = String(!valid)
+      if (!valid) return
+      value = Math.round(numeric)
+    }
+    queueGuardPatch(agent, { [field]: value }, immediate || element.type === 'checkbox' || element.tagName === 'SELECT')
+  }
+  editor.addEventListener('input', event => { readInput(event) })
+  editor.addEventListener('change', event => { readInput(event, true) })
+  editor.addEventListener('focusout', event => { readInput(event, true) })
+  editor.addEventListener('keydown', event => {
+    if (event.target.id !== 'guard-rule-context-range' || !event.shiftKey || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return
+    event.preventDefault()
+    const agent = state.guardEditorAgent, current = state.guardDraftByAgent[agent].maxContextTokens
+    queueGuardPatch(agent, { maxContextTokens: Math.max(20000, Math.min(1000000, current + (event.key === 'ArrowRight' ? 10000 : -10000))) }, true)
+  })
+  editor.addEventListener('click', event => {
+    const agent = state.guardEditorAgent, draft = state.guardDraftByAgent[agent] || GUARD_DEFAULTS[agent]
+    const step = event.target.closest('[data-rule-step]'), preset = event.target.closest('[data-guard-preset]')
+    if (step) {
+      const field = step.dataset.ruleStep, range = field === 'maxContextTokens' ? [20000, 1000000] : [5, 500]
+      queueGuardPatch(agent, { [field]: Math.max(range[0], Math.min(range[1], draft[field] + Number(step.dataset.delta))) }, true)
+    }
+    if (preset) {
+      const values = preset.dataset.guardPreset === 'aggressive' ? [120000, 25] : preset.dataset.guardPreset === 'relaxed' ? [320000, 70] : [GUARD_DEFAULTS[agent].maxContextTokens, GUARD_DEFAULTS[agent].maxTurnsInterval]
+      queueGuardPatch(agent, { maxContextTokens: values[0], maxTurnsInterval: values[1] }, true)
+    }
+  })
+  $('#guard-rule-retry').addEventListener('click', () => { void flushGuardRule(state.guardEditorAgent) })
+  $('#guard-rule-reset').addEventListener('click', async () => {
+    const agent = state.guardEditorAgent
+    if (state.guardSavingByAgent[agent]) return
+    clearTimeout(guardSaveTimers[agent])
+    const versions = { ...state.guardLocalSeqByAgent[agent] }
+    state.guardSavingByAgent[agent] = true
+    try {
+      const result = await orca.plugin.request('guard.rules.reset', { agent, mutationId: `reset-${++guardMutationSequence}` })
+      for (const field of Object.keys(state.guardDirtyFieldsByAgent[agent] || {})) {
+        if (state.guardLocalSeqByAgent[agent][field] === versions[field]) {
+          delete state.guardDirtyFieldsByAgent[agent][field]
+          delete state.guardPendingByAgent[agent][field]
+        }
+      }
+      mergeGuardRules(result.compactRulesByAgent, result.guardConfigRevision)
+      if (state.guard) Object.assign(state.guard, { compactRulesByAgent: result.compactRulesByAgent, guardConfigRevision: result.guardConfigRevision, codexEngineSync: result.codexEngineSync })
+      delete state.guardErrorsByAgent[agent]
+    } catch (error) { state.guardErrorsByAgent[agent] = error.message }
+    finally { state.guardSavingByAgent[agent] = false; renderGuardTab(); void flushGuardRule(agent); void fetchGuard() }
+  })
+}
+
 function getGuardStatusMeta(row) {
+  if (row?.effectiveGuardEnabled === false) return { status: 'waterline_ok', label: '⏸ 已暂停 · 仅监测', pillClass: 'pill-muted', detail: row.compactStatusDetail || '' }
+  if (row?.effectiveRule?.action === 'remind') return { status: row.needsCompact ? 'manual_required' : 'waterline_ok', label: '🔔 仅提醒', pillClass: row.needsCompact ? 'pill-warning' : 'pill-muted', detail: '按该客户端规则监测，手动执行 /compact' }
   const status = row?.compactStatus || (row?.needsCompact ? 'pending_turn_end' : 'waterline_ok')
   if (status === 'dispatched') {
     return {
@@ -1249,32 +1450,32 @@ function renderGuardTab() {
   const enabled = (state.config?.autoCompactEnabled ?? g?.config?.autoCompactEnabled) !== false
   const toggle = $('#btn-guard-toggle')
   if (toggle) {
-    toggle.textContent = `自动压缩：${enabled ? '开启' : '关闭'}`
+    const activeCount = GUARD_AGENTS.filter(agent => (state.guardDraftByAgent[agent] || GUARD_DEFAULTS[agent]).enabled).length
+    toggle.textContent = `自动压缩：${enabled && activeCount ? '开启' : '已暂停'} (${activeCount}/3)`
     toggle.setAttribute('aria-checked', String(enabled))
   }
-  const cfg = state.draftConfig || g?.config
+  const cfg = state.config || g?.config
   const showWaiting = Boolean(g?.config?.guardShowWaiting)
   const toggleShowWaiting = Boolean(cfg?.guardShowWaiting ?? g?.config?.guardShowWaiting)
   const hiddenIdleCount = g?.hiddenIdleCount ?? 0
   const waitingCount = g?.waitingCount ?? 0
 
-  if (cfg) {
-    $('#cfg-auto-compact').checked = enabled
-    const showWaitingEl = $('#cfg-guard-show-waiting')
-    if (showWaitingEl) showWaitingEl.checked = toggleShowWaiting
-    const syncEl = $('#cfg-sync-codex')
-    if (syncEl) syncEl.checked = Boolean(cfg?.syncCodexAutoCompactLimit)
-    if (document.activeElement !== $('#cfg-max-context')) $('#cfg-max-context').value = String(cfg.maxContextTokens ?? 150000)
-    if (document.activeElement !== $('#cfg-max-turns')) $('#cfg-max-turns').value = String(cfg.maxTurnsInterval ?? 40)
-    if (document.activeElement !== $('#cfg-compact-cmd')) $('#cfg-compact-cmd').value = cfg.compactCommand || '/compact'
-  }
-
+  const showWaitingEl = $('#cfg-guard-show-waiting')
+  if (showWaitingEl && document.activeElement !== showWaitingEl) showWaitingEl.checked = toggleShowWaiting
+  const commandEl = $('#cfg-compact-cmd')
+  if (commandEl && document.activeElement !== commandEl && !commandEl.dataset.dirty) commandEl.value = state.config?.compactCommand || '/compact'
+  renderGuardEditor()
   const cs = g?.codexEngineSync
   const syncBadge = $('#codex-sync-badge')
   const syncLabel = $('#codex-sync-label')
   const syncMeta = $('#codex-sync-meta')
   if (cs && syncBadge && syncLabel && syncMeta) {
-    if (!cs.enabled) {
+    if (cs.error) {
+      syncBadge.className = 'pill pill-danger'
+      syncBadge.textContent = '同步异常'
+      syncLabel.textContent = 'Codex 原生配置未完成'
+      syncMeta.textContent = `${cs.error} ? ${cs.configPath || ''}`
+    } else if (!cs.enabled) {
       syncBadge.className = 'pill pill-muted'
       syncBadge.textContent = '已关闭'
       syncLabel.textContent = '未启用 Codex config.toml 自动同步'
@@ -1290,7 +1491,7 @@ function renderGuardTab() {
       syncLabel.textContent = '已撤销 omtc 阈值同步；Codex 自身上下文保护仍由引擎控制'
       syncMeta.textContent = cs.configPath || '~/.codex/config.toml'
     } else if (cs.synced) {
-      const limit = Number(cs.configuredLimit ?? cfg?.maxContextTokens ?? 150000)
+      const limit = Number(cs.configuredLimit ?? state.guardDraftByAgent.codex?.maxContextTokens ?? 200000)
       syncBadge.className = 'pill pill-ok'
       syncBadge.textContent = '已同步'
       syncLabel.textContent = `⚡ Codex config.toml 已同步 ${limit.toLocaleString()}`
@@ -1311,8 +1512,6 @@ function renderGuardTab() {
       : `默认仅展示运行中会话，已自动隐藏 ${hiddenIdleCount} 个闲置/历史会话`
   }
 
-  const maxCtx = cfg?.maxContextTokens || 150000
-  const maxTurns = cfg?.maxTurnsInterval || 40
   const online = (g?.onlineSessions || []).filter(row =>
     row.isActivelyRunning || (showWaiting && (row.liveState === 'waiting' || row.liveState === 'blocked'))
   )
@@ -1337,7 +1536,9 @@ function renderGuardTab() {
   } else {
     waterList.innerHTML = online.map(row => {
       const pct = Math.min(100, Math.round((row.waterlineRatio || 0) * 100))
-      const tone = row.needsCompact || pct >= 100 ? 'over' : pct >= 70 ? 'warn' : 'ok'
+      const tone = row.waterlineTone === 'danger' ? 'over' : row.waterlineTone === 'warning' ? 'warn' : 'ok'
+      const maxCtx = row.effectiveRule?.maxContextTokens ?? 0
+      const maxTurns = row.effectiveRule?.maxTurnsInterval ?? 0
       const stateLabel = row.liveState === 'working' ? '运行中' : row.liveState === 'waiting' || row.liveState === 'blocked' ? '等待中' : '运行中'
       const stateTone = row.liveState === 'working' ? 'info' : 'ok'
       const openLabel = getOpenSessionLabel(row)
@@ -1467,9 +1668,14 @@ async function fetchLedger() {
   }
 }
 
+let guardFetchSequence = 0
 async function fetchGuard() {
   try {
-    state.guard = await orca.plugin.request('guard.getState')
+    const sequence = ++guardFetchSequence
+    const snapshot = await orca.plugin.request('guard.getState')
+    if (sequence !== guardFetchSequence || snapshot.guardConfigRevision < state.guardConfigRevision) return
+    state.guard = snapshot
+    mergeGuardRules(snapshot.compactRulesByAgent, snapshot.guardConfigRevision)
     renderTopHeader()
     renderGuardTab()
   } catch (err) {
@@ -1488,6 +1694,7 @@ async function fetchConfigAndModels() {
       injectionScope: normalizeInjectionScope(cfg.injectionScope),
       prompts: normalizePrompts(cfg.prompts, cfg.stageFenceConfig, cfg.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
     }
+    mergeGuardRules(normalizedCfg.compactRulesByAgent, normalizedCfg.guardConfigRevision)
     state.config = normalizedCfg
     if (!state.routingDirty && !state.promptsDirty) {
       state.draftConfig = structuredClone(normalizedCfg)
@@ -1868,6 +2075,7 @@ async function handleLoadAgentRoutesFile(switchToRouting = false) {
 }
 
 function setActiveTab(tab) {
+  if (state.activeTab === 'guard' && tab !== 'guard') for (const agent of GUARD_AGENTS) void flushGuardRule(agent)
   state.activeTab = tab
   document.querySelectorAll('.tab-btn').forEach(btn => {
     const active = btn.dataset.tab === tab
@@ -2412,54 +2620,34 @@ function bindEvents() {
   // Guard tab events
   async function setGuardEnabled(enabled) {
     const button = $('#btn-guard-toggle')
-    const checkbox = $('#cfg-auto-compact')
-    button.disabled = checkbox.disabled = true
+    button.disabled = true
     try {
       const next = await orca.plugin.request('guard.setEnabled', { enabled })
       state.config = { ...state.config, autoCompactEnabled: next.autoCompactEnabled }
       if (state.draftConfig) state.draftConfig.autoCompactEnabled = next.autoCompactEnabled
       await fetchGuard()
-    } catch (err) {
-      showToast(`保存守卫开关失败: ${err?.message || err}`, 'err')
-    } finally {
-      button.disabled = checkbox.disabled = false
-      renderGuardTab()
-    }
+    } catch (err) { showToast(`保存守卫开关失败: ${err?.message || err}`, 'err') }
+    finally { button.disabled = false; renderGuardTab() }
   }
-  $('#btn-guard-toggle').addEventListener('click', () => {
-    void setGuardEnabled($('#btn-guard-toggle').getAttribute('aria-checked') !== 'true')
+  $('#btn-guard-toggle').addEventListener('click', () => { void setGuardEnabled($('#btn-guard-toggle').getAttribute('aria-checked') !== 'true') })
+  bindGuardEditor()
+  $('#cfg-guard-show-waiting').addEventListener('change', async event => {
+    const element = event.target
+    element.disabled = true
+    try {
+      const saved = await orca.plugin.request('guard.preferences.patch', { guardShowWaiting: element.checked })
+      state.config.guardShowWaiting = saved.guardShowWaiting
+      state.draftConfig.guardShowWaiting = saved.guardShowWaiting
+      await fetchGuard()
+    } catch (error) { showToast(`保存展示偏好失败: ${error.message}`, 'err') }
+    finally { element.disabled = false }
   })
-  $('#cfg-auto-compact').addEventListener('change', event => { void setGuardEnabled(event.target.checked) })
-  document.querySelectorAll('[data-ctx]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      $('#cfg-max-context').value = btn.dataset.ctx
-    })
-  })
-
-  $('#cfg-guard-show-waiting')?.addEventListener('change', async (e) => {
-    const guardShowWaiting = e.target.checked
-    const saved = await saveConfig(
-      { guardShowWaiting },
-      guardShowWaiting ? '✓ 水位榜已包含等待输入会话' : '✓ 水位榜已切回仅展示运行中会话',
-      { preserveRoutingDraft: true }
-    )
-    if (saved) await fetchGuard()
-  })
-
-  $('#btn-save-guard').addEventListener('click', () => {
-    const maxContextTokens = Number.parseInt($('#cfg-max-context').value, 10)
-    const maxTurnsInterval = Number.parseInt($('#cfg-max-turns').value, 10)
-    const compactCommand = $('#cfg-compact-cmd').value.trim() || '/compact'
-    const autoCompactEnabled = $('#cfg-auto-compact').checked
-    const guardShowWaiting = Boolean($('#cfg-guard-show-waiting')?.checked)
-    const syncCodexAutoCompactLimit = Boolean($('#cfg-sync-codex')?.checked)
-    void saveConfig(
-      { autoCompactEnabled, guardShowWaiting, syncCodexAutoCompactLimit, maxContextTokens, maxTurnsInterval, compactCommand },
-      '✓ 自动压缩守卫阈值已保存生效',
-      { preserveRoutingDraft: true }
-    ).then(saved => {
-      if (saved) void fetchGuard()
-    })
+  $('#cfg-compact-cmd').addEventListener('input', event => { event.target.dataset.dirty = 'true' })
+  $('#cfg-compact-cmd').addEventListener('change', async event => {
+    const element = event.target, value = element.value.trim()
+    if (!value || value.length > 120) return
+    const saved = await saveConfig({ compactCommand: value }, '', { preserveRoutingDraft: true })
+    if (saved && element.value.trim() === value) delete element.dataset.dirty
   })
 }
 
@@ -2475,15 +2663,14 @@ function subscribeWorker() {
   }
 
   orca.plugin.on('dispatch.changed', scheduleReload)
-  orca.plugin.on('guard.changed', () => {
-    void fetchGuard()
-  })
+  orca.plugin.on('guard.changed', scheduleReload)
   orca.plugin.on('dispatch.config.changed', (nextCfg) => {
     const normalizedCfg = {
       ...nextCfg,
       injectionScope: normalizeInjectionScope(nextCfg.injectionScope),
       prompts: normalizePrompts(nextCfg.prompts, nextCfg.stageFenceConfig, nextCfg.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
     }
+    mergeGuardRules(normalizedCfg.compactRulesByAgent, normalizedCfg.guardConfigRevision)
     state.config = normalizedCfg
     if (!state.routingDirty && !state.promptsDirty) {
       state.draftConfig = structuredClone(normalizedCfg)

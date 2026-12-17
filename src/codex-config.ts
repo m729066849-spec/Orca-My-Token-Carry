@@ -111,15 +111,25 @@ export async function writeCodexAutoCompactLimit(path: string, limit: number): P
 
 export async function readCodexAutoCompactLimit(path: string): Promise<number | null> {
   try {
-    const body = utf8.decode(await readFile(path)).replace(/^\uFEFF/, '')
-    const { existing } = scanTopLevel(body)
-    return existing ? Number(body.slice(existing.valueStart, existing.valueEnd).replace(/_/g, '')) : null
+    return await inspectCodexAutoCompactLimit(path)
   } catch {
     return null
   }
 }
 
-export async function clearCodexAutoCompactLimit(path: string): Promise<CodexSyncResult> {
+// Ownership reconciliation must distinguish absent keys from unreadable/malformed files.
+export async function inspectCodexAutoCompactLimit(path: string): Promise<number | null> {
+  const original = await readFile(path).catch(error => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (original === null) return null
+  const body = utf8.decode(original).replace(/^\uFEFF/, '')
+  const { existing } = scanTopLevel(body)
+  return existing ? Number(body.slice(existing.valueStart, existing.valueEnd).replace(/_/g, '')) : null
+}
+
+export async function clearCodexAutoCompactLimit(path: string, expectedLimit?: number): Promise<CodexSyncResult> {
   try {
     const original = await readFile(path).catch(error => {
       if (error.code === 'ENOENT') return null
@@ -130,6 +140,9 @@ export async function clearCodexAutoCompactLimit(path: string): Promise<CodexSyn
     const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : ''
     const body = raw.slice(bom.length)
     const { existing } = scanTopLevel(body)
+    if (existing && expectedLimit !== undefined && Number(body.slice(existing.valueStart, existing.valueEnd).replace(/_/g, '')) !== expectedLimit) {
+      return { synced: false, configuredLimit: null, error: 'Codex 阈值已被外部修改，未撤销外部值' }
+    }
     if (existing) {
       const start = body.lastIndexOf('\n', existing.valueStart) + 1
       const newline = body.indexOf('\n', existing.valueEnd)

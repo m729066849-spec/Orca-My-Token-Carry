@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import type { HostResult } from 'orca/host'
 import type { BotChatInfo } from './kernel'
 import type { SessionLink } from './session-links'
+import { compactAgent, getRuleForAgent, waterlineTone, type CompactRulesByAgent } from './compact-rules'
 import {
   depthTiers,
   limits,
@@ -971,7 +972,7 @@ export function assembleLedger(
   measured: Iterable<Measurement>,
   indexes: Iterable<Measurement>,
   liveAgents: LiveAgentInfo[],
-  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'>,
+  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'> & { compactRulesByAgent?: CompactRulesByAgent },
   links?: Map<string, SessionLink>,
   botChats?: Map<string, BotChatInfo>
 ): LedgerSession[] {
@@ -1104,7 +1105,8 @@ export function assembleLedger(
       dominantOccupancy
     })
 
-    const compactEval = evaluateCompactNeed(turns, estimatedTurns, currentContext, config)
+    const effectiveRule = config.compactRulesByAgent ? getRuleForAgent(config.compactRulesByAgent, agent) : null
+    const compactEval = evaluateCompactNeed(turns, estimatedTurns, currentContext, effectiveRule ?? config)
     const depthTier = classifyDepthTier(turns, currentContext, peakContext, compactEval.needsCompact)
 
     const orcaSessionId = link?.orcaSessionId ?? bot?.id ?? live?.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live?.paneKey)
@@ -1118,6 +1120,9 @@ export function assembleLedger(
 
     ledger.push({
       key,
+      ruleAgent: compactAgent(agent),
+      effectiveRule,
+      waterlineTone: waterlineTone(compactEval.waterlineRatio, compactEval.needsCompact),
       sessionId,
       orcaSessionId,
       terminalId: liveKind === 'terminal' ? live?.terminalId ?? null : null,

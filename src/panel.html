@@ -13,7 +13,7 @@
           <div class="brand">
             <span class="brand-dot" id="scan-dot"></span>
             <span class="brand-title">omtc</span>
-            <span class="brand-ver" aria-label="omtc v0.3.9">v0.3.9</span>
+            <span class="brand-ver" aria-label="omtc v0.4.0">v0.4.0</span>
           </div>
           <div class="topbar-actions">
             <span class="pill pill-muted" id="top-summary-badge">载入中…</span>
@@ -265,78 +265,55 @@
 
         <!-- Tab 3: 自动压缩守卫 -->
         <section id="tab-guard" class="tab-panel">
-          <div class="card control-card">
-            <div class="switch-row">
-              <div class="switch-text">
-                <div class="card-title">超限自动发送 /compact 守卫</div>
-                <div class="muted-text">关闭后 omtc 不再自动发送压缩或提醒。开启时在空闲安全点下发，带冷却锁；Codex 自身上下文保护由引擎控制，配置更新在重新加载会话后生效。</div>
-              </div>
-              <label class="toggle">
-                <input type="checkbox" id="cfg-auto-compact" aria-label="超限自动压缩守卫（立即保存）" />
-                <span class="toggle-track"></span>
-              </label>
+          <div class="guard-global-row">
+            <label class="guard-waiting-toggle"><input type="checkbox" id="cfg-guard-show-waiting" /> 包含等待输入会话</label>
+            <span class="muted-text" id="guard-waiting-hint"></span>
+          </div>
+          <div id="guard-agent-tabs" class="guard-agent-tabs" role="tablist" aria-label="客户端压缩规则">
+            <button type="button" role="tab" aria-selected="true" data-guard-agent="antigravity"><span class="guard-agent-dot"></span><strong>Antigravity</strong><small data-guard-summary="antigravity">160k ? 35?</small></button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" data-guard-agent="codex"><span class="guard-agent-dot"></span><strong>Codex</strong><small data-guard-summary="codex">200k ? 50?</small></button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" data-guard-agent="claude"><span class="guard-agent-dot"></span><strong>Claude</strong><small data-guard-summary="claude">240k ? 50?</small></button>
+          </div>
+          <div id="guard-rule-editor" class="card guard-rule-editor" role="tabpanel">
+            <div class="guard-editor-head">
+              <div><strong id="guard-rule-title">Antigravity</strong> <span id="guard-rule-location" class="pill pill-muted">独立规则</span></div>
+              <label class="toggle sm" title="当前客户端独立开关"><input type="checkbox" id="guard-rule-enabled" data-rule-field="enabled" aria-label="当前客户端独立开关" /><span class="toggle-track"></span></label>
             </div>
-
-            <div class="switch-row compact-switch-row">
-              <div class="switch-text">
-                <div class="fence-sub-title">同时展示等待输入会话</div>
-                <div class="muted-text" id="guard-waiting-hint">默认仅展示运行中会话，自动隐藏闲置/历史会话</div>
-              </div>
-              <label class="toggle sm" title="开启后在水位榜中一并展示 waiting / blocked 会话">
-                <input type="checkbox" id="cfg-guard-show-waiting" />
-                <span class="toggle-track"></span>
-              </label>
+            <div class="guard-presets" role="group" aria-label="当前客户端预设">
+              <button type="button" class="chip-btn" data-guard-preset="aggressive">🔥 省流激进<small>120k / 25轮</small></button>
+              <button type="button" class="chip-btn" data-guard-preset="balanced">✨ 均衡推荐<small id="guard-balanced-summary">160k / 35轮</small></button>
+              <button type="button" class="chip-btn" data-guard-preset="relaxed">🌊 宽松长程<small>320k / 70轮</small></button>
             </div>
-
-            <div class="switch-row compact-switch-row">
-              <div class="switch-text">
-                <div class="fence-sub-title">同步阈值至 Codex 引擎 (config.toml)</div>
-                <div class="muted-text" id="codex-sync-hint">把单轮红线写入 ~/.codex/config.toml 的 model_auto_compact_token_limit</div>
-              </div>
-              <label class="toggle sm" title="启用后 Codex 走引擎原生自动压缩，不再提示手动 /compact">
-                <input type="checkbox" id="cfg-sync-codex" />
-                <span class="toggle-track"></span>
-              </label>
-            </div>
-
-            <div class="divider"></div>
-
-            <div class="kernel-sync-row" id="codex-sync-status-row">
-              <div class="kernel-sync-info">
-                <div class="kernel-sync-head">
-                  <span class="pill pill-muted" id="codex-sync-badge">读取中</span>
-                  <span class="sync-status" id="codex-sync-label">Codex config.toml 同步状态</span>
-                </div>
-                <span class="sync-sub muted-text" id="codex-sync-meta"></span>
+            <div class="guard-field">
+              <label for="guard-rule-context-k">上下文上限 <span class="muted-text">1K = 1000 tokens</span></label>
+              <div class="guard-slider-group">
+                <input id="guard-rule-context-range" aria-label="上下文上限滑杆 K" type="range" min="20" max="1000" step="1" data-rule-field="maxContextTokens" data-unit="k" />
+                <div class="guard-stepper"><button type="button" data-rule-step="maxContextTokens" data-delta="-1000" aria-label="上下文减少 1K">−</button><input id="guard-rule-context-k" aria-label="上下文上限 K" type="number" min="20" max="1000" step="0.001" data-rule-field="maxContextTokens" data-unit="k" /><span>K</span><button type="button" data-rule-step="maxContextTokens" data-delta="1000" aria-label="上下文增加 1K">+</button></div>
               </div>
             </div>
-
-            <div class="form-grid">
-              <div class="field">
-                <label class="field-label" for="cfg-max-context">单轮上下文红线 (Tokens)</label>
-                <input id="cfg-max-context" class="input mono" type="number" min="20000" max="1000000" step="10000" />
-                <div class="preset-chips">
-                  <button type="button" class="chip-btn" data-ctx="100000">100k</button>
-                  <button type="button" class="chip-btn" data-ctx="150000">150k</button>
-                  <button type="button" class="chip-btn" data-ctx="200000">200k</button>
-                  <button type="button" class="chip-btn" data-ctx="250000">250k</button>
-                </div>
-              </div>
-              <div class="field">
-                <label class="field-label" for="cfg-max-turns">连续轮次红线</label>
-                <input id="cfg-max-turns" class="input mono" type="number" min="5" max="500" step="1" />
-                <div class="field-hint">同时要求当前上下文 ≥ 50k</div>
-              </div>
-              <div class="field field-span-2">
-                <label class="field-label" for="cfg-compact-cmd">自动压缩指令</label>
-                <input id="cfg-compact-cmd" class="input mono" type="text" maxlength="120" placeholder="/compact" />
+            <div class="guard-field">
+              <label for="guard-rule-turns">轮数间隔 <span class="muted-text">真实轮数且上下文 ≥50k</span></label>
+              <div class="guard-slider-group">
+                <input id="guard-rule-turns-range" aria-label="轮数间隔滑杆" type="range" min="5" max="500" step="1" data-rule-field="maxTurnsInterval" />
+                <div class="guard-stepper"><button type="button" data-rule-step="maxTurnsInterval" data-delta="-1" aria-label="轮数减少">−</button><input id="guard-rule-turns" aria-label="轮数间隔" type="number" min="5" max="500" step="1" data-rule-field="maxTurnsInterval" /><span>轮</span><button type="button" data-rule-step="maxTurnsInterval" data-delta="1" aria-label="轮数增加">+</button></div>
               </div>
             </div>
-
-            <div class="action-footer compact-footer">
-              <span class="muted-text" id="guard-save-hint">修改后点击保存立即生效</span>
-              <button type="button" class="btn btn-primary btn-sm" id="btn-save-guard">保存守卫阈值</button>
+            <div class="guard-action-row" id="guard-rule-action-row">
+              <label for="guard-rule-action">超限动作</label><select id="guard-rule-action" class="input" data-rule-field="action"><option value="auto">⚡ 自动发 /compact</option><option value="remind">🔔 仅提醒</option></select>
             </div>
+            <div id="guard-codex-controls" class="hidden">
+              <label class="guard-waiting-toggle"><input type="checkbox" id="cfg-sync-codex" data-rule-field="syncNativeConfig" /> 同步 Codex 原生阈值</label>
+              <div id="codex-sync-status-row"><span class="pill pill-muted" id="codex-sync-badge">读取中</span><span class="sync-status" id="codex-sync-label"></span><span class="sync-sub muted-text" id="codex-sync-meta"></span></div>
+              <div id="codex-sync-hint" class="field-hint">关闭时撤销 omtc 写入的阈值，回退 Codex 原生约 90% 窗口保底线；已有会话需重开生效。轮数仅作 omtc 监测提醒。</div>
+            </div>
+            <details class="guard-advanced"><summary>冷却与全局高级设置</summary>
+              <div class="form-grid">
+                <label class="field">冷却秒数<input class="input" id="guard-rule-cooldown-seconds" type="number" min="0" max="3600" step="1" data-rule-field="cooldownMs" data-unit="seconds" /></label>
+                <label class="field">冷却新增轮数<input class="input" id="guard-rule-cooldown-turns" type="number" min="0" max="500" step="1" data-rule-field="cooldownTurns" /></label>
+                <label class="field field-span-2">全局 CLI 压缩指令<input id="cfg-compact-cmd" class="input mono" type="text" maxlength="120" placeholder="/compact" /></label>
+              </div>
+            </details>
+            <div class="guard-editor-footer"><span id="guard-rule-save-status" class="muted-text" role="status" aria-live="polite">即改即存</span><button type="button" class="btn btn-ghost btn-xs" id="guard-rule-retry">重试</button><button type="button" class="btn btn-ghost btn-xs" id="guard-rule-reset">恢复默认</button></div>
           </div>
 
           <div class="section-header section-header-wrap">

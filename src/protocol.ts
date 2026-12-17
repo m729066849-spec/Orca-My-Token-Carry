@@ -1,4 +1,7 @@
 import { DEFAULT_INJECTION_SCOPE, defaultPrompts, defaultRoutingRules, defaultStageFenceConfig, PROMPT_BOX_MAX } from './orchestration.mjs'
+import type { CompactAgent, CompactRule, CompactRulesByAgent } from './compact-rules'
+export { DEFAULT_COMPACT_RULES_BY_AGENT, compactAgents, compactAgent, getRuleForAgent, waterlineTone } from './compact-rules'
+export type { CompactAgent, CompactRule, CompactRulesByAgent } from './compact-rules'
 export {
   compileOrchestrationPrompt,
   compilePrompts,
@@ -176,6 +179,8 @@ export type InjectionScope = typeof injectionScopes[number]
 export type CallerIdentityKind = 'bot' | 'bot_worker' | 'harness_worker' | 'harness' | 'harness_tui' | 'unknown'
 
 export type DispatchConfig = {
+  guardConfigRevision?: number
+  compactRulesByAgent?: CompactRulesByAgent
   enablePromptInjection: boolean
   injectionScope: InjectionScope
   autoCompactEnabled: boolean
@@ -285,6 +290,11 @@ export function matchImportedRouteTarget(rawTarget: Partial<RouteTarget>, catalo
 }
 
 export type SessionRow = {
+  ruleAgent?: CompactAgent | null
+  effectiveRule?: CompactRule | null
+  effectiveGuardEnabled?: boolean
+  waterlineTone?: 'danger' | 'warning' | 'success'
+  guardConfigRevision?: number
   key: string
   sessionId: string
   orcaSessionId: string | null
@@ -376,8 +386,12 @@ export type CompactLogEntry = CompactAssist & {
 export type CompactDailyStat = { day: string; autoOk: number; manualRemind: number }
 
 export type GuardState = {
-  config: Pick<DispatchConfig, 'autoCompactEnabled' | 'maxContextTokens' | 'maxTurnsInterval' | 'compactCommand' | 'guardShowWaiting' | 'syncCodexAutoCompactLimit'>
+  guardConfigRevision: number
+  compactRulesByAgent: CompactRulesByAgent
+  config: Pick<DispatchConfig, 'autoCompactEnabled' | 'maxContextTokens' | 'maxTurnsInterval' | 'compactCommand' | 'guardShowWaiting' | 'syncCodexAutoCompactLimit' | 'compactRulesByAgent'>
   codexEngineSync: {
+    requested?: boolean
+    operation?: 'write' | 'clear' | 'none'
     enabled: boolean
     synced: boolean
     configuredLimit: number | null
@@ -390,6 +404,15 @@ export type GuardState = {
   compactDailyStat: CompactDailyStat
   compactLogs: CompactLogEntry[]
   scanning: boolean
+}
+
+export type GuardRulesResult = {
+  agent: CompactAgent
+  rule: CompactRule
+  compactRulesByAgent: CompactRulesByAgent
+  guardConfigRevision: number
+  mutationId?: string
+  codexEngineSync: GuardState['codexEngineSync']
 }
 
 export type CompactActionResult = CompactAssist & {
@@ -434,6 +457,9 @@ export type AgentRoutesFileResult = Partial<Omit<RoutesImportResult, 'saved'>> &
 
 declare module 'orca' {
   interface PluginRequests {
+    'guard.rules.patch': { input: { agent: CompactAgent; patch: Partial<CompactRule>; expectedRevision?: number; mutationId?: string }; output: GuardRulesResult }
+    'guard.rules.reset': { input: { agent: CompactAgent; expectedRevision?: number; mutationId?: string }; output: GuardRulesResult }
+    'guard.preferences.patch': { input: { guardShowWaiting?: boolean }; output: { guardShowWaiting: boolean } }
     'guard.setEnabled': { input: { enabled: boolean }; output: { autoCompactEnabled: boolean } }
     'dispatch.get': { input: LedgerQuery | undefined; output: LedgerPage }
     'dispatch.refresh': { output: { scanning: boolean } }

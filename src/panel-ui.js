@@ -72,7 +72,7 @@ const ROUTE_ICON_OPTIONS = [
   ['sliders', '配置'],
   ['route', '路由'],
   ['layers', '分层'],
-  ['shield', '守卫'],
+  ['shield', '盾牌'],
   ['bot', '智能体']
 ]
 
@@ -230,6 +230,7 @@ const state = {
   injectionEdits: { bot: { draft: null, pending: null, feedback: '' }, harness: { draft: null, pending: null, feedback: '' } },
   catalog: null,
   guard: null,
+  guardFetchedAt: 0,
   guardEditorAgent: 'antigravity',
   guardDraftByAgent: {},
   guardDirtyFieldsByAgent: {},
@@ -1391,12 +1392,14 @@ function renderRoutingTab() {
 const GUARD_AGENTS = ['antigravity', 'codex', 'claude']
 const GUARD_LABELS = { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude' }
 const GUARD_DEFAULTS = {
-  antigravity: { enabled: true, maxContextTokens: 160000, maxTurnsInterval: 35, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 },
-  codex: { enabled: true, maxContextTokens: 200000, maxTurnsInterval: 50, syncNativeConfig: true, cooldownMs: 180000, cooldownTurns: 8 },
-  claude: { enabled: true, maxContextTokens: 240000, maxTurnsInterval: 50, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 }
+  antigravity: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 160000, maxTurnsInterval: 35, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 },
+  codex: { enabled: true, idleGateEnabled: true, idleGateMinutes: 5, maxContextTokens: 200000, maxTurnsInterval: 50, syncNativeConfig: true, cooldownMs: 180000, cooldownTurns: 8 },
+  claude: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 240000, maxTurnsInterval: 50, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 }
 }
+const GUARD_RANGES = { maxContextTokens: [20000, 1000000], maxTurnsInterval: [5, 500], cooldownMs: [0, 3600000], cooldownTurns: [0, 500], idleGateMinutes: [1, 60] }
 const guardSaveTimers = {}
 let guardMutationSequence = 0
+let guardTicker
 
 function mergeGuardRules(map, revision) {
   if (!map || (revision !== undefined && revision < state.guardConfigRevision)) return
@@ -1421,15 +1424,23 @@ function renderGuardEditor() {
     button.setAttribute('aria-selected', String(selected))
     button.tabIndex = selected ? 0 : -1
     button.classList.toggle('is-disabled', !rule.enabled)
-    button.querySelector('small').textContent = rule.enabled ? `${rule.maxContextTokens / 1000}k · ${rule.maxTurnsInterval}轮` : '已关'
+    button.querySelector('small').textContent = rule.enabled
+      ? `${rule.idleGateEnabled ? `静默 ${rule.idleGateMinutes}m` : '即时'} · ${rule.maxContextTokens / 1000}k / ${rule.maxTurnsInterval}轮`
+      : '已关'
   }
   $('#guard-rule-title').textContent = GUARD_LABELS[agent]
-  $('#guard-rule-location').textContent = !draft.enabled ? '已关闭' : agent === 'codex' ? '原生阈值' : draft.action === 'remind' ? '仅提醒' : '自动守卫'
+  $('#guard-rule-location').textContent = !draft.enabled ? '已关闭' : agent === 'codex' && draft.syncNativeConfig && !draft.idleGateEnabled ? '原生阈值' : draft.action === 'remind' ? '仅提醒' : '自动压缩'
   $('#guard-balanced-summary').textContent = `${GUARD_DEFAULTS[agent].maxContextTokens / 1000}k / ${GUARD_DEFAULTS[agent].maxTurnsInterval}轮`
   $('#guard-rule-action-row').classList.toggle('hidden', agent === 'codex')
   $('#guard-codex-controls').classList.toggle('hidden', agent !== 'codex')
+  $('#guard-idle-card').classList.toggle('is-off', !draft.idleGateEnabled)
+  for (const button of document.querySelectorAll('#guard-idle-card button')) {
+    button.disabled = !draft.idleGateEnabled
+    if (button.dataset.idlePreset) button.setAttribute('aria-pressed', String(Number(button.dataset.idlePreset) === draft.idleGateMinutes))
+  }
   for (const element of document.querySelectorAll('#guard-rule-editor [data-rule-field]')) {
     const field = element.dataset.ruleField
+    if (field === 'idleGateMinutes') element.disabled = !draft.idleGateEnabled
     if (!(field in draft) || document.activeElement === element || element.dataset.invalid === 'true') continue
     const value = draft[field]
     if (element.type === 'checkbox') element.checked = value
@@ -1520,18 +1531,21 @@ function bindGuardEditor() {
   })
   function readInput(event, immediate = false) {
     const element = event.target.closest('[data-rule-field]')
-    if (!element) return
+    if (!element || element.disabled) return
     const field = element.dataset.ruleField, agent = state.guardEditorAgent
     let value = element.type === 'checkbox' ? element.checked : element.value
-    if (!['enabled', 'action', 'syncNativeConfig'].includes(field)) {
-      const ranges = { maxContextTokens: [20000, 1000000], maxTurnsInterval: [5, 500], cooldownMs: [0, 3600000], cooldownTurns: [0, 500] }
+    if (field in GUARD_RANGES) {
       const scale = ['k', 'seconds'].includes(element.dataset.unit) ? 1000 : 1
       const numeric = Number(value) * scale
-      const range = ranges[field]
+      const range = GUARD_RANGES[field]
       const valid = value !== '' && Number.isFinite(numeric) && Math.abs(numeric - Math.round(numeric)) < 0.00001 && numeric >= range[0] && numeric <= range[1]
       element.dataset.invalid = String(!valid)
       if (!valid) return
       value = Math.round(numeric)
+    }
+    if (field.startsWith('idleGate') && (state.guardDraftByAgent[agent] || GUARD_DEFAULTS[agent])[field] === value) {
+      if (immediate) void flushGuardRule(agent)
+      return
     }
     queueGuardPatch(agent, { [field]: value }, immediate || element.type === 'checkbox' || element.tagName === 'SELECT')
   }
@@ -1547,8 +1561,14 @@ function bindGuardEditor() {
   editor.addEventListener('click', event => {
     const agent = state.guardEditorAgent, draft = state.guardDraftByAgent[agent] || GUARD_DEFAULTS[agent]
     const step = event.target.closest('[data-rule-step]'), preset = event.target.closest('[data-guard-preset]')
-    if (step) {
-      const field = step.dataset.ruleStep, range = field === 'maxContextTokens' ? [20000, 1000000] : [5, 500]
+    const idlePreset = event.target.closest('[data-idle-preset]')
+    if (idlePreset && !idlePreset.disabled) {
+      delete $('#guard-rule-idle-minutes').dataset.invalid
+      queueGuardPatch(agent, { idleGateMinutes: Number(idlePreset.dataset.idlePreset) }, true)
+    }
+    if (step && !step.disabled) {
+      const field = step.dataset.ruleStep, range = GUARD_RANGES[field]
+      if (field === 'idleGateMinutes') delete $('#guard-rule-idle-minutes').dataset.invalid
       queueGuardPatch(agent, { [field]: Math.max(range[0], Math.min(range[1], draft[field] + Number(step.dataset.delta))) }, true)
     }
     if (preset) {
@@ -1579,8 +1599,50 @@ function bindGuardEditor() {
   })
 }
 
+function guardIdleElapsed(row) {
+  const ticking = row.compactStatus === 'waiting_idle' && state.guardFetchedAt
+  return Math.max(0, Number(row.idleMs || 0) + (ticking ? Math.max(0, Date.now() - state.guardFetchedAt) : 0))
+}
+
+function guardIdleTime(seconds) {
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+}
+
+function guardIdleCountdown(row) {
+  const remaining = Math.max(0, Number(row.idleRequiredMs || 0) - guardIdleElapsed(row))
+  return `超限 · 等静默 ${guardIdleTime(Math.ceil(remaining / 1000))}`
+}
+
+function guardIdleMetric(row) {
+  return `已静默 ${guardIdleTime(Math.floor(guardIdleElapsed(row) / 1000))} / ${row.idleRequiredMs / 60_000}m`
+}
+
+function clearGuardTicker() {
+  if (guardTicker !== undefined) clearInterval(guardTicker)
+  guardTicker = undefined
+}
+
+function syncGuardTicker(rows) {
+  clearGuardTicker()
+  if (state.activeTab !== 'guard') return
+  const waiting = new Map(rows.filter(row => row.compactStatus === 'waiting_idle').map(row => [row.key, row]))
+  if (!waiting.size) return
+  guardTicker = setInterval(() => {
+    for (const label of document.querySelectorAll('[data-guard-idle-label]')) {
+      const row = waiting.get(label.dataset.guardIdleLabel)
+      if (row) label.parentElement.title = label.textContent = guardIdleCountdown(row)
+    }
+    for (const metric of document.querySelectorAll('[data-guard-idle-elapsed]')) {
+      const row = waiting.get(metric.dataset.guardIdleElapsed)
+      if (row) metric.textContent = guardIdleMetric(row)
+    }
+  }, 1000)
+}
+
 function getGuardStatusMeta(row) {
   if (row?.effectiveGuardEnabled === false) return { status: 'waterline_ok', label: '已暂停 · 仅监测', dotClass: '', pillClass: 'pill-muted', detail: row.compactStatusDetail || '' }
+  if (row?.compactStatus === 'waiting_idle') return { status: 'waiting_idle', label: guardIdleCountdown(row), dotClass: 'warn', pillClass: 'pill-warning', detail: '' }
+  if (row?.idleBlockedReason === 'pending_tool' || row?.idleBlockedReason === 'working') return { status: 'pending_turn_end', label: '超限 · 等待安全点', dotClass: 'warn', pillClass: 'pill-warning', detail: row.compactStatusDetail || '' }
   if (row?.effectiveRule?.action === 'remind') return { status: row.needsCompact ? 'manual_required' : 'waterline_ok', label: '仅提醒', dotClass: row.needsCompact ? 'warn' : '', pillClass: row.needsCompact ? 'pill-warning' : 'pill-muted', detail: '按该客户端规则监测，手动执行 /compact' }
   const status = row?.compactStatus || (row?.needsCompact ? 'pending_turn_end' : 'waterline_ok')
   if (status === 'dispatched') {
@@ -1672,6 +1734,11 @@ function renderGuardTab() {
       syncBadge.textContent = '同步异常'
       syncLabel.textContent = 'Codex 原生配置未完成'
       syncMeta.textContent = `${cs.error} · ${cs.configPath || ''}`
+    } else if (cs.yielded) {
+      syncBadge.className = 'pill pill-warning'
+      syncBadge.textContent = '智能让位（等静默）'
+      syncLabel.textContent = '智能让位已开启：暂停低阈值写入 config.toml，防内核不等静默抢跑自压'
+      syncMeta.textContent = cs.configPath || '~/.codex/config.toml'
     } else if (!cs.enabled) {
       syncBadge.className = 'pill pill-muted'
       syncBadge.textContent = '已关闭'
@@ -1679,7 +1746,7 @@ function renderGuardTab() {
       syncMeta.textContent = cs.configPath || '~/.codex/config.toml'
     } else if (!enabled) {
       syncBadge.className = 'pill pill-muted'
-      syncBadge.textContent = '守卫已关闭'
+      syncBadge.textContent = '自动压缩已关闭'
       syncLabel.textContent = '已撤销 omtc 阈值同步；Codex 自身上下文保护仍由引擎控制'
       syncMeta.textContent = cs.configPath || '~/.codex/config.toml'
     } else if (cs.synced) {
@@ -1701,18 +1768,20 @@ function renderGuardTab() {
   if (waitingHintEl) {
     waitingHintEl.textContent = waitingCount > 0
       ? `当前有 ${waitingCount} 个等待输入会话（已隐藏 ${hiddenIdleCount} 个闲置/历史会话）`
-      : `默认仅展示运行中会话，已自动隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+      : `展示运行中与等静默会话，已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
   }
 
   const online = (g?.onlineSessions || []).filter(row =>
-    row.isActivelyRunning || (showWaiting && (row.liveState === 'waiting' || row.liveState === 'blocked'))
+    row.isActivelyRunning || row.compactStatus === 'waiting_idle' || Boolean(row.idleBlockedReason) ||
+    (showWaiting && (row.liveState === 'waiting' || row.liveState === 'blocked'))
   )
+  syncGuardTicker(online)
   const shownWaitingCount = showWaiting
     ? online.filter(row => !row.isActivelyRunning && (row.liveState === 'waiting' || row.liveState === 'blocked')).length
     : 0
   $('#online-count-badge').textContent = shownWaitingCount > 0
-    ? `运行中 ${online.length}（含 ${shownWaitingCount} 等待）· 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
-    : `运行中 ${online.length} · 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+    ? `活跃 ${online.length}（含 ${shownWaitingCount} 等待）· 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+    : `活跃 ${online.length} · 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
 
   const waterList = $('#online-waterline-list')
   if (!online.length) {
@@ -1731,7 +1800,7 @@ function renderGuardTab() {
       const tone = row.waterlineTone === 'danger' ? 'over' : row.waterlineTone === 'warning' ? 'warn' : 'ok'
       const maxCtx = row.effectiveRule?.maxContextTokens ?? 0
       const maxTurns = row.effectiveRule?.maxTurnsInterval ?? 0
-      const stateLabel = row.liveState === 'working' ? '运行中' : row.liveState === 'waiting' || row.liveState === 'blocked' ? '等待中' : '运行中'
+      const stateLabel = row.liveState === 'done' ? '已收口' : row.liveState === 'waiting' || row.liveState === 'blocked' ? '等待中' : '运行中'
       const stateTone = row.liveState === 'working' ? 'info' : 'ok'
       const openLabel = getOpenSessionLabel(row)
       const statusMeta = getGuardStatusMeta(row)
@@ -1755,7 +1824,7 @@ function renderGuardTab() {
             </div>
           </div>
           <div class="waterline-status-bar">
-            <span class="pill ${statusMeta.pillClass}" title="${esc(statusMeta.detail || statusMeta.label)}"><span class="status-dot ${statusMeta.dotClass}"></span><span>${esc(statusMeta.label)}</span></span>
+            <span class="pill ${statusMeta.pillClass}" title="${esc(statusMeta.detail || statusMeta.label)}"><span class="status-dot ${statusMeta.dotClass}"></span><span${statusMeta.status === 'waiting_idle' ? ` data-guard-idle-label="${esc(row.key)}"` : ''}>${esc(statusMeta.label)}</span></span>
             ${renderCapabilityBadgeHtml(row)}
           </div>
           ${detailHtml}
@@ -1771,6 +1840,7 @@ function renderGuardTab() {
               <span class="waterline-metric-k">累计工作量</span>
               <span class="waterline-metric-v mono">${fmtTokens(row.totalInputTokens)}<span class="waterline-metric-note">仅计账单/审计，不参与单轮水位超限</span></span>
             </div>
+            ${row.idleGateEnabled ? `<div class="waterline-metric-line"><span class="waterline-metric-k">空闲静默</span><span class="waterline-metric-v mono" data-guard-idle-elapsed="${esc(row.key)}">${guardIdleMetric(row)}</span></div>` : ''}
           </div>
           <div class="waterline-foot">
             <span class="mono muted-text">${esc(row.workspace)} · ${esc(row.agent)}</span>
@@ -1797,7 +1867,7 @@ function renderGuardTab() {
   const manualCount = dedupManualLogCount > 0 ? dedupManualLogCount : dailyManualRemind
 
   const kpiHtml = `
-    <div class="guard-kpi-strip" role="region" aria-label="守卫生效自检摘要">
+    <div class="guard-kpi-strip" role="region" aria-label="自动压缩状态摘要">
       <span class="guard-kpi-pill ok" title="统计日期：${esc(dailyStat?.day || '今日')}（CLI 终端与 Antigravity / Claude Chat 渠道已接收的自动 /compact 下发次数；Codex 同步后由引擎原生处理）">${iconSvg('check')}<span>今日自动下发: <strong>${autoOk}</strong> 次（CLI / Antigravity / Claude 渠道）</span></span>
       <span class="guard-kpi-pill warn" title="今日累计去重提醒 ${dailyManualRemind} 次 · 当前列表去重 ${dedupManualLogCount} 个会话">${iconSvg('bell')}<span>待手动压缩提醒: <strong>${manualCount}</strong> 个会话（冷却去重，零刷屏）</span></span>
     </div>
@@ -1871,11 +1941,12 @@ async function fetchGuard() {
     const snapshot = await orca.plugin.request('guard.getState')
     if (sequence !== guardFetchSequence || snapshot.guardConfigRevision < state.guardConfigRevision) return
     state.guard = snapshot
+    state.guardFetchedAt = Date.now()
     mergeGuardRules(snapshot.compactRulesByAgent, snapshot.guardConfigRevision)
     renderTabBadges()
     renderGuardTab()
   } catch (err) {
-    showToast(`加载守卫状态失败: ${err?.message || err}`, 'err')
+    showToast(`加载压缩状态失败: ${err?.message || err}`, 'err')
   }
 }
 
@@ -2119,6 +2190,7 @@ async function handleLoadAgentRoutesFile(switchToRouting = false) {
 function setActiveTab(tab) {
   if (state.activeTab === 'guard' && tab !== 'guard') for (const agent of GUARD_AGENTS) void flushGuardRule(agent)
   state.activeTab = tab
+  if (tab !== 'guard') clearGuardTicker()
   document.querySelectorAll('.tab-btn').forEach(btn => {
     const active = btn.dataset.tab === tab
     btn.classList.toggle('active', active)
@@ -2559,7 +2631,7 @@ function bindEvents() {
       state.config = { ...state.config, autoCompactEnabled: next.autoCompactEnabled }
       if (state.draftConfig) state.draftConfig.autoCompactEnabled = next.autoCompactEnabled
       await fetchGuard()
-    } catch (err) { showToast(`保存守卫开关失败: ${err?.message || err}`, 'err') }
+    } catch (err) { showToast(`保存自动压缩开关失败: ${err?.message || err}`, 'err') }
     finally { button.disabled = false; renderGuardTab() }
   }
   $('#btn-guard-toggle').addEventListener('click', () => { void setGuardEnabled($('#btn-guard-toggle').getAttribute('aria-checked') !== 'true') })
@@ -2641,6 +2713,10 @@ function lockDarkTheme() {
 
 async function boot() {
   lockDarkTheme()
+  window.addEventListener('pagehide', clearGuardTicker)
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && state.activeTab === 'guard') void fetchGuard()
+  })
   initFilterOptions()
   bindEvents()
   subscribeWorker()

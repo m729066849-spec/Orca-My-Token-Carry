@@ -335,8 +335,13 @@ export type SessionRow = {
   needsCompact: boolean
   compactReason: string | null
   compactCapability: 'auto_supported' | 'engine_native_auto' | 'manual_slash_only'
-  compactStatus: 'waterline_ok' | 'pending_turn_end' | 'dispatched' | 'manual_required'
+  compactStatus: 'waterline_ok' | 'pending_turn_end' | 'dispatched' | 'manual_required' | 'waiting_idle'
   compactStatusDetail?: string
+  idleMs?: number
+  idleRequiredMs?: number
+  idleGateEnabled?: boolean
+  idleBlockedReason?: 'waiting_idle' | 'pending_tool' | 'working' | null
+  lastAgentReplyAt?: number
   waterlineRatio: number
   updatedAt: number
 }
@@ -400,6 +405,7 @@ export type GuardState = {
   config: Pick<DispatchConfig, 'autoCompactEnabled' | 'maxContextTokens' | 'maxTurnsInterval' | 'compactCommand' | 'guardShowWaiting' | 'syncCodexAutoCompactLimit' | 'compactRulesByAgent'>
   codexEngineSync: {
     requested?: boolean
+    yielded?: boolean
     operation?: 'write' | 'clear' | 'none'
     enabled: boolean
     synced: boolean

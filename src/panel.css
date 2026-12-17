@@ -2255,6 +2255,13 @@ html, body {
 .guard-editor-head > div { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .guard-editor-footer { gap: 3px; flex-wrap: wrap; }
 .guard-editor-footer [role="status"] { flex: 1; overflow-wrap: anywhere; }
+.guard-idle-card { display: grid; gap: 7px; padding: 8px; background: var(--muted); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.guard-idle-head { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; }
+.guard-idle-presets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+.guard-idle-presets .chip-btn { padding: 4px 2px; border-radius: var(--radius-sm); }
+.guard-idle-presets .chip-btn[aria-pressed="true"] { background: var(--app-canvas); color: var(--fg); border-color: var(--ring); }
+.guard-idle-card.is-off .guard-idle-presets, .guard-idle-card.is-off .guard-slider-group { opacity: 0.55; }
+.guard-idle-card :disabled { cursor: default; }
 .guard-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
 .guard-presets .chip-btn { white-space: normal; padding: 6px 2px; font-size: 10px; font-family: var(--font-sans); border-radius: var(--radius-sm); }
 .guard-presets small { display: block; font-size: 9px; margin-top: 3px; color: var(--muted-fg); }

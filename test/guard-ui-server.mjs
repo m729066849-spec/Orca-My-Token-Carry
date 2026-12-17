@@ -15,6 +15,7 @@ const config = {
 const calls = []
 const clients = new Set()
 let revision = 1
+const lastAgentReplyAt = Date.now() - 12_000
 function emit(name, value) {
   for (const client of clients) client.write(`event: ${name}\ndata: ${JSON.stringify(value)}\n\n`)
 }
@@ -22,17 +23,31 @@ function botSyncStatus() {
   return { syncedBots: config.botInjection.enabled ? 3 : 0, totalBots: 3, watching: true, lastError: null }
 }
 function guard() {
+  const codex = config.compactRulesByAgent.codex
+  const requested = codex.syncNativeConfig
+  const managesCodex = config.autoCompactEnabled && codex.enabled && requested
+  const yielded = managesCodex && codex.idleGateEnabled
+  const nativeEnabled = managesCodex && !codex.idleGateEnabled
+  const onlineSessions = Object.entries(config.compactRulesByAgent).map(([agent, effectiveRule]) => ({
+    key: agent + ':fixture', sessionId: 'fixture', orcaSessionId: agent, agent, title: '真实归属规则水位示例 · ' + agent,
+    workspace: '隔离UI夹具', liveKind: 'chat', liveState: 'working', isActivelyRunning: true, running: true,
+    currentContext: 120000, totalInputTokens: 50000000, turns: 10, toolSteps: 2, effectiveRule, ruleAgent: agent,
+    effectiveGuardEnabled: config.autoCompactEnabled && effectiveRule.enabled, waterlineRatio: 120000 / effectiveRule.maxContextTokens,
+    waterlineTone: 120000 / effectiveRule.maxContextTokens >= 0.75 ? 'warning' : 'success', needsCompact: false,
+    idleMs: 0, idleRequiredMs: effectiveRule.idleGateMinutes * 60_000, idleGateEnabled: effectiveRule.idleGateEnabled,
+    compactStatus: 'waterline_ok', compactCapability: agent === 'codex' && nativeEnabled ? 'engine_native_auto' : 'auto_supported'
+  }))
+  const agy = onlineSessions[0]
+  const idleMs = Date.now() - lastAgentReplyAt
+  if (agy.effectiveGuardEnabled && agy.idleGateEnabled && idleMs < agy.idleRequiredMs) {
+    onlineSessions.push({ ...agy, key: 'antigravity:idle', title: '超限会话静默倒计时', liveState: 'done', isActivelyRunning: false,
+      currentContext: agy.effectiveRule.maxContextTokens + 40_000, waterlineRatio: 1.25, waterlineTone: 'danger', needsCompact: true,
+      compactStatus: 'waiting_idle', idleBlockedReason: 'waiting_idle', idleMs, lastAgentReplyAt })
+  }
   return { config, compactRulesByAgent: config.compactRulesByAgent, guardConfigRevision: revision,
-    codexEngineSync: { requested: config.compactRulesByAgent.codex.syncNativeConfig, enabled: true, synced: true, configuredLimit: config.compactRulesByAgent.codex.maxContextTokens,
+    codexEngineSync: { requested, enabled: nativeEnabled, synced: nativeEnabled, configuredLimit: nativeEnabled ? codex.maxContextTokens : null, ...(yielded ? { yielded: true } : {}),
       configPath: 'C:/Users/这是一段很长的用户目录名称/包含长路径和中文的隔离布局验证/.codex/config.toml' },
-    onlineSessions: Object.entries(config.compactRulesByAgent).map(([agent, effectiveRule]) => ({
-      key: agent + ':fixture', sessionId: 'fixture', orcaSessionId: agent, agent, title: '真实归属规则水位示例 · ' + agent,
-      workspace: '隔离UI夹具', liveKind: 'chat', liveState: 'working', isActivelyRunning: true, running: true,
-      currentContext: 120000, totalInputTokens: 50000000, turns: 10, toolSteps: 2, effectiveRule, ruleAgent: agent,
-      effectiveGuardEnabled: config.autoCompactEnabled && effectiveRule.enabled, waterlineRatio: 120000 / effectiveRule.maxContextTokens,
-      waterlineTone: 120000 / effectiveRule.maxContextTokens >= 0.75 ? 'warning' : 'success', needsCompact: false,
-      compactStatus: 'waterline_ok', compactCapability: agent === 'codex' ? 'engine_native_auto' : 'auto_supported'
-    })), hiddenIdleCount: 3, waitingCount: 0, compactDailyStat: { day: '2026-12-17', autoOk: 2, manualRemind: 0 }, compactLogs: [], scanning: false }
+    onlineSessions, hiddenIdleCount: 3, waitingCount: 0, compactDailyStat: { day: '2026-12-17', autoOk: 2, manualRemind: 0 }, compactLogs: [], scanning: false }
 }
 function request(name, input) {
   calls.push({ name, input })

@@ -11,7 +11,7 @@
       <div class="panel-nav">
         <nav class="tabbar" role="tablist" aria-label="omtc 视图">
           <button type="button" class="tab-btn active" id="nav-anatomy" role="tab" data-tab="anatomy" aria-controls="tab-anatomy" aria-selected="true">总览</button>
-          <button type="button" class="tab-btn" id="nav-guard" role="tab" data-tab="guard" aria-controls="tab-guard" aria-selected="false">守卫<span class="tab-badge hidden" id="guard-alert-count">0</span></button>
+          <button type="button" class="tab-btn" id="nav-guard" role="tab" data-tab="guard" aria-controls="tab-guard" aria-selected="false">压缩<span class="tab-badge hidden" id="guard-alert-count">0</span></button>
           <button type="button" class="tab-btn" id="nav-routing" role="tab" data-tab="routing" aria-controls="tab-routing" aria-selected="false">路由<span class="tab-badge hidden" id="routing-unmatched-tab-badge">0</span></button>
           <button type="button" class="tab-btn" id="nav-orchestration" role="tab" data-tab="orchestration" aria-controls="tab-orchestration" aria-selected="false">编排</button>
         </nav>
@@ -177,7 +177,7 @@
           </div>
         </section>
 
-        <!-- Tab 3: 自动压缩守卫 -->
+        <!-- Tab 2: 压缩 -->
         <section id="tab-guard" class="tab-panel" role="tabpanel" aria-labelledby="nav-guard">
           <div class="guard-global-row">
             <label class="guard-waiting-toggle"><input type="checkbox" id="cfg-guard-show-waiting" /> 包含等待输入会话</label>
@@ -192,6 +192,22 @@
             <div class="guard-editor-head">
               <div><strong id="guard-rule-title">Antigravity</strong> <span id="guard-rule-location" class="pill pill-muted">独立规则</span></div>
               <label class="toggle sm" title="当前客户端独立开关"><input type="checkbox" id="guard-rule-enabled" data-rule-field="enabled" aria-label="当前客户端独立开关" /><span class="toggle-track"></span></label>
+            </div>
+            <div id="guard-idle-card" class="guard-idle-card">
+              <div class="guard-idle-head">
+                <label class="guard-waiting-toggle"><input id="guard-rule-idle-enabled" type="checkbox" data-rule-field="idleGateEnabled" /> 空闲静默等待门禁</label>
+                <span class="pill pill-warning">优先级高于长度</span>
+              </div>
+              <div class="guard-idle-presets" role="group" aria-label="空闲静默时长预设">
+                <button type="button" class="chip-btn" data-idle-preset="2" aria-pressed="false">2m</button>
+                <button type="button" class="chip-btn" data-idle-preset="3" aria-pressed="false">3m</button>
+                <button type="button" class="chip-btn" data-idle-preset="5" aria-pressed="false">5m</button>
+                <button type="button" class="chip-btn" data-idle-preset="10" aria-pressed="false">10m</button>
+              </div>
+              <div class="guard-slider-group">
+                <input id="guard-rule-idle-minutes-range" type="range" min="1" max="60" step="1" data-rule-field="idleGateMinutes" aria-label="空闲静默分钟数滑杆" />
+                <div class="guard-stepper"><button type="button" data-rule-step="idleGateMinutes" data-delta="-1" aria-label="静默减少一分钟">−</button><input id="guard-rule-idle-minutes" type="number" min="1" max="60" step="1" data-rule-field="idleGateMinutes" aria-label="空闲静默分钟数" /><span>m</span><button type="button" data-rule-step="idleGateMinutes" data-delta="1" aria-label="静默增加一分钟">+</button></div>
+              </div>
             </div>
             <div class="guard-presets" role="group" aria-label="当前客户端预设">
               <button type="button" class="chip-btn" data-guard-preset="aggressive"><span class="preset-label"><svg class="ui-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" /></svg><span>省流激进</span></span><small>120k / 25轮</small></button>
@@ -231,7 +247,7 @@
           </div>
 
           <div class="section-header section-header-wrap">
-            <span class="section-title">运行中会话实时上下文水位榜</span>
+            <span class="section-title">会话实时上下文水位榜</span>
             <span class="pill pill-muted" id="online-count-badge">运行中 0 · 已隐藏 0 个闲置/历史会话</span>
           </div>
           <div id="online-waterline-list" class="waterline-list"></div>

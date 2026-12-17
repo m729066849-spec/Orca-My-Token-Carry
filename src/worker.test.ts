@@ -66,13 +66,18 @@ import { assembleLedger, evaluateCompactNeed } from './audit'
 import { compactAgent, normalizeCompactRules, validateCompactPatch, waterlineTone, type CompactAgent } from './compact-rules'
 
 
-function transportTestRules(syncNativeConfig = true) {
+function immediateTestRules(syncNativeConfig = true) {
   const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
-  for (const rule of Object.values(rules)) { rule.maxContextTokens = 150000; rule.maxTurnsInterval = 40 }
+  for (const rule of Object.values(rules)) rule.idleGateEnabled = false
   rules.codex.syncNativeConfig = syncNativeConfig
   return rules
 }
 
+function transportTestRules(syncNativeConfig = true) {
+  const rules = immediateTestRules(syncNativeConfig)
+  for (const rule of Object.values(rules)) { rule.maxContextTokens = 150000; rule.maxTurnsInterval = 40 }
+  return rules
+}
 
 
 const workspaces: Workspace[] = [
@@ -106,6 +111,10 @@ function measured(id: string, patch: Partial<Measurement> = {}): Measurement {
     totalInputTokens: 240_000,
     totalTokens: 260_000,
     updatedAt: 1000,
+    lastAgentReplyAt: 1000,
+    pendingToolCalls: 0,
+    awaitingAgentReply: false,
+    safePoint: true,
     toolOutputBytes: 40_000,
     toolCalls: 4,
     readCalls: 3,
@@ -403,7 +412,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.5.0')
+  assert.equal(manifest.version, '0.5.1')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -1691,6 +1700,7 @@ test('Bot Chat opens its native tab, falls back for closed and failed opens, and
 
 test('Codex engine sync publishes the saved threshold and skips duplicate safe-point dispatch', async () => {
   const { worker, host, kernel, codexConfigPath } = await createFixture({
+    storage: { compactRulesByAgent: immediateTestRules() },
     raw: [measured('engine-native', { currentContext: 185_000, turns: 50 })],
     links: new Map([['engine-native', chatLink('engine-chat', 'engine-native')]]),
     liveAgents: [liveChat('engine-chat', 'codex')],
@@ -1775,6 +1785,7 @@ test('reports Codex TOML filesystem errors in guard state and preserves manual f
   try {
     const { worker } = await createFixture({
       codexConfigPath: dir,
+      storage: { compactRulesByAgent: immediateTestRules() },
       liveAgents: [liveChat('unwritable-chat', 'codex')]
     })
     try {
@@ -1800,6 +1811,7 @@ test('Antigravity sends the bare slash command on both the safe point and manual
   const native = 'agy-native'
   const key = agent + ':' + native
   const { worker, host, kernel } = await createFixture({
+    storage: { compactRulesByAgent: immediateTestRules() },
     raw: [measured(native, { agent, currentContext: 175_000 })],
     links: new Map([[native, chatLink(orcaSessionId, native)]]),
     liveAgents: [liveChat(orcaSessionId, agent)]
@@ -1917,6 +1929,7 @@ test('keeps the real 334574 Codex request above the guard limit', async () => {
   } } }))
   const terminal = { ...liveChat('codex-pty', 'codex'), nativeId: 'large-request', kind: 'terminal' as const, terminalId: 't-large-request' }
   const { worker } = await createFixture({
+    storage: { compactRulesByAgent: immediateTestRules(false) },
     raw: [parser.finish()!],
     links: new Map([['large-request', chatLink('codex-pty', 'large-request', { kind: 'terminal' })]]),
     liveAgents: [terminal]
@@ -2101,10 +2114,11 @@ test('derives pending, manual, and dispatched guard statuses from channel and co
 })
 
 test('aborts automatic compact when the scan observes the next turn already working', async () => {
-  const rows = [measured('race', { agent: 'claude', currentContext: 175_000 })]
+  const rows = [measured('race', { agent: 'claude', currentContext: 275_000 })]
   const event = { workspaceId: 'local', paneKey: 'old-race-pane', sessionId: 'race', receivedAt: 3000 }
   let startNextTurn: (() => Promise<void>) | undefined
   const { worker, host, kernel } = await createFixture({
+    storage: { compactRulesByAgent: immediateTestRules() },
     raw: rows,
     links: new Map([['race', chatLink('race-chat', 'race')]]),
     liveAgents: [liveChat('race-chat', 'claude')],
@@ -2426,7 +2440,7 @@ test('clearing the managed Codex threshold preserves BOM, comments and table-loc
 })
 
 test('guard switch persists in own storage, overrides stale settings after restart and restores Codex threshold', async () => {
-  const first = await createFixture()
+  const first = await createFixture({ storage: { compactRulesByAgent: immediateTestRules() } })
   let storage: Record<string, JsonValue>
   try {
     await assert.rejects(first.worker.request('guard.setEnabled', { enabled: 'false' } as never))
@@ -2456,6 +2470,7 @@ for (const agent of ['claude', 'antigravity', 'codex']) {
   test(`disabled guard suppresses automatic ${agent} chat sends and reminders and can be re-enabled`, async () => {
     const native = 'guard-' + agent, chatId = 'chat-' + agent
     const fixture = await createFixture({
+      storage: { compactRulesByAgent: immediateTestRules(false) },
       raw: [measured(native, { agent, currentContext: 290_000 })],
       liveAgents: [liveChat(chatId, agent)], links: new Map([[native, chatLink(chatId, native)]]),
       settings: { syncCodexAutoCompactLimit: false }
@@ -2482,7 +2497,7 @@ test('guard close during an in-progress scan cancels the pending automatic termi
   let release: (() => void) | undefined
   let scanning = false
   const rows = [measured('race', { currentContext: 190_000 })]
-  const fixture = await createFixture({ raw: rows, onScan: async () => {
+  const fixture = await createFixture({ storage: { compactRulesByAgent: transportTestRules(false) }, raw: rows, onScan: async () => {
     if (scanning) await new Promise<void>(resolve => { release = resolve })
     return rows
   } })
@@ -2663,7 +2678,7 @@ test('v0.4 rule patches serialize per-client deltas, reject stale revisions and 
 
 for (const agent of ['claude', 'antigravity'] as const) {
   test(`v0.4 ${agent} remind never sends on terminal or Chat, manual remains available`, async () => {
-    const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+    const rules = immediateTestRules()
     rules[agent].action = 'remind'
     const native = 'remind-' + agent, chat = 'chat-' + agent
     const fixture = await createFixture({ storage: { compactRulesByAgent: rules }, raw: [measured(native, { agent, currentContext: 350000 })], links: new Map([[native, chatLink(chat, native)]]), liveAgents: [liveChat(chat, agent)] })
@@ -2695,7 +2710,7 @@ for (const changedAgent of ['claude', 'codex'] as const) {
   test(`v0.4 scanning Claude candidate is ${changedAgent === 'claude' ? 'cancelled' : 'retained'} when ${changedAgent} changes`, async () => {
     let release: (() => void) | undefined, block = false
     const rows = [measured('isolated-race', { agent: 'claude', currentContext: 350000 })]
-    const fixture = await createFixture({ raw: rows, onScan: async () => { if (block) await new Promise<void>(resolve => { release = resolve }); return rows } })
+    const fixture = await createFixture({ storage: { compactRulesByAgent: immediateTestRules() }, raw: rows, onScan: async () => { if (block) await new Promise<void>(resolve => { release = resolve }); return rows } })
     try {
       const event = { workspaceId: 'local', terminalId: 't-isolated-race', paneKey: 'isolation', sessionId: 'isolated-race', receivedAt: 1 }
       await fixture.worker.emit('agent.status.changed', { ...event, state: 'working' })
@@ -2715,7 +2730,7 @@ for (const changedAgent of ['claude', 'codex'] as const) {
 
 for (const master of [false, true]) for (const enabled of [false, true]) for (const syncNativeConfig of [false, true]) {
   test(`v0.4 native conjunction master=${master} codex=${enabled} sync=${syncNativeConfig}`, async () => {
-    const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+    const rules = immediateTestRules()
     rules.codex.enabled = enabled
     rules.codex.syncNativeConfig = syncNativeConfig
     const fixture = await createFixture({ storage: { compactRulesByAgent: rules, autoCompactEnabled: master } })
@@ -2732,7 +2747,8 @@ test('v0.4 Codex ownership survives restarts, retracts managed values and preser
   const dir = await mkdtemp(join(tmpdir(), 'omtc-v04-ownership-')), path = join(dir, 'config.toml')
   try {
     await writeFile(path, '# user\nmodel_auto_compact_token_limit = 150000\n[profiles.work]\nmodel_auto_compact_token_limit = 9\n')
-    const first = await createFixture({ codexConfigPath: path })
+    const rules = immediateTestRules()
+    const first = await createFixture({ codexConfigPath: path, storage: { compactRulesByAgent: rules } })
     let saved: Record<string, JsonValue>
     try {
       assert.equal(await readCodexAutoCompactLimit(path), 200000)
@@ -2751,13 +2767,13 @@ test('v0.4 Codex ownership survives restarts, retracts managed values and preser
       assert.equal(await readCodexAutoCompactLimit(path), 333000)
       assert.equal(second.host.data().storage.compactCodexNativeManaged, undefined)
       assert.ok((await second.worker.request('guard.getState')).codexEngineSync.error)
-      assert.deepEqual((await second.worker.request('guard.getState')).compactRulesByAgent, DEFAULT_COMPACT_RULES_BY_AGENT)
+      assert.deepEqual((await second.worker.request('guard.getState')).compactRulesByAgent, rules)
     } finally { await second.worker.deactivate() }
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
 test('v0.4 unrelated configuration saves perform zero Codex file I/O', async () => {
-  const fixture = await createFixture()
+  const fixture = await createFixture({ storage: { compactRulesByAgent: immediateTestRules() } })
   try {
     // Removing the managed file detects even an unnecessary native read/reconcile.
     await rm(fixture.codexConfigPath)
@@ -2766,7 +2782,7 @@ test('v0.4 unrelated configuration saves perform zero Codex file I/O', async () 
     await fixture.worker.request('guard.preferences.patch', { guardShowWaiting: true })
     const config = await fixture.worker.request('dispatch.config.get')
     await fixture.worker.request('dispatch.config.save', { config: { ...config, compactCommand: '/compact custom' } })
-    await fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { maxTurnsInterval: 70, cooldownMs: 1000 } })
+    await fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { maxTurnsInterval: 70, cooldownMs: 1000, idleGateMinutes: 17 } })
     assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), null)
     assert.deepEqual(fixture.host.data().storage.compactCodexNativeManaged, { path: fixture.codexConfigPath, lastWrittenLimit: 200000 })
   } finally { await fixture.worker.deactivate() }
@@ -2790,7 +2806,7 @@ test('v0.4 failed initialization reads or migration writes cannot trigger native
 
 test('v0.4 native failure never rolls back a successfully persisted Codex rule', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'omtc-v04-error-'))
-  const fixture = await createFixture({ codexConfigPath: dir })
+  const fixture = await createFixture({ codexConfigPath: dir, storage: { compactRulesByAgent: immediateTestRules() } })
   try {
     const result = await fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { maxContextTokens: 230000 } })
     assert.equal(result.rule.maxContextTokens, 230000)
@@ -2800,7 +2816,7 @@ test('v0.4 native failure never rolls back a successfully persisted Codex rule',
 })
 
 test('v0.4 master pauses every remembered client without changing any rule', async () => {
-  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  const rules = immediateTestRules()
   rules.claude.enabled = false
   rules.antigravity.action = 'remind'
   const fixture = await createFixture({ storage: { compactRulesByAgent: rules } })
@@ -2821,7 +2837,7 @@ test('v0.4 master pauses every remembered client without changing any rule', asy
 
 test('v0.4 success cooldowns isolate each session and use that client time and turn requirements', async () => {
   let clock = 1000000, turns = 10
-  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  const rules = immediateTestRules()
   rules.claude.cooldownMs = 1000; rules.claude.cooldownTurns = 2
   rules.antigravity.cooldownMs = 5000; rules.antigravity.cooldownTurns = 1
   const rows = () => [measured('same', { agent: 'claude', currentContext: 350000, turns }), measured('other', { agent: 'claude', currentContext: 350000, turns }), measured('same', { agent: 'antigravity', currentContext: 350000, turns })]
@@ -2863,7 +2879,7 @@ test('v0.4 success cooldowns isolate each session and use that client time and t
 })
 
 test('v0.4 rules storage write failure restores runtime and never changes native limit', async () => {
-  const fixture = await createFixture()
+  const fixture = await createFixture({ storage: { compactRulesByAgent: immediateTestRules() } })
   try {
     fixture.host.respond('storage.set', (params: { key: string }) => {
       if (params.key === 'compactRulesByAgent') throw new Error('injected rule write failure')
@@ -2876,7 +2892,7 @@ test('v0.4 rules storage write failure restores runtime and never changes native
 })
 
 test('v0.4 failed managed retraction retains ownership and reports error while disabled', async () => {
-  const fixture = await createFixture()
+  const fixture = await createFixture({ storage: { compactRulesByAgent: immediateTestRules() } })
   try {
     const managed = fixture.host.data().storage.compactCodexNativeManaged
     await rm(fixture.codexConfigPath)
@@ -2952,13 +2968,300 @@ test('writes Codex thresholds only to the configured sandbox target', async () =
   const original = Buffer.from('\uFEFF# unrelated\r\nmodel_auto_compact_token_limit = 42\r\n')
   try {
     await writeFile(unrelated, original)
-    const { worker } = await createFixture({ codexConfigPath: target })
+    const { worker } = await createFixture({ codexConfigPath: target, storage: { compactRulesByAgent: immediateTestRules() } })
     try {
       assert.equal(await readCodexAutoCompactLimit(target), 200_000)
       await worker.request('guard.setEnabled', { enabled: false })
       assert.deepEqual(await readFile(unrelated), original)
     } finally { await worker.deactivate() }
   } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+async function waitForFixture(predicate: () => boolean | Promise<boolean>, message: string) {
+  for (let attempt = 0; attempt < 150; attempt++) {
+    if (await predicate()) return
+    await delay(10)
+  }
+  assert.fail(message)
+}
+
+test('v0.5.1 migrates three independent idle gates and validates their schema', () => {
+  const legacy = { antigravity: { maxContextTokens: 182000, maxTurnsInterval: 47, enabled: false },
+    codex: { maxContextTokens: 212000, maxTurnsInterval: 58, syncNativeConfig: false },
+    claude: { maxContextTokens: 242000, maxTurnsInterval: 67, action: 'remind' } }
+  const migrated = normalizeCompactRules(legacy)
+  for (const [agent, minutes] of [['antigravity', 3], ['codex', 5], ['claude', 3]] as const) {
+    assert.deepEqual(migrated[agent], { ...DEFAULT_COMPACT_RULES_BY_AGENT[agent], ...legacy[agent], idleGateEnabled: true, idleGateMinutes: minutes })
+    for (const idleGateMinutes of [0, 61, 1.5]) assert.throws(() => validateCompactPatch(agent, { idleGateMinutes }))
+    assert.throws(() => validateCompactPatch(agent, { idleGateEnabled: 'true' }))
+    for (const idleGateMinutes of [1, 60]) {
+      const patch = { idleGateEnabled: false, idleGateMinutes }
+      assert.deepEqual(validateCompactPatch(agent, patch), { agent, patch })
+    }
+  }
+  assert.deepEqual(normalizeCompactRules(migrated), migrated)
+  const js = readFileSync('src/panel-ui.js', 'utf8')
+  const defaults = runInNewContext(js.slice(js.indexOf('const GUARD_AGENTS'), js.indexOf('const guardSaveTimers')) + '\nGUARD_DEFAULTS')
+  assert.deepEqual(structuredClone(defaults), DEFAULT_COMPACT_RULES_BY_AGENT)
+})
+
+test('v0.5.1 idle timer wakes one oversized session and never dispatches a short session', async () => {
+  let clock = 1_000_000
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  rules.claude.idleGateMinutes = 1
+  const raw = [measured('idle-over', { agent: 'claude', currentContext: 320_000, lastAgentReplyAt: clock, updatedAt: clock }),
+    measured('idle-short', { agent: 'claude', currentContext: 45_000 })]
+  const fixture = await createFixture({ raw, now: () => clock, storage: { compactRulesByAgent: rules } })
+  const { worker, host } = fixture
+  try {
+    const event = { workspaceId: 'local', paneKey: 'idle-over', terminalId: 't-idle-over', sessionId: 'idle-over' }
+    await worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+    clock += 1_000
+    await worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+    const waiting = await worker.request('guard.getState')
+    const row = waiting.onlineSessions.find(item => item.key === 'claude:idle-over')
+    assert.equal(row?.compactStatus, 'waiting_idle')
+    assert.equal(row?.idleBlockedReason, 'waiting_idle')
+    assert.equal(row?.idleMs, 0)
+    assert.equal(row?.idleRequiredMs, 60_000)
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    assert.equal(host.callsOf('notifications.show').length, 0)
+    assert.deepEqual(waiting.compactLogs, [])
+    assert.equal(host.data().storage.compactCooldowns, undefined)
+    assert.equal(host.data().storage.compactAssistAt, undefined)
+
+    clock += 59_750
+    await worker.request('guard.preferences.patch', { guardShowWaiting: true })
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+    clock += 250
+    await waitForFixture(() => host.callsOf('notifications.show').length === 1, 'The idle timer did not dispatch')
+    clock += 2 * 60 * 60_000
+    await worker.request('guard.preferences.patch', { guardShowWaiting: false })
+    const finished = await worker.request('guard.getState')
+    assert.equal(finished.compactLogs.length, 1)
+    assert.equal(finished.compactLogs[0].sessionKey, 'claude:idle-over')
+    assert.equal(host.callsOf('terminal.sendText').length, 1)
+    assert.equal((await worker.request('dispatch.get')).sessions.find(item => item.key === 'claude:idle-short')?.needsCompact, false)
+  } finally { await worker.deactivate() }
+})
+
+test('v0.5.1 all three parsers block pending tools and unanswered prompts until the next completed turn', async () => {
+  const rowsByAgent = {
+    claude: {
+      call: { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'old', name: 'Read' }] } },
+      output: { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'old', content: '' }] } },
+      prompt: { type: 'user', message: { content: [{ type: 'text', text: 'Next turn' }] } },
+      reply: { type: 'assistant', message: { content: [{ type: 'text', text: 'Done' }], stop_reason: 'end_turn' } }
+    },
+    codex: {
+      call: { type: 'response_item', payload: { type: 'function_call', call_id: 'old', name: 'read' } },
+      output: { type: 'response_item', payload: { type: 'function_call_output', call_id: 'old', output: '' } },
+      prompt: { type: 'event_msg', payload: { type: 'user_message', message: 'Next turn' } },
+      reply: { type: 'event_msg', payload: { type: 'turn_complete' } }
+    },
+    antigravity: {
+      call: { type: 'PLANNER_RESPONSE', tool_calls: [{ call_id: 'old', name: 'read' }] },
+      output: { type: 'GENERIC', content: '' },
+      prompt: { type: 'USER_INPUT', content: 'Next turn' },
+      reply: { type: 'PLANNER_RESPONSE', response: 'Done' }
+    }
+  }
+  const stamp = '2026-12-17T08:00:00.000Z'
+  const raw: Measurement[] = []
+  for (const agent of ['claude', 'codex', 'antigravity'] as const) {
+    const parser = transcriptParser(agent, `safe-${agent}`)
+    const append = (line: object, timestamp = stamp) => parser.add(JSON.stringify({ ...line, timestamp }))
+    const { call, output, prompt, reply } = rowsByAgent[agent]
+    append(call)
+    const pending = parser.finish()!
+    assert.equal(pending.pendingToolCalls, 1)
+    assert.equal(pending.awaitingAgentReply, true)
+    assert.equal(pending.lastAgentReplyAt, Date.parse(stamp))
+    raw.push({ ...pending, currentContext: 400_000 })
+    append(output)
+    assert.equal(parser.finish()!.pendingToolCalls, 0)
+    assert.equal(parser.finish()!.safePoint, false)
+    append(call)
+    assert.equal(parser.finish()!.pendingToolCalls, 1)
+    append(prompt)
+    const unanswered = parser.finish()!
+    assert.equal(unanswered.pendingToolCalls, 0)
+    assert.equal(unanswered.awaitingAgentReply, true)
+    assert.equal(unanswered.safePoint, false)
+    raw.push({ ...unanswered, id: `prompt-${agent}`, currentContext: 400_000 })
+    const finishedAt = '2026-12-17T08:01:00.000Z'
+    append(reply, finishedAt)
+    const finished = parser.finish()!
+    assert.equal(finished.lastAgentReplyAt, Date.parse(finishedAt))
+    assert.equal(finished.pendingToolCalls, 0)
+    assert.equal(finished.awaitingAgentReply, false)
+    const ledger = assembleLedger([], workspaces, [{ ...finished, fileMtimeMs: Date.parse(finishedAt) + 5000 }], [], [], configDefaults)
+    assert.equal(ledger[0].safePoint, true)
+    assert.equal(ledger[0].lastAgentReplyAt, Date.parse(finishedAt))
+  }
+  const fixture = await createFixture({ raw, now: () => Date.parse(stamp) + 11 * 60_000 })
+  try {
+    await waitForFixture(async () => !(await fixture.worker.request('guard.getState')).scanning, 'The transcript scan did not finish')
+    const { sessions } = await fixture.worker.request('dispatch.get')
+    for (const row of sessions) {
+      assert.equal(row.needsCompact, true)
+      assert.equal(row.idleBlockedReason, 'pending_tool')
+    }
+    assert.equal(sessions.length, 6)
+    assert.deepEqual((await fixture.worker.request('guard.getState')).compactLogs, [])
+    assert.equal(fixture.host.callsOf('terminal.sendText').length, 0)
+    assert.equal(fixture.host.callsOf('notifications.show').length, 0)
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('v0.5.1 indexed activity resets silence and a verification scan rechecks rules and live state', async () => {
+  let clock = 1_000_000
+  let measurement = measured('idle-race', { agent: 'claude', currentContext: 350_000, updatedAt: clock, lastAgentReplyAt: clock })
+  let pauseNext = false
+  let release: (() => void) | undefined
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  rules.claude.idleGateMinutes = 1
+  const fixture = await createFixture({ raw: [measurement], storage: { compactRulesByAgent: rules }, now: () => clock,
+    onScan: async () => {
+      if (pauseNext) { pauseNext = false; await new Promise<void>(resolve => { release = resolve }) }
+      return [measurement]
+    }
+  })
+  const { worker, host } = fixture
+  const event = { workspaceId: 'local', paneKey: 'idle-race', terminalId: 't-idle-race', sessionId: 'idle-race' }
+  const row = async () => (await worker.request('dispatch.get')).sessions.find(item => item.key === 'claude:idle-race')!
+  try {
+    await waitForFixture(async () => Boolean(await row()), 'The initial ledger row is missing')
+    for (const change of [{ currentContext: 351_000 }, { turns: 13 }, { updatedAt: clock + 1 }]) {
+      clock += 10_000
+      assert.equal((await row()).idleMs, 10_000)
+      measurement = { ...measurement, ...change }
+      await worker.request('dispatch.refresh')
+      await waitForFixture(async () => (await row()).idleMs === 0, 'Indexed activity did not reset the idle timer')
+    }
+    clock += 10_000
+    await worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+    assert.equal((await row()).idleMs, 0)
+    await worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+    for (const change of ['minutes', 'master', 'rule', 'working'] as const) {
+      release = undefined
+      pauseNext = true
+      clock += 60_000
+      await worker.request('guard.preferences.patch', { guardShowWaiting: true })
+      await waitForFixture(() => Boolean(release), `No verification scan started for ${change}`)
+      if (change === 'minutes') await worker.request('guard.rules.patch', { agent: 'claude', patch: { idleGateMinutes: 2 } })
+      if (change === 'master') await worker.request('guard.setEnabled', { enabled: false })
+      if (change === 'rule') await worker.request('guard.rules.patch', { agent: 'claude', patch: { enabled: false } })
+      if (change === 'working') await worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+      release!()
+      await waitForFixture(async () => !(await worker.request('guard.getState')).scanning, 'The verification scan remained pending')
+      assert.equal(host.callsOf('terminal.sendText').length, 0, change)
+      assert.equal(host.callsOf('notifications.show').length, 0, change)
+      assert.deepEqual((await worker.request('guard.getState')).compactLogs, [], change)
+      if (change !== 'working') {
+        await worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+        await worker.request('guard.rules.patch', { agent: 'claude', patch: { enabled: true, idleGateMinutes: 1 } })
+        await worker.request('guard.setEnabled', { enabled: true })
+        await worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+      }
+    }
+  } finally { release?.(); await worker.deactivate() }
+})
+
+test('v0.5.1 Codex yields by default, retracts owned limits, and preserves external changes', async () => {
+  const { worker, host, codexConfigPath } = await createFixture()
+  try {
+    const initial = (await worker.request('guard.getState')).codexEngineSync
+    assert.equal(initial.yielded, true)
+    assert.equal(initial.enabled, false)
+    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), null)
+    const patch = (idleGateEnabled: boolean) => worker.request('guard.rules.patch', { agent: 'codex', patch: { idleGateEnabled } })
+    const native = await patch(false)
+    assert.equal(native.codexEngineSync.enabled, true)
+    assert.equal('yielded' in native.codexEngineSync, false)
+    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 200_000)
+    assert.equal((await patch(true)).codexEngineSync.operation, 'clear')
+    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), null)
+    assert.equal(host.data().storage.compactCodexNativeManaged, undefined)
+    await patch(false)
+    const external = 'model_auto_compact_token_limit = 300000\n'
+    await writeFile(codexConfigPath, external)
+    assert.equal((await patch(true)).codexEngineSync.yielded, true)
+    assert.equal(await readFile(codexConfigPath, 'utf8'), external)
+    await worker.request('guard.rules.patch', { agent: 'codex', patch: { idleGateMinutes: 17 } })
+    assert.equal(await readFile(codexConfigPath, 'utf8'), external)
+    await patch(false)
+    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 200_000)
+  } finally { await worker.deactivate() }
+})
+
+test('v0.5.1 compression tab preserves DOM IDs and renders presets, countdown, and Smart-Yield without literal Emoji', async () => {
+  const baseline = spawnSync('git', ['show', '2d6eb7b7d0363bea573ae58b2caea2a76b901ac4:src/panel.html'], { encoding: 'utf8' })
+  assert.equal(baseline.status, 0)
+  const ids = (html: string) => Array.from(html.matchAll(/\bid="([^"]+)"/g), match => match[1])
+  const html = readFileSync('src/panel.html', 'utf8')
+  const legacyIds = new Set(ids(baseline.stdout))
+  assert.equal(legacyIds.size, 96)
+  assert.deepEqual(ids(html).filter(id => legacyIds.has(id)), [...legacyIds])
+  for (const id of ['guard-idle-card', 'guard-rule-idle-enabled', 'guard-rule-idle-minutes-range', 'guard-rule-idle-minutes']) assert.ok(ids(html).includes(id))
+  assert.match(html, /id="nav-guard"[^>]+>压缩</)
+  assert.deepEqual(Array.from(html.matchAll(/data-idle-preset="(\d+)"/g), match => match[1]), ['2', '3', '5', '10'])
+  const tracked = spawnSync('git', ['ls-files', '-z'], { encoding: 'utf8' })
+  assert.equal(tracked.status, 0)
+  const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
+  const frozenPaths = new Set(['orca-plugin.json', 'src/orchestration.mjs'])
+  const scanPaths = tracked.stdout.split('\0').map(path => path.replaceAll('\\', '/')).filter(path =>
+    !frozenPaths.has(path) && /\.(?:ts|mts|js|mjs|html|css|json|md|ps1)$/.test(path))
+  for (const path of scanPaths) {
+    assert.equal(emojiRegex.test(readFileSync(path, 'utf8')), false, path)
+  }
+
+  const source = readFileSync('src/panel-ui.js', 'utf8').replace(/void boot\(\)\s*$/, '')
+  const listeners = new Map<string, (event: unknown) => void>()
+  const makeElement = (selector: string) => ({ textContent: '', innerHTML: '', className: '', dataset: {} as Record<string, string>,
+    title: '', disabled: false, classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {}, addEventListener(name: string, fn: (event: unknown) => void) { listeners.set(selector + ':' + name, fn) }
+  })
+  const elements = new Map<string, ReturnType<typeof makeElement>>()
+  const element = (selector: string) => {
+    if (!elements.has(selector)) elements.set(selector, makeElement(selector))
+    return elements.get(selector)!
+  }
+  let tick: (() => void) | undefined, clock = 1_000_000
+  const label = { textContent: '', parentElement: { title: '' }, dataset: { guardIdleLabel: 'codex:idle' } }
+  const metric = { textContent: '', dataset: { guardIdleElapsed: 'codex:idle' } }
+  const requests: unknown[] = []
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  const api = runInNewContext(source + '\n;({ state, bindGuardEditor, renderGuardTab, setActiveTab })', {
+    document: { querySelector: element, querySelectorAll: (selector: string) => selector === '[data-guard-idle-label]' ? [label] : selector === '[data-guard-idle-elapsed]' ? [metric] : [] },
+    structuredClone, setTimeout, clearTimeout, Date: { now: () => clock },
+    setInterval(fn: () => void) { tick = fn; return 1 }, clearInterval() { tick = undefined },
+    orca: { plugin: { async request(name: string, input: { patch: object }) {
+      if (name === 'guard.rules.patch') { requests.push(input.patch); Object.assign(rules.codex, input.patch) }
+      if (name === 'guard.getState') return { compactRulesByAgent: rules, guardConfigRevision: 1, codexEngineSync: { yielded: true }, onlineSessions: [] }
+      return { compactRulesByAgent: rules, guardConfigRevision: 1, codexEngineSync: { yielded: true } }
+    } } }
+  })
+  api.state.activeTab = 'guard'
+  api.state.guardEditorAgent = 'codex'
+  api.state.guardFetchedAt = clock
+  api.state.guard = { compactRulesByAgent: rules, guardConfigRevision: 1, codexEngineSync: { yielded: true },
+    onlineSessions: [{ key: 'codex:idle', agent: 'codex', title: 'Idle', workspace: 'Fixture', effectiveRule: rules.codex,
+      idleGateEnabled: true, idleMs: 12_000, idleRequiredMs: 300_000, compactStatus: 'waiting_idle', needsCompact: true }]
+  }
+  api.bindGuardEditor()
+  api.renderGuardTab()
+  assert.equal(element('#codex-sync-badge').textContent, '智能让位（等静默）')
+  assert.match(element('#online-waterline-list').innerHTML, /超限 · 等静默 4m 48s/)
+  clock += 1000
+  tick!()
+  assert.equal(label.textContent, '超限 · 等静默 4m 47s')
+  assert.equal(metric.textContent, '已静默 0m 13s / 5m')
+  listeners.get('#guard-rule-editor:click')!({ target: { closest: (selector: string) => selector === '[data-idle-preset]' ? { dataset: { idlePreset: '10' } } : null } })
+  await waitForFixture(() => requests.length > 0, 'The preset did not save immediately')
+  assert.deepEqual(structuredClone(requests), [{ idleGateMinutes: 10 }])
+  api.setActiveTab('anatomy')
+  assert.equal(tick, undefined)
 })
 
 test('v0.5.0 ships zero literal Emoji across UI sources, native chrome, and runtime status bar', async () => {

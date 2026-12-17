@@ -1,6 +1,11 @@
-# omtc v0.5.0
+# omtc v0.5.1
 
 omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` 插件 ID 与既有配置），点击右下角状态栏 `omtc` 胶囊即可单实例 Toggle 独立悬浮窗。页面通过本机 `127.0.0.1` 回环 HTTP + SSE 驱动，全面对齐 Orca `.dark` 视觉体系且零外部网络依赖。
+
+## v0.5.1 核心升级
+
+- 顶栏第二页签更名为**压缩**。三端独立开关与预设支持 1–60 分钟静默等待，Antigravity、Codex、Claude 默认分别等待 **3、5、3 分钟**。超出上下文或轮数阈值后，只有工具调用全部配对、助手已收口且会话持续静默到期，才会自动下发或提醒。水位榜实时显示已静默时长和剩余时间。
+- Codex 开启静默门禁时进入**智能让位**，撤销 omtc 托管的原生阈值，保留外部值。关闭静默门禁后，总闸、Codex 单端规则与原生同步均开启时恢复托管阈值。
 
 ## v0.5.0 核心升级
 
@@ -25,13 +30,13 @@ omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` �
    - 路由页配置主路由和多级备选并展示 Orca 内核模型同步状态；编排页独立管理 Bot（`~/.orca/bots/*/SOUL.md` 托管块）与 Harness（`agent.prompt.before` 与 `omtc-orchestration` MCP）注入开关与正文。
 4. **跨机导出导入与 Agent 深度分析闭环**：
    - 导出抽屉预取 `omcz-routes.v1`（自动剥离模型路由组前缀），支持同步保存或一键复制；导入支持文件选择/文本粘贴与三层智能匹配并标红空选未匹配项；一键生成脱敏会话摘要 `~/.orca/omcz-session-digest.json` 与提示词并监听 `~/.orca/omcz-agent-routes.json`。
-5. **自动/手动压缩守卫（三端独立规则）**：
+5. **自动与手动压缩（三端独立规则）**：
    - 分别为 Antigravity、Codex、Claude 保存规则：默认为 **160k / 35轮、200k / 50轮、240k / 50轮**（轮次触发需当前上下文 ≥50k，默认冷却 180 秒 / 8 轮）。
-   - 总闸暂停全部自动动作与提醒，保留三端记忆；Codex 原生阈值仅在总闸、Codex 单端与原生同步均开启时写入 `~/.codex/config.toml`，关闭任一条件撤销 omtc 托管键并保留外部修改；Manifest 仅升级版本至 `0.5.0`，全部 `contributes` 与 9 项权限保持不变以支持免重授权热更新。
+   - 总闸暂停全部自动动作与提醒，保留三端规则。Manifest 版本为 `0.5.1`，沿用原有 `contributes` 与 9 项权限以支持免重授权热更新。
 
 ## 隔离夹具与开发校验
 
-隔离布局夹具可运行 `node test/guard-ui-server.mjs`，在打印的回环地址以 `480×820` 视口复现四个页签、长路径、路由保存与 SSE 状态更新；夹具仅修改内存，不连接真实会话或 Codex 配置。
+隔离布局夹具可运行 `node test/guard-ui-server.mjs`，在打印的回环地址以 `480×820` 和 `375×820` 视口检查静默倒计时、预设保存和 Codex 智能让位。夹具状态保存在内存中。
 
 ```powershell
 node --check src/panel-ui.js

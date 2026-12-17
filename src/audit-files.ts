@@ -112,7 +112,7 @@ async function parse(file: Candidate, signal: AbortSignal, previous?: Cursor): P
   if (stream.bytesRead !== file.size - (prior?.end ?? 0)) throw new Error('Transcript changed size during reading')
   const cleanEnd = !line && !oversizedBytes && suffix.at(-1) === 10
   if (!cleanEnd) accept('', true)
-  const data = parser.finish()
+  const data = parser.finish(file.mtimeMs)
   if (data) data.updatedAt ||= file.mtimeMs
   return {
     data,
@@ -178,7 +178,7 @@ export function createFileAudit() {
           const previous = cursors.get(file.path)
           cursors.delete(file.path)
           const { data, cursor } = await parse({ ...file, ...latest }, signal, previous)
-          if (data) files.set(file.path, { ...latest, data })
+          if (data) files.set(file.path, { ...latest, data: { ...data, fileMtimeMs: latest.mtimeMs } })
           if (cursor && cursor.mtimeMs >= Date.now() - HOT_WINDOW_MS) {
             if (cursors.size >= HOT_FILES) {
               const oldest = [...cursors].sort((a, b) => a[1].mtimeMs - b[1].mtimeMs)[0]

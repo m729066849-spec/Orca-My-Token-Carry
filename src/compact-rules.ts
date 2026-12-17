@@ -2,6 +2,8 @@ export const compactAgents = ['antigravity', 'codex', 'claude'] as const
 export type CompactAgent = typeof compactAgents[number]
 export type CompactRuleBase = {
   enabled: boolean
+  idleGateEnabled: boolean
+  idleGateMinutes: number
   maxContextTokens: number
   maxTurnsInterval: number
   cooldownMs: number
@@ -12,9 +14,9 @@ export type CodexCompactRule = CompactRuleBase & { syncNativeConfig: boolean }
 export type CompactRule = ActionCompactRule | CodexCompactRule
 export type CompactRulesByAgent = { claude: ActionCompactRule; codex: CodexCompactRule; antigravity: ActionCompactRule }
 export const DEFAULT_COMPACT_RULES_BY_AGENT: CompactRulesByAgent = {
-  antigravity: { enabled: true, maxContextTokens: 160000, maxTurnsInterval: 35, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 },
-  codex: { enabled: true, maxContextTokens: 200000, maxTurnsInterval: 50, syncNativeConfig: true, cooldownMs: 180000, cooldownTurns: 8 },
-  claude: { enabled: true, maxContextTokens: 240000, maxTurnsInterval: 50, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 }
+  antigravity: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 160000, maxTurnsInterval: 35, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 },
+  codex: { enabled: true, idleGateEnabled: true, idleGateMinutes: 5, maxContextTokens: 200000, maxTurnsInterval: 50, syncNativeConfig: true, cooldownMs: 180000, cooldownTurns: 8 },
+  claude: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 240000, maxTurnsInterval: 50, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 }
 }
 export function compactAgent(raw: string): CompactAgent | null {
   const id = raw.toLowerCase()
@@ -27,13 +29,13 @@ export function getRuleForAgent(rules: CompactRulesByAgent, agent: string): Comp
 }
 export const compactRuleRanges = {
   maxContextTokens: [20000, 1000000], maxTurnsInterval: [5, 500],
-  cooldownMs: [0, 3600000], cooldownTurns: [0, 500]
+  cooldownMs: [0, 3600000], cooldownTurns: [0, 500], idleGateMinutes: [1, 60]
 } as const
 function record(raw: unknown): Record<string, unknown> {
   return raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
 }
 function validField(agent: CompactAgent, key: string, value: unknown): boolean {
-  if (key === 'enabled' || (agent === 'codex' && key === 'syncNativeConfig')) return typeof value === 'boolean'
+  if (key === 'enabled' || key === 'idleGateEnabled' || (agent === 'codex' && key === 'syncNativeConfig')) return typeof value === 'boolean'
   if (agent !== 'codex' && key === 'action') return value === 'auto' || value === 'remind'
   const range = compactRuleRanges[key as keyof typeof compactRuleRanges]
   return Boolean(range && typeof value === 'number' && Number.isSafeInteger(value) && value >= range[0] && value <= range[1])

@@ -55,6 +55,11 @@ export type Measurement = {
   workspaceLabel?: string
   createdAt?: number
   updatedAt: number
+  lastAgentReplyAt: number
+  pendingToolCalls: number
+  awaitingAgentReply: boolean
+  safePoint: boolean
+  fileMtimeMs?: number
   turns?: number
   toolSteps?: number
   totalInputTokens?: number
@@ -79,6 +84,11 @@ export type LedgerSession = Omit<SessionRow, 'compactCapability' | 'compactStatu
   paneKey: string | null
   durationMs: number | null
   toolCalls: number | null
+  lastAgentReplyAt: number
+  pendingToolCalls: number
+  awaitingAgentReply: boolean
+  safePoint: boolean
+  fileMtimeMs?: number
 }
 
 type Entry = Record<string, unknown>
@@ -503,6 +513,10 @@ function emptyMeasurement(agent: SourceAgent, id: string): Measurement {
     agent,
     id,
     updatedAt: 0,
+    lastAgentReplyAt: 0,
+    pendingToolCalls: 0,
+    awaitingAgentReply: false,
+    safePoint: true,
     toolOutputBytes: 0,
     toolCalls: 0,
     readCalls: 0,
@@ -518,9 +532,12 @@ type TokenSample = { input: number; total: number }
 
 export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   const result = emptyMeasurement(agent, fallbackId)
+  const pendingToolIds = new Set<string>()
+  let lastAgentReplyAt = 0
+  let awaitingAgentReply = false
+  let missingLatestTimestamp = false
   const calls = new Set<string>()
   const toolMeta = new Map<string, { category: OccupancyCategory; label: string; turn: number }>()
-  const pendingAgyTools: { id: string; category: OccupancyCategory; label: string; turn: number }[] = []
   const outputs = new Map<string, number>()
   const consumers = new Map<string, ConsumerRecord>()
   const steps = new Set<number>()
@@ -603,9 +620,6 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     if (meta.path) notePath(meta.path)
     const turn = currentTurnNumber()
     toolMeta.set(id, { category: meta.category, label: meta.label, turn })
-    if (agent === 'antigravity') {
-      pendingAgyTools.push({ id, category: meta.category, label: meta.label, turn })
-    }
     const inputInfo = textInfo(input)
     if (inputInfo.bytes > 0) {
       // Especially important for code_edit (Write/Edit/apply_patch) whose payload lives in tool input
@@ -643,7 +657,17 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     peakRequestTokens = Math.max(peakRequestTokens, input)
   }
 
-  function claude(row: Entry): void {
+  function startUserTurn(): void {
+    pendingToolIds.clear()
+    awaitingAgentReply = true
+  }
+
+  function finishAgentTurn(): void {
+    pendingToolIds.clear()
+    awaitingAgentReply = false
+  }
+
+  function claude(row: Entry, at: number): void {
     if (row.type !== 'user' && row.type !== 'assistant') return
     result.id = str(row.sessionId) || result.id
     result.cwd = str(row.cwd) || result.cwd
@@ -652,6 +676,7 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     const rowId = str(row.uuid) || String(event)
 
     if (row.type === 'user') {
+      if (!blocks.length || blocks.some(block => block.type !== 'tool_result')) startUserTurn()
       const text = str(message.content) || blocks.filter(block => block.type === 'text').map(block => str(block.text)).join('\n')
       const promptId = str(row.promptId)
       if (!row.isMeta && !row.isCompactSummary && promptId.trim()) {
@@ -666,12 +691,15 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       blocks.forEach((block, i) => {
         if (block.type === 'tool_result') {
           const callId = str(block.tool_use_id) || `${rowId}:${i}`
+          pendingToolIds.delete(callId)
+          awaitingAgentReply = true
           recordToolOutput(callId, textInfo(block.content))
         }
       })
       return
     }
 
+    lastAgentReplyAt = Math.max(lastAgentReplyAt, at)
     const model = modelName(message.model)
     if (model && !model.startsWith('synthetic')) result.model = model
     const id = str(message.id) || rowId
@@ -688,7 +716,10 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     let thinkSample = ''
     blocks.forEach((block, i) => {
       if (block.type === 'tool_use') {
-        recordToolCall(str(block.id) || `${id}:${i}`, str(block.name), block.input)
+        const callId = str(block.id) || `${id}:${i}`
+        pendingToolIds.add(callId)
+        awaitingAgentReply = true
+        recordToolCall(callId, str(block.name), block.input)
       } else if (block.type === 'thinking') {
         const info = textInfo(block.thinking ?? block.text)
         thinkBytes += info.bytes
@@ -699,11 +730,15 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
         if (!replySample) replySample = info.sample
       }
     })
+    if (message.stop_reason === 'end_turn' || message.stop_reason === 'stop_sequence' ||
+      (!blocks.some(block => block.type === 'tool_use') && (str(message.content) || blocks.some(block => block.type === 'text' || block.type === 'thinking')))) {
+      finishAgentTurn()
+    }
     if (thinkBytes > 0) upsertConsumer(`think:${id}`, 'reasoning_reply', `模型思考 (第${currentTurnNumber()}轮)`, thinkBytes, thinkSample)
     if (replyBytes > 0) upsertConsumer(`reply:${id}`, 'reasoning_reply', `助手回复 (第${currentTurnNumber()}轮)`, replyBytes, replySample)
   }
 
-  function codex(row: Entry): void {
+  function codex(row: Entry, at: number): void {
     const payload = object(row.payload)
     const type = payload.type
     if (row.type === 'session_meta') {
@@ -720,8 +755,16 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       result.cwd = str(payload.cwd) || result.cwd
     } else if (row.type === 'event_msg') {
       if (type === 'thread_settings_applied') result.model = modelName(object(payload.thread_settings).model) ?? result.model
-      if (type === 'task_started' && payload.turn_id) turns.add(str(payload.turn_id))
+      if (type === 'task_started') {
+        if (payload.turn_id) turns.add(str(payload.turn_id))
+        awaitingAgentReply = true
+      }
+      if (type === 'task_complete' || type === 'turn_complete') {
+        lastAgentReplyAt = Math.max(lastAgentReplyAt, at)
+        finishAgentTurn()
+      }
       if (type === 'user_message') {
+        startUserTurn()
         userTurns++
         noteUser(str(payload.message), `u:${event}`)
       }
@@ -744,8 +787,11 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
         codexTotalsKey = totalKey
       }
     } else if (row.type === 'response_item') {
-      const id = str(payload.call_id) || String(event)
+      const id = str(payload.call_id) || str(payload.id) || String(event)
       if (type === 'function_call' || type === 'custom_tool_call') {
+        pendingToolIds.add(id)
+        lastAgentReplyAt = Math.max(lastAgentReplyAt, at)
+        awaitingAgentReply = true
         const rawArgs = str(payload.arguments)
         let parsed: unknown = payload.input ?? rawArgs
         if (rawArgs) {
@@ -753,16 +799,22 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
         }
         recordToolCall(id, str(payload.name), parsed)
       } else if (type === 'function_call_output' || type === 'custom_tool_call_output') {
+        pendingToolIds.delete(id)
+        awaitingAgentReply = true
         recordToolOutput(id, textInfo(payload.output))
       } else if (type === 'reasoning') {
+        lastAgentReplyAt = Math.max(lastAgentReplyAt, at)
         const info = textInfo(payload.summary ?? payload.content ?? payload.text)
         if (info.bytes > 0) upsertConsumer(`reason:${event}`, 'reasoning_reply', `模型思考 (第${currentTurnNumber()}轮)`, info.bytes, info.sample)
       } else if (type === 'message') {
         const contentText = records(payload.content).map(block => str(block.text)).join('\n') || str(payload.content)
         if (payload.role === 'user') {
+          startUserTurn()
           codexResponseUserTurns++
           noteUser(contentText, `msg:${event}`)
         } else if (payload.role === 'assistant') {
+          lastAgentReplyAt = Math.max(lastAgentReplyAt, at)
+          awaitingAgentReply = false
           const info = textInfo(contentText)
           if (info.bytes > 0) upsertConsumer(`asst:${event}`, 'reasoning_reply', `助手回复 (第${currentTurnNumber()}轮)`, info.bytes, info.sample)
         } else if (payload.role === 'system' || payload.role === 'developer') {
@@ -773,7 +825,14 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     }
   }
 
-  function antigravity(row: Entry): void {
+  function finishAgyTool(id: string): string | undefined {
+    const callId = id || pendingToolIds.values().next().value
+    if (callId) pendingToolIds.delete(callId)
+    awaitingAgentReply = true
+    return callId
+  }
+
+  function antigravity(row: Entry, at: number): void {
     if (typeof row.step_index === 'number') {
       if (steps.has(row.step_index)) return
       steps.add(row.step_index)
@@ -783,6 +842,8 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     result.workspaceId = str(row.workspace_id) || result.workspaceId
 
     const rowType = str(row.type)
+    const toolCalls = records(row.tool_calls)
+    if (rowType === 'USER_INPUT') startUserTurn()
     const compactBoundary = rowType === 'CHECKPOINT' || str(row.content).includes('Resuming from a compaction')
     if (compactBoundary) lastRequestTokens = 0
     if (rowType === 'USER_INPUT' && (row.source === 'USER_EXPLICIT' || !row.source)) {
@@ -802,34 +863,41 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     }
 
     if (rowType === 'PLANNER_RESPONSE' || row.thinking || row.response) {
+      lastAgentReplyAt = Math.max(lastAgentReplyAt, at)
       const thinkInfo = textInfo(row.thinking)
       if (thinkInfo.bytes > 0) {
         upsertConsumer(`agy-think:${row.step_index ?? event}`, 'reasoning_reply', `模型思考 (第${currentTurnNumber()}轮)`, thinkInfo.bytes, thinkInfo.sample)
       }
       const replyInfo = textInfo(row.response ?? (rowType === 'PLANNER_RESPONSE' ? row.content : ''))
+      if (!toolCalls.length && replyInfo.bytes > 0) finishAgentTurn()
       if (replyInfo.bytes > 0) {
         upsertConsumer(`agy-reply:${row.step_index ?? event}`, 'reasoning_reply', `助手回复 (第${currentTurnNumber()}轮)`, replyInfo.bytes, replyInfo.sample)
       }
     }
 
-    records(row.tool_calls).forEach((tool, i) => {
+    toolCalls.forEach((tool, i) => {
       const fn = object(tool.function)
-      const callId = str(tool.id) || `${event}:${i}`
+      const callId = str(tool.call_id) || str(tool.id) || `${row.step_index ?? event}:${i}`
+      pendingToolIds.add(callId)
+      lastAgentReplyAt = Math.max(lastAgentReplyAt, at)
+      awaitingAgentReply = true
       recordToolCall(callId, str(tool.name || fn.name), tool.input ?? tool.args ?? fn.arguments)
       const inlineOutput = textInfo(tool.result ?? tool.output)
-      if (inlineOutput.bytes > 0) recordToolOutput(callId, inlineOutput)
+      if (tool.result != null || tool.output != null) {
+        finishAgyTool(callId)
+        recordToolOutput(callId, inlineOutput)
+      }
     })
 
     if (/TOOL.*(?:RESULT|OUTPUT)/.test(rowType)) {
-      const callId = str(row.call_id) || String(event)
+      const callId = finishAgyTool(str(row.call_id) || str(row.tool_use_id)) ?? String(event)
       recordToolOutput(callId, textInfo(row.content ?? row.output))
     } else if (rowType === 'GENERIC') {
       const info = textInfo(row.content ?? row.output)
+      const callId = finishAgyTool(str(row.call_id) || str(row.tool_use_id)) ?? `agy-gen:${row.step_index ?? event}`
       if (info.bytes > 0) {
-        const queued = pendingAgyTools.shift()
-        const callId = queued?.id ?? `agy-gen:${row.step_index ?? event}`
         const fallbackCat: OccupancyCategory = typeof row.exit_code === 'number' ? 'shell_logs' : 'file_read'
-        recordToolOutput(callId, info, queued?.category ?? fallbackCat, queued?.label ?? (typeof row.exit_code === 'number' ? '终端命令输出' : '工具返回内容'))
+        recordToolOutput(callId, info, fallbackCat, typeof row.exit_code === 'number' ? '终端命令输出' : '工具返回内容')
       }
     }
   }
@@ -840,28 +908,40 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       try { row = object(JSON.parse(line)) } catch { return }
       event++
       const at = timestamp(row.timestamp ?? row.created_at)
+      missingLatestTimestamp = !at
       if (at) {
         result.createdAt = Math.min(result.createdAt ?? at, at)
         result.updatedAt = Math.max(result.updatedAt, at)
       }
-      if (agent === 'claude') claude(row)
-      if (agent === 'codex') codex(row)
-      if (agent === 'antigravity') antigravity(row)
+      if (agent === 'claude') claude(row, at)
+      if (agent === 'codex') codex(row, at)
+      if (agent === 'antigravity') antigravity(row, at)
     },
     addOversizedOutput(prefix: string, bytes: number) {
-      const id = /"(?:tool_use_id|call_id)"\s*:\s*"([^"]+)"/.exec(prefix)?.[1] || `large:${++event}`
+      event++
+      const toolId = /"(?:tool_use_id|call_id)"\s*:\s*"([^"]+)"/.exec(prefix)?.[1]
+      const id = toolId || `large:${event}`
       const sample = prefix.slice(0, 1024)
       if (/"type"\s*:\s*"(?:tool_result|function_call_output|custom_tool_call_output|TOOL_RESULT|TOOL_OUTPUT|GENERIC)"/.test(prefix)) {
+        const outputId = agent === 'antigravity' ? finishAgyTool(toolId ?? '') ?? id : id
+        pendingToolIds.delete(outputId)
+        awaitingAgentReply = true
+        missingLatestTimestamp = true
         const fallbackCat: OccupancyCategory = looksStructuredPayload(sample) ? 'large_payload' : 'shell_logs'
-        recordToolOutput(id, { bytes, sample }, fallbackCat, fallbackCat === 'large_payload' ? '超大结构化载荷' : '超大终端/工具输出')
+        recordToolOutput(outputId, { bytes, sample }, fallbackCat, fallbackCat === 'large_payload' ? '超大结构化载荷' : '超大终端/工具输出')
       } else {
         upsertConsumer(`oversized:${id}`, looksStructuredPayload(sample) ? 'large_payload' : 'prompt_system', '超长单条载荷', bytes, sample)
       }
     },
-    finish(): Measurement | undefined {
+    finish(fileMtimeMs = 0): Measurement | undefined {
       if (!event) return
       const snapshot: Measurement = {
         ...result,
+        updatedAt: missingLatestTimestamp ? Math.max(result.updatedAt, fileMtimeMs) : result.updatedAt,
+        lastAgentReplyAt: lastAgentReplyAt || result.updatedAt || 0,
+        pendingToolCalls: pendingToolIds.size,
+        awaitingAgentReply,
+        safePoint: pendingToolIds.size === 0 && !awaitingAgentReply,
         occupancyBytes: { ...result.occupancyBytes },
         occupancyTokens: { ...result.occupancyTokens },
         turns: turns.size || userTurns || codexResponseUserTurns,
@@ -1115,6 +1195,9 @@ export function assembleLedger(
     const liveState = !live && !bot ? 'offline' : live?.state ?? 'done'
     const isActivelyRunning = Boolean(live && (live.state === 'working' ||
       (live.kind === 'terminal' && live.terminalId && live.state !== 'done')))
+    const pendingToolCalls = measurement?.pendingToolCalls ?? 0
+    const awaitingAgentReply = measurement?.awaitingAgentReply ?? false
+    const safePoint = pendingToolCalls === 0 && !awaitingAgentReply && liveState !== 'working' && liveState !== 'blocked' && !isActivelyRunning
     const startedAt = hist?.createdAt ?? measurement?.createdAt ?? aggregate?.createdAt
     const finishedAt = Math.max(hist?.updatedAt ?? 0, measurement?.updatedAt ?? 0, aggregate?.updatedAt ?? 0)
 
@@ -1131,6 +1214,11 @@ export function assembleLedger(
       liveKind,
       liveState,
       isActivelyRunning,
+      lastAgentReplyAt: measurement?.lastAgentReplyAt || measurement?.fileMtimeMs || aggregate?.updatedAt || 0,
+      pendingToolCalls,
+      awaitingAgentReply,
+      safePoint,
+      fileMtimeMs: measurement?.fileMtimeMs,
       running,
       workspaceId,
       workspacePath,

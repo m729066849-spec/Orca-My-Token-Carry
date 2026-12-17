@@ -66,6 +66,7 @@ import {
 import { readSessionLinks, type SessionLink } from './session-links'
 import * as main from './worker'
 import { assembleLedger, evaluateCompactNeed } from './audit'
+import { discoverAgy } from './audit-files'
 import { compactAgent, normalizeCompactRules, validateCompactPatch, waterlineTone, type CompactAgent } from './compact-rules'
 
 
@@ -415,7 +416,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.5.3')
+  assert.equal(manifest.version, '0.5.4')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -3561,7 +3562,7 @@ test('v0.5.3 panel renders all three token views and switches sorting without re
     button.setAttribute('aria-pressed', match[2])
     return button
   })
-  assert.deepEqual(sortButtons.map(button => button.dataset.sessionSort), ['recent', 'total_tokens', 'current_context'])
+  assert.deepEqual(sortButtons.map(button => button.dataset.sessionSort), ['recent', 'total_tokens', 'current_context', 'effective_tps'])
   const requests: { query: unknown; resolve: (value: unknown) => void }[] = []
   const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
   const row = {
@@ -3630,6 +3631,296 @@ test('v0.5.3 panel renders all three token views and switches sorting without re
   await staleRecent
   assert.equal(api.state.ledger.sessions[0].key, unknown.key)
   assert.deepEqual(structuredClone(api.state.overviewPool.map((session: typeof row) => session.key)), [row.key, unknown.key])
+})
+
+const tpsEpoch = Date.parse('2026-12-17T00:00:00Z')
+
+function addTpsRow(parser: ReturnType<typeof transcriptParser>, offset: number, row: Record<string, unknown>) {
+  parser.add(JSON.stringify({ timestamp: tpsEpoch + offset, ...row }))
+}
+
+function claudeTpsReply(id: string, output: number, extra: Record<string, unknown> = {}, content: Record<string, unknown>[] = [{ type: 'text', text: 'Done' }]) {
+  return { type: 'assistant', message: { id, model: 'claude-opus', usage: { output_tokens: output }, content }, ...extra }
+}
+
+function codexTpsUsage(responseId: string, output: number) {
+  return { type: 'token_usage_record', payload: { response_id: responseId, usage: { output_tokens: output } } }
+}
+
+test('v0.5.4 Claude uses request timestamps, freezes prompt fallback, and preserves hops across compaction', () => {
+  const parser = transcriptParser('claude', 'claude-tps')
+  const prompt = { type: 'user', message: { content: 'Implement the change' } }
+  addTpsRow(parser, 0, prompt)
+  addTpsRow(parser, 500, { type: 'api-request', id: 'req' })
+  assert.equal(parser.finish()!.activeHopStartedAt, tpsEpoch + 500)
+  addTpsRow(parser, 1000, claudeTpsReply('first', 30, { requestRef: 'req' }))
+  addTpsRow(parser, 1500, claudeTpsReply('first', 50))
+  addTpsRow(parser, 1600, claudeTpsReply('side', 900, { isSidechain: true }))
+  addTpsRow(parser, 1700, { type: 'assistant', message: { id: 'first', model: '<synthetic>', usage: { output_tokens: 500 } } })
+  assert.equal(parser.finish()!.effectiveTps, 50)
+  addTpsRow(parser, 1800, { type: 'system', subtype: 'compact_boundary' })
+  addTpsRow(parser, 1900, { type: 'user', isMeta: true, message: { content: '<command-name>/compact</command-name>' } })
+  addTpsRow(parser, 2000, { type: 'user', isCompactSummary: true, message: { content: 'Summary' } })
+  addTpsRow(parser, 2300, claudeTpsReply('summary', 25))
+  addTpsRow(parser, 3000, prompt)
+  addTpsRow(parser, 3500, claudeTpsReply('second', 30))
+  const snapshot = parser.finish()!
+  assert.deepEqual(snapshot.tpsHops, [
+    { startedAt: tpsEpoch + 500, endedAt: tpsEpoch + 1500, outputTokens: 50 },
+    { startedAt: tpsEpoch + 3000, endedAt: tpsEpoch + 3500, outputTokens: 30 }
+  ])
+  assert.equal(snapshot.netLlmDurationMs, 1500)
+  assert.equal(snapshot.effectiveTps, 53.3)
+  assert.equal(snapshot.lastHopTps, 60)
+  assert.equal(snapshot.tpsPrecision, 'measured')
+})
+
+test('v0.5.4 finishing and replaying Claude transcript rows is idempotent', () => {
+  const parser = transcriptParser('claude', 'claude-replay')
+  const prompt = { type: 'user', uuid: 'prompt', message: { content: 'Review the change' } }
+  const reply = claudeTpsReply('reply', 36, { uuid: 'assistant-row' })
+  addTpsRow(parser, 0, prompt)
+  parser.add('{"type":"assistant"')
+  assert.equal(parser.finish()!.activeHopIndex, 1)
+  addTpsRow(parser, 600, reply)
+  const snapshot = parser.finish()!
+  assert.equal(snapshot.tpsHopCount, 1)
+  assert.equal(snapshot.tpsOutputTokens, 36)
+  assert.deepEqual(parser.finish(), snapshot)
+  addTpsRow(parser, 0, prompt)
+  addTpsRow(parser, 600, reply)
+  assert.deepEqual(parser.finish(), snapshot)
+})
+
+test('v0.5.4 Codex uses causal windows for both usage formats and skips compaction markers', () => {
+  for (const modern of [true, false]) {
+    const parser = transcriptParser('codex', modern ? 'codex-modern' : 'codex-legacy')
+    const event = (offset: number, type: string, payload: Record<string, unknown> = {}) =>
+      addTpsRow(parser, offset, { type: 'event_msg', payload: { type, ...payload } })
+    const item = (offset: number, type: string, payload: Record<string, unknown> = {}) =>
+      addTpsRow(parser, offset, { type: 'response_item', payload: { type, ...payload } })
+    const tokens = (offset: number, input: number, output: number, total = input + output) =>
+      event(offset, 'token_count', { info: { last_token_usage: { input_tokens: input, output_tokens: output, total_tokens: total } } })
+    event(0, 'task_started', { turn_id: 'turn' })
+    tokens(190, 0, 0, 300)
+    item(314, 'function_call', { call_id: 'call', id: 'tool-item', name: 'exec' })
+    if (modern) addTpsRow(parser, 392, codexTpsUsage('response-1', 40))
+    item(954, 'function_call_output', { call_id: 'call', output: 'done' })
+    tokens(955, 30, 40)
+    tokens(955, 30, 40)
+    if (modern) addTpsRow(parser, 956, codexTpsUsage('response-1', 40))
+    event(1100, 'item_completed', { item: { id: 'tool-item', type: 'CommandExecution', started_at_ms: tpsEpoch + 350, completed_at_ms: tpsEpoch + 950 } })
+    event(1101, 'item_completed', { item: { id: 'tool-item', type: 'CommandExecution', started_at_ms: tpsEpoch + 350, completed_at_ms: tpsEpoch + 950 } })
+    assert.equal(parser.finish()!.activeHopStartedAt, tpsEpoch + 954)
+    item(1500, 'message', { role: 'assistant', content: 'Done' })
+    if (modern) addTpsRow(parser, 1554, codexTpsUsage('response-2', 60))
+    tokens(1554, 50, 60)
+    tokens(1554, 50, 60)
+    event(1600, 'task_complete')
+    const snapshot = parser.finish()!
+    const firstEnd = modern ? 392 : 314
+    assert.deepEqual(snapshot.tpsHops, [
+      { startedAt: tpsEpoch, endedAt: tpsEpoch + firstEnd, outputTokens: 40 },
+      { startedAt: tpsEpoch + 954, endedAt: tpsEpoch + 1554, outputTokens: 60 }
+    ])
+    assert.equal(snapshot.netLlmDurationMs, firstEnd + 600)
+    assert.equal(snapshot.totalOutputTokens, 100)
+    assert.equal(snapshot.strippedToolDurationMs, 600)
+    assert.equal(snapshot.activeHopStartedAt, null)
+    assert.deepEqual(parser.finish(), snapshot)
+  }
+})
+
+test('v0.5.4 Codex merges rollouts with weighted TPS, full-sample percentiles, and latest activity', () => {
+  const first = transcriptParser('codex', 'shared')
+  const latest = transcriptParser('codex', 'shared')
+  addTpsRow(first, 0, { type: 'event_msg', payload: { type: 'task_started', turn_id: 'first' } })
+  addTpsRow(first, 900, { type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'call', name: 'exec' } })
+  addTpsRow(first, 1000, codexTpsUsage('a', 100))
+  addTpsRow(first, 1900, { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call' } })
+  addTpsRow(latest, 5000, { type: 'event_msg', payload: { type: 'task_started', turn_id: 'latest' } })
+  addTpsRow(latest, 8000, codexTpsUsage('b', 90))
+  const historical = first.finish()!
+  const rows = assembleLedger([history('only-history')], workspaces, [latest.finish()!, historical, historical], [], [], configDefaults)
+  const row = rows.find(item => item.sessionId === 'shared')!
+  assert.equal(row.effectiveTps, 47.5)
+  assert.equal(row.tpsHopCount, 2)
+  assert.equal(row.hopP50Tps, 30)
+  assert.equal(row.hopP90Tps, 100)
+  assert.equal(row.lastHopTps, 30)
+  assert.equal(row.lastHopAt, tpsEpoch + 8000)
+  assert.equal(row.activeHopStartedAt, tpsEpoch + 8000)
+  assert.equal(row.activeHopIndex, 2)
+  assert.equal(row.strippedToolDurationMs, 1000)
+  assert.equal('tpsHops' in row, false)
+  assert.equal(rows.find(item => item.sessionId === 'only-history')!.effectiveTps, null)
+})
+
+test('v0.5.4 Antigravity closes estimated hops at the first continuation and skips interrupted or EOF samples', () => {
+  const parser = transcriptParser('antigravity', 'agy-tps')
+  const step = (offset: number, stepIndex: number, type: string, fields: Record<string, unknown> = {}) =>
+    addTpsRow(parser, offset, { type, step_index: stepIndex, ...fields })
+  const done = { status: 'DONE', output_tokens: 60 }
+  step(0, 0, 'PLANNER_RESPONSE', done)
+  step(8000, 2, 'GENERIC', { content: 'Created At: 2026-12-17T00:00:04Z\nCompleted At: 2026-12-17T00:00:08Z' })
+  step(6000, 1, 'GENERIC', { content: 'Created At: 2026-12-17T00:00:03Z\nCompleted At: 2026-12-17T00:00:06Z' })
+  step(1000, 0, 'PLANNER_RESPONSE', { ...done, output_tokens: 4000 })
+  step(9000, 3, 'PLANNER_RESPONSE', done)
+  step(11_000, 4, 'PLANNER_RESPONSE', { ...done, output_tokens: 90 })
+  step(15_000, 5, 'SYSTEM_MESSAGE')
+  step(18_000, 6, 'PLANNER_RESPONSE', done)
+  step(23_000, 7, 'CHECKPOINT')
+  step(30_000, 8, 'PLANNER_RESPONSE', done)
+  const snapshot = parser.finish()!
+  assert.equal(snapshot.tpsHopCount, 3)
+  assert.equal(snapshot.strippedToolDurationMs, 5000)
+  assert.equal(snapshot.netLlmDurationMs, 9000)
+  assert.equal(snapshot.effectiveTps, 23.3)
+  assert.equal(snapshot.tpsPrecision, 'estimated')
+  assert.equal(snapshot.activeHopStartedAt, tpsEpoch + 30_000)
+  assert.deepEqual(parser.finish(), snapshot)
+})
+
+test('v0.5.4 Claude strips the tool batch once and excludes cross-day user idle time', () => {
+  const parser = transcriptParser('claude', 'claude-idle')
+  const prompt = { type: 'user', message: { content: 'Review these two files' } }
+  addTpsRow(parser, 0, prompt)
+  addTpsRow(parser, 1000, claudeTpsReply('tool-hop', 40, {}, [
+    { type: 'tool_use', id: 'read-a', name: 'Read' }, { type: 'tool_use', id: 'read-b', name: 'Read' }
+  ]))
+  const toolResult = (id: string) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'read' }] } })
+  addTpsRow(parser, 1700, toolResult('read-a'))
+  assert.equal(parser.finish()!.strippedToolDurationMs, 0)
+  addTpsRow(parser, 2800, toolResult('read-b'))
+  addTpsRow(parser, 3800, claudeTpsReply('after-tools', 30))
+  addTpsRow(parser, 86_400_000, prompt)
+  addTpsRow(parser, 86_400_500, claudeTpsReply('next-day', 25))
+  const snapshot = parser.finish()!
+  assert.equal(snapshot.strippedToolDurationMs, 1800)
+  assert.equal(snapshot.tpsHopCount, 3)
+  assert.equal(snapshot.netLlmDurationMs, 2500)
+})
+
+test('v0.5.4 dispatch.get orders effective TPS before slicing and uses total and recent tie-breaks', async () => {
+  const session = (id: string, updatedAt: number, totalTokens: number, effectiveTps: number | null) => measured(id, {
+    updatedAt, totalTokens, effectiveTps,
+    cachedInputTokens: 20, freshInputTokens: totalTokens - 30,
+    totalInputTokens: totalTokens - 10, totalOutputTokens: 10
+  })
+  const fixtures = [
+    session('tps-a', 9000, 900, null),
+    session('tps-b', 8000, 550, 60),
+    session('tps-c', 7000, 750, 60),
+    session('tps-d', 6000, 750, 60),
+    session('tps-e', 5000, 900, 45),
+    session('tps-f', 4000, 250, 15),
+    session('tps-g', 3000, 150, 100),
+    session('excluded', 2000, 200, 200)
+  ]
+  const { worker } = await createFixture({ raw: fixtures })
+  try {
+    const page = async (index: number) => {
+      const result = await worker.request('dispatch.get', { search: 'tps-', sortBy: 'effective_tps', page: index, pageSize: 5 })
+      assert.equal(result.totalMatches, 7)
+      return result.sessions.map((row: { sessionId: string }) => row.sessionId)
+    }
+    assert.deepEqual(await page(0), ['tps-g', 'tps-c', 'tps-d', 'tps-b', 'tps-e'])
+    assert.deepEqual(await page(1), ['tps-f', 'tps-a'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('v0.5.4 discoverAgy checks only the supported transcript paths', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'omtc-agy-discover-'))
+  const expected = ['session/transcript.jsonl', 'session/brain/shallow/transcript.jsonl', 'session/brain/conversation/.system_generated/logs/transcript.jsonl']
+  const noise = ['session/brain/conversation/.system_generated/logs/chunks/transcript.jsonl',
+    'session/brain/conversation/tasks/transcript.jsonl', 'session/media/transcript.jsonl', 'session/wrong/brain/transcript.jsonl',
+    'session/brain/scratch/transcript.jsonl', 'session/brain/conversation/.system_generated/steps/transcript.jsonl']
+  try {
+    for (const path of [...expected, ...noise, 'empty/transcript.jsonl']) {
+      const file = join(root, path)
+      await mkdir(dirname(file), { recursive: true })
+      await writeFile(file, path.startsWith('empty/') ? '' : '{}\n')
+    }
+    const controller = new AbortController()
+    const files = await discoverAgy(root, controller.signal)
+    assert.deepEqual(files.map(file => file.path).sort(), expected.map(path => join(root, path)).sort())
+    assert.ok(files.every(file => file.agent === 'antigravity' && file.size > 0))
+    controller.abort()
+    assert.deepEqual(await discoverAgy(root, controller.signal), [])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('v0.5.4 scans running work or unsafe sessions quickly and keeps ended sessions on the idle cadence', () => {
+  const [base] = assembleLedger([], workspaces, [measured('scan-cadence')], [], [], configDefaults)
+  const safe = { ...base, running: true, liveState: 'waiting' as const, safePoint: true }
+  assert.equal(main.scanIntervalMs([], true), 500)
+  assert.equal(main.scanIntervalMs([], false), 30_000)
+  assert.equal(main.scanIntervalMs([safe], false), 30_000)
+  assert.equal(main.scanIntervalMs([{ ...safe, liveState: 'working' }], false), 2000)
+  assert.equal(main.scanIntervalMs([{ ...safe, liveState: 'blocked' }], false), 2000)
+  assert.equal(main.scanIntervalMs([{ ...safe, safePoint: false }], false), 2000)
+  assert.equal(main.scanIntervalMs([{ ...safe, running: false, liveState: 'done', safePoint: false }], false), 30_000)
+})
+
+test('v0.5.4 panels render TPS precision and update only elapsed text while preserving all 100 DOM IDs', () => {
+  const baseline = spawnSync('git', ['show', '77425c90f1629565b6a9891f5bb0ed2a42100294:src/panel.html'], { encoding: 'utf8' })
+  assert.equal(baseline.status, 0)
+  const ids = (html: string) => Array.from(html.matchAll(/\bid="([^"]+)"/g), match => match[1])
+  const html = readFileSync('src/panel.html', 'utf8')
+  assert.equal(ids(html).length, 100)
+  assert.deepEqual(ids(html), ids(baseline.stdout))
+  assert.match(html, /<button type="button" data-session-sort="effective_tps" aria-pressed="false">有效 TPS<\/button>/)
+  const css = readFileSync('src/panel.css', 'utf8')
+  assert.match(css, /\.session-sort-bar\s*\{[^}]*repeat\(4, minmax\(0, 1fr\)\)/)
+  assert.match(css, /@media \(max-width: 439px\)\s*\{\s*\.session-sort-bar\s*\{[^}]*repeat\(2, minmax\(0, 1fr\)\)/)
+  const fixtureSource = readFileSync('src/panel-ui.js', 'utf8')
+  const source = fixtureSource.replace(/void boot\(\)\s*$/, '')
+  const emoji = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
+  for (const asset of [html, css, fixtureSource, readFileSync('test/guard-ui-server.mjs', 'utf8')]) assert.equal(emoji.test(asset), false)
+  const startedAt = Date.now() - 2300
+  const elapsed = { dataset: { tpsElapsed: String(startedAt) }, textContent: '' }
+  const list = { innerHTML: 'rendered card', querySelectorAll: () => [elapsed] }
+  const document = { querySelector: (selector: string) => selector === '#session-list' ? list : null }
+  const expose = source + '\n;({ state, renderTpsLine, renderSessionDrawer, syncTpsTicker, clearTpsTicker })'
+  const sandbox = runInNewContext(expose, { document, structuredClone })
+  sandbox.syncTpsTicker()
+  assert.equal(sandbox.renderTpsLine({}), '')
+  const row = { agent: 'antigravity', workspace: 'Test', title: 'Estimated', key: 'estimated',
+    liveState: 'working', activeHopStartedAt: startedAt, activeHopIndex: 3, tpsPrecision: 'estimated',
+    effectiveTps: 30.6, lastHopTps: 42, hopP50Tps: 24, hopP90Tps: 42, tpsHopCount: 2,
+    netLlmDurationMs: 5000, strippedToolDurationMs: 1800 }
+  const line = sandbox.renderTpsLine(row)
+  assert.match(line, /有效 TPS.*约 30\.6 tok\/s/)
+  assert.match(line, /最新跳.*秒级估算.*第 3 跳生成中/)
+  assert.match(sandbox.renderTpsLine({ ...row, tpsPrecision: 'measured', liveState: 'done' }), /末跳.*毫秒级/)
+  assert.equal(sandbox.renderTpsLine({ ...row, liveState: 'done' }).includes('data-tps-elapsed'), false)
+  assert.match(sandbox.renderTpsLine(row, true), /waterline-metric-line.*>/)
+  const drawer = sandbox.renderSessionDrawer(row)
+  for (const label of ['加权有效输出 TPS（含 TTFT）', '单步 P50 / P90', '模型净推理累计耗时（有效 2 跳）', '已剥离工具执行耗时']) {
+    assert.ok(drawer.includes(label), label)
+  }
+  let tick: (() => void) | undefined
+  let unrefs = 0
+  let clears = 0
+  const timer = { unref() { unrefs++ } }
+  const interactive = runInNewContext(expose, { document, structuredClone,
+    setInterval(callback: () => void, ms: number) { assert.equal(ms, 500); tick = callback; return timer },
+    clearInterval(value: unknown) { assert.equal(value, timer); clears++ }
+  })
+  interactive.syncTpsTicker()
+  assert.equal(unrefs, 1)
+  elapsed.textContent = ''
+  tick?.()
+  assert.match(elapsed.textContent, /^\d+\.\ds$/)
+  assert.equal(list.innerHTML, 'rendered card')
+  interactive.state.activeTab = 'routing'
+  interactive.syncTpsTicker()
+  assert.equal(clears, 1)
+  assert.equal(unrefs, 1)
 })
 
 test('v0.5.0 ships zero literal Emoji across UI sources, native chrome, and runtime status bar', async () => {

@@ -329,6 +329,18 @@ export type SessionRow = {
   freshInputTokens?: number
   totalOutputTokens?: number
   hasTokenBreakdown?: boolean
+  effectiveTps?: number | null
+  tpsHopCount?: number
+  lastHopTps?: number | null
+  lastHopAt?: number | null
+  hopP50Tps?: number | null
+  hopP90Tps?: number | null
+  netLlmDurationMs?: number
+  tpsOutputTokens?: number
+  strippedToolDurationMs?: number
+  tpsPrecision?: 'measured' | 'estimated'
+  activeHopStartedAt?: number | null
+  activeHopIndex?: number | null
   refetchMultiplier: number
   toolOutputBytes: number
   depthTier: DepthTier
@@ -365,7 +377,7 @@ export type Summary = {
   depthCounts: Record<DepthTier, number>
 }
 
-export type SessionSortBy = 'recent' | 'total_tokens' | 'current_context'
+export type SessionSortBy = 'recent' | 'total_tokens' | 'current_context' | 'effective_tps'
 
 export type LedgerQuery = {
   search?: string

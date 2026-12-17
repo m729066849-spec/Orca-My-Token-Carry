@@ -17,6 +17,8 @@ type Cursor = {
   parser: ReturnType<typeof transcriptParser>
 }
 
+const AGY_NON_SESSION_DIRS = new Set(['chunks', 'media', 'steps', 'tasks', 'builtin', 'scratch'])
+
 async function fingerprint(path: string): Promise<Signature | undefined> {
   try {
     const stat = await lstat(path)
@@ -28,7 +30,7 @@ function unchanged(a: Signature, b?: Signature): boolean {
   return !!b && a.mtimeMs === b.mtimeMs && a.size === b.size
 }
 
-async function discover(root: string, agent: SourceAgent, signal: AbortSignal): Promise<Candidate[]> {
+async function discover(root: string, agent: 'claude' | 'codex', signal: AbortSignal): Promise<Candidate[]> {
   const pending = [root]
   const found: Candidate[] = []
   while (pending.length && !signal.aborted) {
@@ -39,13 +41,48 @@ async function discover(root: string, agent: SourceAgent, signal: AbortSignal): 
       for (const entry of paths) {
         const path = join(folder, entry.name)
         if (entry.isDirectory() && entry.name !== 'subagents') pending.push(path)
-        if (!entry.isFile() || !(agent === 'antigravity' ? entry.name === 'transcript.jsonl' : entry.name.endsWith('.jsonl'))) continue
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
         const signature = await fingerprint(path)
         if (signature?.size) found.push({ ...signature, path, agent })
       }
     } catch { /* an unreadable directory does not affect other roots */ }
   }
   return found
+}
+
+export async function discoverAgy(root: string, signal: AbortSignal): Promise<Candidate[]> {
+  async function isDirectory(path: string): Promise<boolean> {
+    return !signal.aborted && (await lstat(path).catch(() => undefined))?.isDirectory() === true
+  }
+
+  async function directories(path: string): Promise<string[]> {
+    if (!await isDirectory(path) || signal.aborted) return []
+    const entries = await readdir(path, { withFileTypes: true }).catch(() => [])
+    return entries.filter(entry => entry.isDirectory() && !AGY_NON_SESSION_DIRS.has(entry.name)).map(entry => join(path, entry.name))
+  }
+
+  async function transcript(folder: string): Promise<Candidate[]> {
+    if (signal.aborted) return []
+    const path = join(folder, 'transcript.jsonl')
+    const signature = await fingerprint(path)
+    return signature?.size ? [{ ...signature, path, agent: 'antigravity' }] : []
+  }
+
+  const sessions = await directories(root)
+  const found = await Promise.all(sessions.map(async session => {
+    if (!await isDirectory(session)) return []
+    const [shallow, conversations] = await Promise.all([transcript(session), directories(join(session, 'brain'))])
+    const nested = await Promise.all(conversations.map(async conversation => {
+      if (!await isDirectory(conversation)) return []
+      const generated = join(conversation, '.system_generated')
+      const logs = join(generated, 'logs')
+      const shallow = await transcript(conversation)
+      if (!await isDirectory(generated) || !await isDirectory(logs)) return shallow
+      return shallow.concat(await transcript(logs))
+    }))
+    return shallow.concat(nested.flat())
+  }))
+  return signal.aborted ? [] : found.flat()
 }
 
 function fallbackId(file: Candidate): string {
@@ -156,7 +193,7 @@ export function createFileAudit() {
       const discovered = (await Promise.all([
         discover(join(home, '.claude', 'projects'), 'claude', signal),
         discover(join(home, '.codex', 'sessions'), 'codex', signal),
-        discover(join(orcaHome, 'agy-sessions'), 'antigravity', signal)
+        discoverAgy(join(orcaHome, 'agy-sessions'), signal)
       ])).flat()
       if (signal.aborted) return
       const present = new Set(discovered.map(file => file.path))

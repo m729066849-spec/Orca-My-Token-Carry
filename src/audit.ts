@@ -46,7 +46,13 @@ export type ConsumerRecord = {
   turn: number
 }
 
-export type Measurement = {
+export type TpsHop = { startedAt: number; endedAt: number; outputTokens: number }
+
+type TpsMetrics = Pick<SessionRow, 'effectiveTps' | 'tpsHopCount' | 'lastHopTps' | 'lastHopAt' |
+  'hopP50Tps' | 'hopP90Tps' | 'netLlmDurationMs' | 'tpsOutputTokens' | 'strippedToolDurationMs' |
+  'tpsPrecision' | 'activeHopStartedAt' | 'activeHopIndex'>
+
+export type Measurement = TpsMetrics & {
   agent: SourceAgent
   id: string
   title?: string
@@ -72,6 +78,7 @@ export type Measurement = {
   hasRecordedTokenUsage?: boolean
   rolloutStart?: string
   claudeMessageUsage?: ReadonlyMap<string, TokenSample>
+  tpsHops?: TpsHop[]
   currentContext?: number
   peakContext?: number
   toolOutputBytes: number
@@ -563,6 +570,81 @@ function measurementSample(source: Measurement): TokenSample {
   return tokenSample(input, total, count(source.cachedInputTokens))
 }
 
+const MAX_TPS_HOPS = 4000
+const MAX_TPS_DURATION_MS = 600_000
+
+type ClaudeHop = {
+  fallbackStart?: number
+  requestRef?: string
+  requestAt?: number
+  lastTs: number
+  maxOut: number
+  tools?: Map<string, number | null>
+}
+
+type AgyStep = { type: string; ts: number; outputTokens: number; createdAt: number; completedAt: number }
+
+function toolDuration(start: number, end: number): number {
+  const duration = end - start
+  return start > 0 && duration > 0 && duration <= MAX_TPS_DURATION_MS ? duration : 0
+}
+
+function validHop(startedAt: number | undefined, endedAt: number, outputTokens: number, minMs: number, minTokens: number): TpsHop | undefined {
+  if (startedAt === undefined || outputTokens < minTokens) return
+  const duration = endedAt - startedAt
+  if (duration >= minMs && duration <= MAX_TPS_DURATION_MS) return { startedAt, endedAt, outputTokens }
+}
+
+function summarizeTps(hops: TpsHop[], strippedToolDurationMs: number): TpsMetrics & { tpsHops: TpsHop[] } {
+  const tpsHops = hops.sort((left, right) => left.endedAt - right.endedAt).slice(-MAX_TPS_HOPS).map(hop => ({ ...hop }))
+  const netLlmDurationMs = tpsHops.reduce((total, hop) => total + hop.endedAt - hop.startedAt, 0)
+  const tpsOutputTokens = tpsHops.reduce((total, hop) => total + hop.outputTokens, 0)
+  const rate = (out: number, ms: number) => out / (ms / 1000)
+  const rounded = (value: number) => Number(value.toFixed(1))
+  const rates = tpsHops.map(hop => rate(hop.outputTokens, hop.endedAt - hop.startedAt))
+  const last = rates.at(-1)
+  rates.sort((left, right) => left - right)
+  const percentile = (fraction: number) => rates.length ? rounded(rates[Math.ceil(rates.length * fraction) - 1]) : null
+  return {
+    tpsHops, netLlmDurationMs, tpsOutputTokens, strippedToolDurationMs,
+    effectiveTps: netLlmDurationMs ? rounded(rate(tpsOutputTokens, netLlmDurationMs)) : null,
+    tpsHopCount: tpsHops.length,
+    lastHopTps: last === undefined ? null : rounded(last),
+    lastHopAt: tpsHops.at(-1)?.endedAt ?? null,
+    hopP50Tps: percentile(0.5),
+    hopP90Tps: percentile(0.9)
+  }
+}
+
+function agyTiming(steps: Map<number, AgyStep>) {
+  const hops: TpsHop[] = []
+  let stripped = 0
+  let open: AgyStep | undefined
+  let batchStart = Infinity
+  let batchCompleted = 0
+  let last: AgyStep | undefined
+  for (const [, step] of [...steps].sort(([left], [right]) => left - right)) {
+    last = step
+    const continuation = step.type === 'GENERIC' || step.type === 'SYSTEM_MESSAGE'
+    if (open && (continuation || step.type === 'PLANNER_RESPONSE')) {
+      const hop = validHop(open.ts || undefined, continuation ? step.createdAt : step.ts, open.outputTokens, 2000, 20)
+      if (hop) hops.push(hop)
+    }
+    open = step.type === 'PLANNER_RESPONSE' && step.outputTokens ? step : undefined
+    if (step.type === 'GENERIC' && step.createdAt) {
+      batchStart = Math.min(batchStart, step.createdAt)
+      batchCompleted = Math.max(batchCompleted, step.completedAt)
+    } else if (step.type !== 'GENERIC') {
+      stripped += toolDuration(batchStart, batchCompleted)
+      batchStart = Infinity
+      batchCompleted = 0
+    }
+  }
+  stripped += toolDuration(batchStart, batchCompleted)
+  const activeAt = last && !['CHECKPOINT', 'ERROR_MESSAGE'].includes(last.type) ? last.ts || null : null
+  return { hops, stripped, activeAt }
+}
+
 export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   const result = emptyMeasurement(agent, fallbackId)
   const pendingToolIds = new Set<string>()
@@ -573,9 +655,27 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   const toolMeta = new Map<string, { category: OccupancyCategory; label: string; turn: number }>()
   const outputs = new Map<string, number>()
   const consumers = new Map<string, ConsumerRecord>()
-  const steps = new Set<number>()
+  const agySteps = new Map<number, AgyStep>()
   const turns = new Set<string>()
   const claudeUsage = new Map<string, TokenSample & { messageId?: string }>()
+  const claudeHopsByMsg = new Map<string, ClaudeHop>()
+  const claudePendingTools = new Map<string, ClaudeHop>()
+  const apiReqAt = new Map<string, number>()
+  let latestPendingApiReqAt: number | undefined
+  let lastRealUserPromptTs: number | undefined
+  let lastToolResultMaxTs: number | undefined
+  const codexResponses = new Set<string>()
+  const codexUsageKeys = new Set<string>()
+  const codexHops = new Map<string, TpsHop>()
+  const codexToolStarts = new Map<string, number>()
+  const codexToolOutputs = new Map<string, number>()
+  const codexCallIdsByItem = new Map<string, string>()
+  const codexCompletedTools = new Map<string, { callId: string; duration: number }>()
+  let hasTokenUsageRecord = false
+  let llmHopStartTs: number | undefined
+  let pendingToolOutputMaxTs: number | undefined
+  let hopStartBeforeToolOut: number | undefined
+  let lastAssistantItemTs: number | undefined
   const touchedPathSet = new Set<string>()
   let lastRequestTokens: number | undefined
   let peakRequestTokens = 0
@@ -700,12 +800,25 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   }
 
   function claude(row: Entry, at: number): void {
+    if (row.type === 'api-request') {
+      if (!at) return
+      const id = str(row.id)
+      if (id && apiReqAt.has(id)) return
+      if (id) {
+        apiReqAt.set(id, at)
+        if (apiReqAt.size > 512) apiReqAt.delete(apiReqAt.keys().next().value!)
+      }
+      latestPendingApiReqAt = at
+      return
+    }
     if (row.type === 'system' && row.subtype === 'compact_boundary') {
       result.id = str(row.sessionId) || result.id
       result.cwd = str(row.cwd) || result.cwd
       const meta = object(row.compactMetadata)
       const postTokens = count(meta.postTokens)
       lastRequestTokens = postTokens > 0 ? postTokens : 0
+      latestPendingApiReqAt = lastToolResultMaxTs = lastRealUserPromptTs = undefined
+      claudePendingTools.clear()
       finishAgentTurn()
       return
     }
@@ -723,6 +836,11 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       const isMetaOrCompactUser = Boolean(row.isMeta || row.isCompactSummary || isLocalCommandRecord)
       if (!isMetaOrCompactUser && (!blocks.length || blocks.some(block => block.type !== 'tool_result')) && !/^<system-reminder>/i.test(trimmed)) {
         startUserTurn()
+        if (!blocks.some(block => block.type === 'tool_result') && (extractRealUserPrompt(text) || blocks.some(block => block.type === 'image'))) {
+          lastRealUserPromptTs = at || undefined
+          lastToolResultMaxTs = latestPendingApiReqAt = undefined
+          claudePendingTools.clear()
+        }
       }
       const promptId = str(row.promptId)
       if (!isMetaOrCompactUser && promptId.trim()) {
@@ -737,6 +855,14 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       blocks.forEach((block, i) => {
         if (block.type === 'tool_result') {
           const callId = str(block.tool_use_id) || `${rowId}:${i}`
+          const batch = claudePendingTools.get(callId)?.tools
+          if (!isMetaOrCompactUser && at) {
+            lastToolResultMaxTs = Math.max(lastToolResultMaxTs ?? 0, at)
+            if (batch) {
+              batch.set(callId, at)
+              claudePendingTools.delete(callId)
+            }
+          }
           pendingToolIds.delete(callId)
           awaitingAgentReply = true
           recordToolOutput(callId, textInfo(block.content))
@@ -754,6 +880,23 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     const cacheRead = count(tokens.cache_read_input_tokens)
     const input = count(tokens.input_tokens) + cacheRead + count(tokens.cache_creation_input_tokens)
     const output = count(tokens.output_tokens)
+    const isTpsAssistant = !row.isMeta && !row.isCompactSummary && message.model !== '<synthetic>'
+    let hop: ClaudeHop | undefined
+    if (isTpsAssistant) {
+      hop = claudeHopsByMsg.get(id)
+      if (!hop) {
+        const requestRef = str(row.requestRef) || undefined
+        hop = {
+          fallbackStart: lastToolResultMaxTs ?? lastRealUserPromptTs,
+          requestRef, requestAt: requestRef ? apiReqAt.get(requestRef) : undefined,
+          lastTs: at, maxOut: output
+        }
+        claudeHopsByMsg.set(id, hop)
+        latestPendingApiReqAt = undefined
+      }
+      hop.lastTs = Math.max(hop.lastTs, at)
+      hop.maxOut = Math.max(hop.maxOut, output)
+    }
     if (String(message.model || '') !== '<synthetic>' && (input > 0 || output > 0)) {
       lastRequestTokens = input
       claudeUsage.set(id, { ...tokenSample(input, input + output, cacheRead), messageId })
@@ -766,6 +909,13 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     blocks.forEach((block, i) => {
       if (block.type === 'tool_use') {
         const callId = str(block.id) || `${id}:${i}`
+        if (hop) {
+          hop.tools ??= new Map()
+          if (!hop.tools.has(callId)) {
+            hop.tools.set(callId, null)
+            claudePendingTools.set(callId, hop)
+          }
+        }
         pendingToolIds.add(callId)
         awaitingAgentReply = true
         recordToolCall(callId, str(block.name), block.input)
@@ -787,9 +937,93 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     if (replyBytes > 0) upsertConsumer(`reply:${id}`, 'reasoning_reply', `助手回复 (第${currentTurnNumber()}轮)`, replyBytes, replySample)
   }
 
+  function resetCodexHop(start?: number): void {
+    llmHopStartTs = start || undefined
+    pendingToolOutputMaxTs = hopStartBeforeToolOut = lastAssistantItemTs = undefined
+  }
+
+  function recordCodexHop(start: number | undefined, end: number, output: number, responseId?: string): void {
+    const hop = validHop(start, end, output, 200, 10)
+    if (hop) {
+      const key = responseId ? JSON.stringify([responseId]) : JSON.stringify([hop.startedAt, hop.endedAt, hop.outputTokens])
+      codexHops.set(key, hop)
+    }
+  }
+
+  function recordLegacyCodexHop(at: number, last: Entry): void {
+    if (hasTokenUsageRecord || !at || !Object.keys(last).length) return
+    const output = count(last.output_tokens)
+    if (count(last.input_tokens) === 0 && output === 0 && count(last.total_tokens) > 0) return
+    if (pendingToolOutputMaxTs !== undefined && hopStartBeforeToolOut !== undefined &&
+      lastAssistantItemTs !== undefined && lastAssistantItemTs >= hopStartBeforeToolOut) {
+      recordCodexHop(hopStartBeforeToolOut, lastAssistantItemTs, output)
+      resetCodexHop(pendingToolOutputMaxTs)
+    } else {
+      recordCodexHop(llmHopStartTs, at, output)
+      resetCodexHop(at)
+    }
+  }
+
+  function codexTiming(row: Entry, payload: Entry, at: number): void {
+    const type = payload.type
+    if (row.type === 'token_usage_record') {
+      const responseId = str(row.response_id) || str(payload.response_id)
+      if (responseId && codexResponses.has(responseId)) return
+      if (responseId) codexResponses.add(responseId)
+      if (!hasTokenUsageRecord) codexHops.clear()
+      hasTokenUsageRecord = true
+      const usage = object(row.usage ?? payload.usage)
+      recordCodexHop(llmHopStartTs, at, count(usage.output_tokens), responseId)
+      resetCodexHop(at)
+    } else if (row.type === 'event_msg') {
+      if (type === 'task_started') resetCodexHop(at)
+      if (type === 'task_complete' || type === 'turn_complete' || type === 'compacted') resetCodexHop()
+      if (type === 'item_completed') {
+        const item = object(payload.item)
+        if (item.type === 'UserMessage') {
+          resetCodexHop(at)
+          awaitingAgentReply = true
+        }
+        if (item.type === 'CommandExecution' || item.type === 'FileChange' || item.type === 'McpToolCall') {
+          const id = str(item.id) || str(payload.item_id)
+          const start = timestamp(item.started_at_ms ?? payload.started_at_ms)
+          const end = timestamp(item.completed_at_ms ?? payload.completed_at_ms)
+          const duration = toolDuration(start, end)
+          if (id && duration && !codexCompletedTools.has(id)) {
+            codexCompletedTools.set(id, { callId: str(item.call_id) || str(payload.call_id), duration })
+          }
+        }
+      }
+    } else if (row.type === 'compacted' || row.type === 'task_complete' || row.type === 'turn_complete') {
+      resetCodexHop()
+    } else if (row.type === 'response_item') {
+      if (type === 'message' && payload.role === 'user') resetCodexHop(at)
+      const isCall = type === 'function_call' || type === 'custom_tool_call'
+      const callId = str(payload.call_id) || str(payload.id)
+      if (at && callId && isCall) {
+        if (!codexToolStarts.has(callId)) codexToolStarts.set(callId, at)
+        const itemId = str(payload.id)
+        if (itemId) codexCallIdsByItem.set(itemId, callId)
+      }
+      if (at && (type === 'function_call_output' || type === 'custom_tool_call_output')) {
+        if (callId) codexToolOutputs.set(callId, Math.max(codexToolOutputs.get(callId) ?? 0, at))
+        pendingToolOutputMaxTs = Math.max(pendingToolOutputMaxTs ?? 0, at)
+        llmHopStartTs = pendingToolOutputMaxTs
+      }
+      if (at && (isCall || type === 'reasoning' || (type === 'message' && payload.role === 'assistant'))) {
+        if (hasTokenUsageRecord || lastAssistantItemTs === undefined) pendingToolOutputMaxTs = undefined
+        if (pendingToolOutputMaxTs === undefined) {
+          hopStartBeforeToolOut ??= llmHopStartTs
+          lastAssistantItemTs = Math.max(lastAssistantItemTs ?? 0, at)
+        }
+      }
+    }
+  }
+
   function codex(row: Entry, at: number): void {
     const payload = object(row.payload)
     const type = payload.type
+    codexTiming(row, payload, at)
     if (row.type === 'session_meta') {
       result.id = str(payload.id) || str(payload.session_id) || result.id
       result.cwd = str(payload.cwd) || result.cwd
@@ -821,6 +1055,12 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       const info = object(payload.info)
       const total = object(info.total_token_usage)
       const last = object(info.last_token_usage)
+      if (at && (Object.keys(last).length || Object.keys(total).length)) {
+        const usageKey = JSON.stringify([at, total, last])
+        if (codexUsageKeys.has(usageKey)) return
+        codexUsageKeys.add(usageKey)
+      }
+      recordLegacyCodexHop(at, last)
       const hasTotal = [total.input_tokens, total.output_tokens, total.total_tokens].some(value => typeof value === 'number')
       const totalKey = JSON.stringify(total)
       const isNewTotal = !hasTotal || totalKey !== codexTotalsKey
@@ -883,15 +1123,20 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   }
 
   function antigravity(row: Entry, at: number): void {
+    const rowType = str(row.type)
     if (typeof row.step_index === 'number') {
-      if (steps.has(row.step_index)) return
-      steps.add(row.step_index)
+      const content = rowType === 'GENERIC' ? str(row.content) : ''
+      agySteps.set(row.step_index, {
+        type: rowType, ts: at,
+        outputTokens: row.status === 'DONE' ? count(row.output_tokens) : 0,
+        createdAt: timestamp(/Created At:[^\S\r\n]*([^\r\n]+)/i.exec(content)?.[1]?.trim()) || at,
+        completedAt: timestamp(/Completed At:[^\S\r\n]*([^\r\n]+)/i.exec(content)?.[1]?.trim()) || at
+      })
     }
     result.id = str(row.session_id) || result.id
     result.cwd = str(row.cwd) || result.cwd
     result.workspaceId = str(row.workspace_id) || result.workspaceId
 
-    const rowType = str(row.type)
     const toolCalls = records(row.tool_calls)
     if (rowType === 'USER_INPUT') startUserTurn()
     const compactBoundary = rowType === 'CHECKPOINT' || str(row.content).includes('Resuming from a compaction')
@@ -953,14 +1198,60 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     }
   }
 
+  function finishTps(): TpsMetrics & { tpsHops: TpsHop[] } {
+    const active = awaitingAgentReply || pendingToolIds.size > 0
+    let activeHopStartedAt: number | null = null
+    let hops: TpsHop[] = []
+    let stripped = 0
+    if (agent === 'claude') {
+      for (const hop of claudeHopsByMsg.values()) {
+        const start = hop.requestAt ?? (hop.requestRef ? apiReqAt.get(hop.requestRef) : undefined) ?? hop.fallbackStart
+        const valid = validHop(start, hop.lastTs, hop.maxOut, 200, 20)
+        if (valid) hops.push(valid)
+        if (hop.tools && [...hop.tools.values()].every(end => end !== null)) {
+          const completed = [...hop.tools.values()].reduce<number>((latest, end) => Math.max(latest, end ?? 0), 0)
+          stripped += toolDuration(hop.lastTs, completed)
+        }
+      }
+      if (active) activeHopStartedAt = (latestPendingApiReqAt ?? lastToolResultMaxTs ?? lastRealUserPromptTs ?? lastAgentReplyAt) || null
+    } else if (agent === 'codex') {
+      hops = [...codexHops.values()]
+      const measuredCalls = new Set<string>()
+      for (const [id, tool] of codexCompletedTools) {
+        const callId = tool.callId || codexCallIdsByItem.get(id) || id
+        if (measuredCalls.has(callId)) continue
+        measuredCalls.add(callId)
+        stripped += tool.duration
+      }
+      for (const [id, end] of codexToolOutputs) {
+        if (!measuredCalls.has(id)) stripped += toolDuration(codexToolStarts.get(id) ?? 0, end)
+      }
+      if (active) activeHopStartedAt = llmHopStartTs ?? null
+    } else {
+      const timing = agyTiming(agySteps)
+      hops = timing.hops
+      stripped = timing.stripped
+      activeHopStartedAt = timing.activeAt
+    }
+    return {
+      ...summarizeTps(hops, stripped),
+      tpsPrecision: agent === 'antigravity' ? 'estimated' : 'measured',
+      activeHopStartedAt,
+      activeHopIndex: activeHopStartedAt !== null ? hops.length + 1 : null
+    }
+  }
+
   return {
     add(line: string) {
       let row: Entry
       try { row = object(JSON.parse(line)) } catch { return }
       if (agent === 'claude' && Boolean(row.isSidechain)) return
-      if (agent === 'codex' && !result.rolloutStart) result.rolloutStart = createHash('sha256').update(line.trim()).digest('hex')
-      event++
       const at = timestamp(row.timestamp ?? row.created_at)
+      if (agent === 'antigravity' && typeof row.step_index === 'number' && agySteps.has(row.step_index)) return
+      if (agent === 'codex' && !result.rolloutStart) {
+        result.rolloutStart = createHash('sha256').update(line.trim()).digest('hex')
+      }
+      event++
       missingLatestTimestamp = !at
       if (at) {
         result.createdAt = Math.min(result.createdAt ?? at, at)
@@ -990,6 +1281,7 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       if (!event) return
       const snapshot: Measurement = {
         ...result,
+        ...finishTps(),
         updatedAt: missingLatestTimestamp ? Math.max(result.updatedAt, fileMtimeMs) : result.updatedAt,
         lastAgentReplyAt: lastAgentReplyAt || result.updatedAt || 0,
         pendingToolCalls: pendingToolIds.size,
@@ -1125,6 +1417,8 @@ function mergeCodexRollouts(rollouts: Measurement[]): Measurement {
     writeSample(merged, sample)
     merged.hasRecordedTokenUsage = true
   }
+  Object.assign(merged, summarizeTps(segments.flatMap(segment => segment.tpsHops ?? []),
+    segments.reduce((total, segment) => total + (segment.strippedToolDurationMs ?? 0), 0)))
   return merged
 }
 
@@ -1342,6 +1636,18 @@ export function assembleLedger(
       freshInputTokens: sample.fresh,
       totalOutputTokens: sample.output,
       hasTokenBreakdown,
+      effectiveTps: measurement?.effectiveTps ?? null,
+      tpsHopCount: measurement?.tpsHopCount ?? 0,
+      lastHopTps: measurement?.lastHopTps ?? null,
+      lastHopAt: measurement?.lastHopAt ?? null,
+      hopP50Tps: measurement?.hopP50Tps ?? null,
+      hopP90Tps: measurement?.hopP90Tps ?? null,
+      netLlmDurationMs: measurement?.netLlmDurationMs ?? 0,
+      tpsOutputTokens: measurement?.tpsOutputTokens ?? 0,
+      strippedToolDurationMs: measurement?.strippedToolDurationMs ?? 0,
+      tpsPrecision: measurement ? (agent === 'antigravity' ? 'estimated' : 'measured') : undefined,
+      activeHopStartedAt: measurement?.activeHopStartedAt ?? null,
+      activeHopIndex: measurement?.activeHopIndex ?? null,
       ...(measurement?.cwd && measurement.claudeMessageUsage
         ? { claudeMessageUsage: { cwd: workspacePath(measurement.cwd), samples: measurement.claudeMessageUsage } }
         : {}),

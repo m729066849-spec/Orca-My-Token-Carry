@@ -289,6 +289,13 @@ function normalizeCompactDailyStat(raw: unknown, at: number): CompactDailyStat {
   return { day, autoOk: 0, manualRemind: 0 }
 }
 
+export function scanIntervalMs(ledger: LedgerSession[], rescanning: boolean): number {
+  if (rescanning) return 500
+  return ledger.some(row => row.running && (row.liveState === 'working' || row.liveState === 'blocked' || !row.safePoint))
+    ? 2000
+    : 30_000
+}
+
 export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const files = deps.files ?? createFileAudit()
   const now = deps.now ?? (() => Date.now())
@@ -1219,6 +1226,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       scanAt = Infinity
       startScan()
     }, delay)
+    scanTimer.unref?.()
   }
 
   function startScan(): Promise<void> | undefined {
@@ -1246,7 +1254,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       if (signal.aborted) return
       bridge.events.emit('dispatch.changed', { revision: ++revision })
       scheduleHost()
-      scheduleScan(rescanning ? 500 : 30_000)
+      scheduleScan(scanIntervalMs(ledger, rescanning))
       rescanning = false
       reconcileIdleGates()
     })
@@ -1563,6 +1571,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     filtered.sort((left, right) => {
       const byRecent = right.updatedAt - left.updatedAt
       const byTotal = right.totalTokens - left.totalTokens
+      if (input.sortBy === 'effective_tps') return (right.effectiveTps ?? -1) - (left.effectiveTps ?? -1) || byTotal || byRecent
       if (input.sortBy === 'current_context') {
         return (right.currentContext ?? 0) - (left.currentContext ?? 0) || byTotal || byRecent
       }

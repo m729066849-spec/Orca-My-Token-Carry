@@ -488,11 +488,66 @@ html, body {
 
 .session-sort-bar {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
   padding: 3px;
   background: var(--muted);
   border-radius: var(--radius-md);
+}
+
+@media (max-width: 439px) {
+  .session-sort-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.session-tps-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+.session-tps-line strong, .tps-kpi strong { color: var(--foreground); }
+
+.tps-precision {
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.tps-precision.estimated {
+  color: var(--tone-warn);
+  background: var(--tone-warn-bg);
+}
+
+.tps-drawer-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.tps-kpi {
+  display: grid;
+  align-content: start;
+  gap: 3px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.tps-kpi .tps-precision { justify-self: start; }
+
+.tps-note {
+  margin: 5px 0 0;
+  color: var(--muted-foreground);
+  font-size: 10.5px;
 }
 
 .session-sort-bar button {

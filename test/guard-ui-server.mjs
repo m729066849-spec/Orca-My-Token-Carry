@@ -35,12 +35,19 @@ function guard() {
     const totalOutputTokens = 2_000_000 + index * 500_000
     const totalInputTokens = cachedInputTokens + freshInputTokens
     const waterlineRatio = currentContext / effectiveRule.maxContextTokens
+    const tpsOutputTokens = 440 + index * 170
+    const effectiveTps = tpsOutputTokens / 10
+    const activeHopStartedAt = agent === 'codex' ? lastAgentReplyAt : null
     return {
       key: agent + ':fixture', sessionId: 'fixture', orcaSessionId: agent, agent, title: '真实归属规则水位示例 · ' + agent,
       workspace: '隔离UI夹具', liveKind: 'chat', liveState: 'working', isActivelyRunning: true, running: true,
       currentContext, peakContext: 170_000, updatedAt: lastAgentReplyAt + (index === 1 ? 3 : index),
       totalInputTokens, totalTokens: totalInputTokens + totalOutputTokens,
       cachedInputTokens, freshInputTokens, totalOutputTokens, hasTokenBreakdown: true,
+      effectiveTps, tpsOutputTokens, tpsHopCount: 4, netLlmDurationMs: 10_000,
+      lastHopTps: effectiveTps + 2, lastHopAt: lastAgentReplyAt, hopP50Tps: effectiveTps - 4, hopP90Tps: effectiveTps + 8,
+      strippedToolDurationMs: 3800, tpsPrecision: agent === 'antigravity' ? 'estimated' : 'measured',
+      activeHopStartedAt, activeHopIndex: activeHopStartedAt === null ? null : 5,
       turns: 10, toolSteps: 2, effectiveRule, ruleAgent: agent, depthTier: 'deep_long', taskCategory: 'code_research',
       dominantOccupancy: 'prompt_system', occupancyBreakdown: [], topConsumers: [], refetchMultiplier: Math.round(totalInputTokens / 170_000),
       effectiveGuardEnabled: config.autoCompactEnabled && effectiveRule.enabled, waterlineRatio,
@@ -76,6 +83,7 @@ function request(name, input) {
     sessions.sort((left, right) => {
       const byRecent = right.updatedAt - left.updatedAt
       const byTotal = right.totalTokens - left.totalTokens
+      if (input?.sortBy === 'effective_tps') return (right.effectiveTps ?? -1) - (left.effectiveTps ?? -1) || byTotal || byRecent
       if (input?.sortBy === 'current_context') return right.currentContext - left.currentContext || byTotal || byRecent
       return input?.sortBy === 'total_tokens' ? byTotal || byRecent : byRecent
     })

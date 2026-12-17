@@ -676,6 +676,76 @@ function renderOverview() {
   `
 }
 
+let tpsTicker
+
+function hasActiveTpsHop(row) {
+  return row.liveState === 'working' && Number.isFinite(row.activeHopStartedAt)
+}
+
+function formatTps(value, precision) {
+  return Number.isFinite(value) ? `${precision === 'estimated' ? '约 ' : ''}${value.toFixed(1)} tok/s` : '—'
+}
+
+function tpsPrecisionBadge(precision) {
+  if (precision === 'estimated') return '<span class="tps-precision estimated">秒级估算</span>'
+  return precision === 'measured' ? '<span class="tps-precision">毫秒级</span>' : ''
+}
+
+function tpsElapsed(startedAt) {
+  return `${(Math.max(0, Date.now() - startedAt) / 1000).toFixed(1)}s`
+}
+
+function renderTpsLine(row, waterline = false) {
+  const active = hasActiveTpsHop(row)
+  if (!Number.isFinite(row.effectiveTps) && !active) return ''
+  const hopLabel = row.liveState === 'working' ? '最新跳' : '末跳'
+  const lastHop = !waterline && Number.isFinite(row.lastHopTps)
+    ? `<span>${hopLabel} <strong class="mono">${formatTps(row.lastHopTps, row.tpsPrecision)}</strong></span>` : ''
+  const index = Number.isFinite(row.activeHopIndex) ? row.activeHopIndex : (row.tpsHopCount ?? 0) + 1
+  const elapsed = active
+    ? `<span>第 ${index} 跳生成中 <span class="mono" data-tps-elapsed="${row.activeHopStartedAt}">${tpsElapsed(row.activeHopStartedAt)}</span></span>` : ''
+  return `<div class="session-tps-line${waterline ? ' waterline-metric-line' : ''}">
+    <span>有效 TPS <strong class="mono">${formatTps(row.effectiveTps, row.tpsPrecision)}</strong></span>
+    ${lastHop}${tpsPrecisionBadge(row.tpsPrecision)}${elapsed}
+  </div>`
+}
+
+function renderTpsDrawer(row) {
+  if (!row.tpsPrecision && !Number.isFinite(row.effectiveTps) && !hasActiveTpsHop(row)) return ''
+  const precision = row.tpsPrecision
+  const duration = value => `${((value ?? 0) / 1000).toFixed(1)}s`
+  return `<div>
+    <div class="drawer-section-title">输出速度</div>
+    <div class="tps-drawer-grid">
+      <div class="tps-kpi"><span>加权有效输出 TPS（含 TTFT）</span><strong class="mono">${formatTps(row.effectiveTps, precision)}</strong>${tpsPrecisionBadge(precision)}</div>
+      <div class="tps-kpi"><span>${row.liveState === 'working' ? '最新跳' : '末跳'}</span><strong class="mono">${formatTps(row.lastHopTps, precision)}</strong></div>
+      <div class="tps-kpi"><span>单步 P50 / P90</span><strong class="mono">${formatTps(row.hopP50Tps, precision)} / ${formatTps(row.hopP90Tps, precision)}</strong></div>
+      <div class="tps-kpi"><span>模型净推理累计耗时（有效 ${row.tpsHopCount ?? 0} 跳）</span><strong class="mono">${duration(row.netLlmDurationMs)}</strong></div>
+      <div class="tps-kpi"><span>已剥离工具执行耗时</span><strong class="mono">${duration(row.strippedToolDurationMs)}</strong></div>
+    </div>
+    <p class="tps-note">有效 TPS 按输出 Token 总数除以有效跳的净推理耗时计算，剥离工具执行与跨轮闲置。Antigravity 按秒级工具步时间估算。</p>
+  </div>`
+}
+
+function clearTpsTicker() {
+  if (tpsTicker !== undefined && typeof clearInterval === 'function') clearInterval(tpsTicker)
+  tpsTicker = undefined
+}
+
+function syncTpsTicker() {
+  clearTpsTicker()
+  if ((state.activeTab !== 'anatomy' && state.activeTab !== 'guard') || typeof setInterval !== 'function') return
+  const list = $(state.activeTab === 'anatomy' ? '#session-list' : '#online-waterline-list')
+  const elapsed = list?.querySelectorAll?.('[data-tps-elapsed]')
+  if (!elapsed?.length) return
+  const tick = () => {
+    for (const node of elapsed) node.textContent = tpsElapsed(Number(node.dataset.tpsElapsed))
+  }
+  tick()
+  tpsTicker = setInterval(tick, 500)
+  tpsTicker?.unref?.()
+}
+
 function renderSessionDrawer(row) {
   const tokens = getSessionTokenBreakdown(row)
   const sessionId = String(row.sessionId ?? '')
@@ -759,6 +829,7 @@ function renderSessionDrawer(row) {
         ${tokenChart}
         <div class="token-summary">/compact 仅回落当前单次窗口，累计总耗持续保留</div>
       </div>
+      ${renderTpsDrawer(row)}
       <div>
         <div class="drawer-section-title">7 类内容占用精确剖析</div>
         <div class="breakdown-grid">${breakdownHtml}</div>
@@ -776,6 +847,7 @@ function renderSessionDrawer(row) {
 }
 
 function renderSessions() {
+  if (state.activeTab === 'anatomy') clearTpsTicker()
   const list = $('#session-list')
   const pager = $('#pagination-bar')
   if (!list || !pager) return
@@ -846,6 +918,7 @@ function renderSessions() {
           </div>
 
           <div class="token-summary">${renderTokenSummary(tokenBreakdown)}</div>
+          ${renderTpsLine(row)}
           ${renderOccBarHtml(row.occupancyBreakdown, true)}
 
           <div class="dominant-hint">
@@ -859,6 +932,7 @@ function renderSessions() {
   }).join('')
 
   const totalPages = Math.max(1, Math.ceil(state.ledger.totalMatches / state.ledger.pageSize))
+  if (state.activeTab === 'anatomy') syncTpsTicker()
   if (totalPages > 1) {
     pager.classList.remove('hidden')
     pager.innerHTML = `
@@ -1751,6 +1825,7 @@ function renderCapabilityBadgeHtml(row) {
 }
 
 function renderGuardTab() {
+  if (state.activeTab === 'guard') clearTpsTicker()
   const g = state.guard
   const enabled = (state.config?.autoCompactEnabled ?? g?.config?.autoCompactEnabled) !== false
   const toggle = $('#btn-guard-toggle')
@@ -1888,6 +1963,7 @@ function renderGuardTab() {
               <span class="waterline-metric-v mono">${fmtTokens(tokenBreakdown.total)}</span>
               <span class="waterline-metric-note token-summary">${renderTokenSummary(tokenBreakdown)}<span>（仅计累计审计，不触发单轮超限）</span></span>
             </div>
+            ${renderTpsLine(row, true)}
             ${row.idleGateEnabled ? `<div class="waterline-metric-line"><span class="waterline-metric-k">空闲静默</span><span class="waterline-metric-v mono" data-guard-idle-elapsed="${esc(row.key)}">${guardIdleMetric(row)}</span></div>` : ''}
           </div>
           <div class="waterline-foot">
@@ -1903,6 +1979,7 @@ function renderGuardTab() {
   }
 
   const logs = g?.compactLogs || []
+  if (state.activeTab === 'guard') syncTpsTicker()
   $('#log-count-badge').textContent = `${logs.length} 条`
   const dailyStat = g?.compactDailyStat
   const autoOk = typeof dailyStat?.autoOk === 'number'
@@ -2240,6 +2317,7 @@ async function handleLoadAgentRoutesFile(switchToRouting = false) {
 
 function setActiveTab(tab) {
   if (state.activeTab === 'guard' && tab !== 'guard') for (const agent of GUARD_AGENTS) void flushGuardRule(agent)
+  clearTpsTicker()
   state.activeTab = tab
   if (tab !== 'guard') clearGuardTicker()
   document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -2254,6 +2332,7 @@ function setActiveTab(tab) {
   $('.main-scroll').scrollTop = 0
   if (tab === 'routing') renderRoutingTab()
   if (tab === 'orchestration') renderInjections()
+  syncTpsTicker()
 }
 
 function bindEvents() {
@@ -2775,8 +2854,12 @@ function lockDarkTheme() {
 async function boot() {
   lockDarkTheme()
   window.addEventListener('pagehide', clearGuardTicker)
+  window.addEventListener('pagehide', clearTpsTicker)
   window.addEventListener('pageshow', event => {
-    if (event.persisted && state.activeTab === 'guard') void fetchGuard()
+    if (event.persisted) {
+      if (state.activeTab === 'guard') void fetchGuard()
+      syncTpsTicker()
+    }
   })
   initFilterOptions()
   bindEvents()

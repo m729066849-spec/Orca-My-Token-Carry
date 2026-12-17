@@ -668,6 +668,15 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   }
 
   function claude(row: Entry, at: number): void {
+    if (row.type === 'system' && row.subtype === 'compact_boundary') {
+      result.id = str(row.sessionId) || result.id
+      result.cwd = str(row.cwd) || result.cwd
+      const meta = object(row.compactMetadata)
+      const postTokens = count(meta.postTokens)
+      lastRequestTokens = postTokens > 0 ? postTokens : 0
+      finishAgentTurn()
+      return
+    }
     if (row.type !== 'user' && row.type !== 'assistant') return
     result.id = str(row.sessionId) || result.id
     result.cwd = str(row.cwd) || result.cwd
@@ -676,16 +685,21 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     const rowId = str(row.uuid) || String(event)
 
     if (row.type === 'user') {
-      if (!blocks.length || blocks.some(block => block.type !== 'tool_result')) startUserTurn()
       const text = str(message.content) || blocks.filter(block => block.type === 'text').map(block => str(block.text)).join('\n')
+      const trimmed = text.trimStart()
+      const isLocalCommandRecord = /^<(?:local-command-caveat|command-name|local-command-stdout|local-command-stderr)\b/i.test(trimmed)
+      const isMetaOrCompactUser = Boolean(row.isMeta || row.isCompactSummary || isLocalCommandRecord)
+      if (!isMetaOrCompactUser && (!blocks.length || blocks.some(block => block.type !== 'tool_result')) && !/^<system-reminder>/i.test(trimmed)) {
+        startUserTurn()
+      }
       const promptId = str(row.promptId)
-      if (!row.isMeta && !row.isCompactSummary && promptId.trim()) {
+      if (!isMetaOrCompactUser && promptId.trim()) {
         turns.add(promptId)
-      } else if (!row.isMeta && !row.isCompactSummary && (text.trim() || blocks.some(block => block.type === 'image')) &&
-        !blocks.some(block => block.type === 'tool_result') && !/^\s*<system-reminder>/i.test(text)) {
+      } else if (!isMetaOrCompactUser && (text.trim() || blocks.some(block => block.type === 'image')) &&
+        !blocks.some(block => block.type === 'tool_result') && !/^<system-reminder>/i.test(trimmed)) {
         turns.add(rowId)
       }
-      if (text.trim()) {
+      if (!isLocalCommandRecord && text.trim()) {
         noteUser(text, rowId)
       }
       blocks.forEach((block, i) => {

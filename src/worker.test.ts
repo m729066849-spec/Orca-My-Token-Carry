@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -54,7 +54,7 @@ import {
   type OccupancyCategory
 } from './protocol'
 import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
-import { CLAUDE_COMPACT_INSTRUCTION, planCompact } from './compact-channel'
+import { planCompact } from './compact-channel'
 import {
   CONTROLLER_SCRIPT, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
   initialFloatingState, resolvePanelAssetDir, within,
@@ -412,7 +412,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.5.1')
+  assert.equal(manifest.version, '0.5.2')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -1393,7 +1393,7 @@ test('auto compact respects idle transitions and cooldown while manual compact q
       receivedAt: clock + 500
     })
     assert.equal(kernel.sentChats.length, 1)
-    const expected = { id: 'orca_session_id:' + chatId, text: CLAUDE_COMPACT_INSTRUCTION }
+    const expected = { id: 'orca_session_id:' + chatId, text: '/compact' }
     assert.deepEqual(kernel.sentChats[0], expected)
 
     const manualRes = await worker.request('session.sendCompact', { key: `claude:${native}` })
@@ -1616,7 +1616,7 @@ test('links native transcript and Orca Chat through the session-domain WAL witho
       assert.equal(row.currentContext, 45_000)
       assert.ok(!JSON.stringify(page).includes('synthetic-private-record'))
       assert.equal((await worker.request('session.sendCompact', { key: row.key })).ok, true)
-      assert.deepEqual(kernel.sentChats, [{ id: 'orca_session_id:' + orcaId, text: CLAUDE_COMPACT_INSTRUCTION }])
+      assert.deepEqual(kernel.sentChats, [{ id: 'orca_session_id:' + orcaId, text: '/compact' }])
       assert.equal(host.callsOf('terminal.sendText').length, 0)
     } finally {
       await worker.deactivate()
@@ -1692,7 +1692,7 @@ test('Bot Chat opens its native tab, falls back for closed and failed opens, and
     assert.equal(host.callsOf('agent.resume').length, 0)
     assert.equal(host.callsOf('terminal.focus').length, 0)
     assert.equal((await worker.request('session.sendCompact', { key: 'claude:bot-native' })).ok, true)
-    assert.deepEqual(kernel.sentChats, [{ id: 'orca_session_id:' + active, text: CLAUDE_COMPACT_INSTRUCTION }])
+    assert.deepEqual(kernel.sentChats, [{ id: 'orca_session_id:' + active, text: '/compact' }])
   } finally {
     await worker.deactivate()
   }
@@ -1802,6 +1802,29 @@ test('reports Codex TOML filesystem errors in guard state and preserves manual f
     }
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.5.2 plans native slash commands for Claude Chat, Claude Bot Chat, and Antigravity Chat', () => {
+  const chat = { liveKind: 'chat', botName: null, terminalId: null, orcaSessionId: 'chat-id' } as const
+  const expected = { transport: 'chat', target: 'orca_session_id:chat-id', now: false, text: '/compact' }
+  assert.deepEqual(planCompact({ ...chat, agent: 'claude' }), expected)
+  assert.deepEqual(planCompact({ ...chat, agent: 'claude', botName: 'review-bot' }), expected)
+  assert.deepEqual(planCompact({ ...chat, agent: 'antigravity' }), expected)
+  assert.deepEqual(planCompact({ ...chat, agent: 'claude', liveKind: 'terminal', terminalId: 'terminal-id' }), {
+    transport: 'terminal', terminalId: 'terminal-id', text: '/compact', enter: true
+  })
+  const fallback = planCompact({ ...chat, agent: 'claude', orcaSessionId: null })
+  assert.ok(fallback.transport === 'assist_copy_and_open')
+  assert.equal(fallback.copyText, '/compact')
+})
+
+test('v0.5.2 source files have no legacy Claude compaction instruction identifier', () => {
+  const obsoleteIdentifier = ['CLAUDE', 'COMPACT', 'INSTRUCTION'].join('_')
+  for (const entry of readdirSync('src', { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    const path = join(entry.parentPath, entry.name)
+    assert.equal(readFileSync(path, 'utf8').includes(obsoleteIdentifier), false, path)
   }
 })
 
@@ -2204,10 +2227,10 @@ test('kernel throttles verified Bot discovery and builds focus and queued chat C
     await kernel.listBotChats()
     assert.equal(calls.length, 4)
     assert.ok((await kernel.botChatsOpen('chat-id', 'test-bot')).ok)
-    assert.ok((await kernel.sendChatMessage('chat-id', CLAUDE_COMPACT_INSTRUCTION)).ok)
+    assert.ok((await kernel.sendChatMessage('chat-id', '/compact')).ok)
     assert.ok((await kernel.sendChatMessage('orca_session_id:agy-chat', '/compact')).ok)
     assert.deepEqual(calls[4], ['bot', 'chats', 'open', 'chat-id', '--bot', 'test-bot', '--focus', '--environment', 'local', '--json'])
-    assert.deepEqual(calls[5], ['agent', 'send', 'orca_session_id:chat-id', CLAUDE_COMPACT_INSTRUCTION, '--environment', 'local', '--json'])
+    assert.deepEqual(calls[5], ['agent', 'send', 'orca_session_id:chat-id', '/compact', '--environment', 'local', '--json'])
     assert.deepEqual(calls[6], ['agent', 'send', 'orca_session_id:agy-chat', '/compact', '--environment', 'local', '--json'])
   } finally {
     await rm(home, { recursive: true, force: true })
@@ -3043,6 +3066,76 @@ test('v0.5.1 idle timer wakes one oversized session and never dispatches a short
     assert.equal(host.callsOf('terminal.sendText').length, 1)
     assert.equal((await worker.request('dispatch.get')).sessions.find(item => item.key === 'claude:idle-short')?.needsCompact, false)
   } finally { await worker.deactivate() }
+})
+
+test('v0.5.2 idle gate sends bare /compact to an oversized Claude Chat after silence', async () => {
+  let clock = 1_000_000
+  const native = 'idle-claude-native'
+  const chat = 'idle-claude-chat'
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  rules.claude.idleGateMinutes = 1
+  const { worker, host, kernel } = await createFixture({
+    raw: [measured(native, { agent: 'claude', currentContext: 320_000, lastAgentReplyAt: clock, updatedAt: clock })],
+    now: () => clock,
+    storage: { compactRulesByAgent: rules },
+    links: new Map([[native, chatLink(chat, native)]]),
+    liveAgents: [{ ...liveChat(chat, 'claude'), state: 'done', updatedAt: clock }]
+  })
+  try {
+    const key = 'claude:' + native
+    const row = (await worker.request('guard.getState')).onlineSessions.find(item => item.key === key)
+    assert.equal(row?.liveKind, 'chat')
+    assert.equal(row?.compactStatus, 'waiting_idle')
+    assert.deepEqual(kernel.sentChats, [])
+
+    clock += 59_750
+    await worker.request('guard.preferences.patch', { guardShowWaiting: true })
+    assert.deepEqual(kernel.sentChats, [])
+    clock += 250
+    await waitForFixture(() => host.callsOf('notifications.show').length === 1, 'The Claude Chat idle timer did not dispatch')
+    assert.deepEqual(kernel.sentChats, [{ id: 'orca_session_id:' + chat, text: '/compact' }])
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+  } finally { await worker.deactivate() }
+})
+
+test('v0.5.2 Claude compact boundaries lower current context and close the active turn', () => {
+  for (const postTokens of [7_602, undefined]) {
+    const parser = transcriptParser('claude', 'fallback-id')
+    const add = (row: Record<string, unknown>) => parser.add(JSON.stringify(row))
+    add({ type: 'user', uuid: 'prompt', message: { content: 'Continue the task' } })
+    add({ type: 'assistant', message: {
+      id: 'pre-compact', usage: { input_tokens: 12_260, cache_read_input_tokens: 350_000 },
+      content: [{ type: 'tool_use', id: 'read-before-compact', name: 'Read' }]
+    } })
+    const before = parser.finish()
+    assert.equal(before?.currentContext, 362_260)
+    assert.equal(before?.awaitingAgentReply, true)
+    assert.equal(before?.pendingToolCalls, 1)
+    assert.equal(before?.turns, 1)
+
+    add({ type: 'system', subtype: 'compact_boundary', sessionId: 'native-id', cwd: '/workspace', compactMetadata: { postTokens } })
+    const boundary = parser.finish()
+    assert.equal(boundary?.id, 'native-id')
+    assert.equal(boundary?.cwd, '/workspace')
+    assert.equal(boundary?.currentContext, postTokens ?? 0)
+    assert.equal(boundary?.safePoint, true)
+
+    add({ type: 'user', isCompactSummary: true, promptId: 'summary', message: { content: 'Compacted task summary' } })
+    const afterSummary = parser.finish()
+    add({ type: 'user', isMeta: true, message: { content: '<local-command-caveat>Local output</local-command-caveat>' } })
+    add({ type: 'user', promptId: 'command', message: { content: '<command-name>/compact</command-name>' } })
+    add({ type: 'user', message: { content: [{ type: 'text', text: '  <local-command-stdout>Compacted</local-command-stdout>' }] } })
+    add({ type: 'user', message: { content: '<local-command-stderr>Local status</local-command-stderr>' } })
+
+    const after = parser.finish()
+    assert.equal(after?.currentContext, postTokens ?? 0)
+    assert.equal(after?.peakContext, 362_260)
+    assert.equal(after?.safePoint, true)
+    assert.equal(after?.awaitingAgentReply, false)
+    assert.equal(after?.pendingToolCalls, 0)
+    assert.equal(after?.turns, before?.turns)
+    assert.equal(after?.occupancyBytes.prompt_system, afterSummary?.occupancyBytes.prompt_system)
+  }
 })
 
 test('v0.5.1 all three parsers block pending tools and unanswered prompts until the next completed turn', async () => {

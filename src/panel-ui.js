@@ -469,7 +469,7 @@ function getCompactActionMeta(row, opts = {}) {
       iconKey: 'layers',
       label: '立即压缩',
       busyLabel: '提交中…',
-      title: '运行中自动排队在本轮结束后压缩（CLI 终端 / Antigravity & Claude Chat），手动无视冷却锁',
+      title: 'CLI 终端与 Antigravity、Claude Chat 直发 /compact，运行中的会话排队至本轮结束，手动操作不受冷却限制',
       btnClass: 'btn-danger-soft'
     }
   }
@@ -1701,7 +1701,7 @@ function renderCapabilityBadgeHtml(row) {
   if (cap === 'auto_supported' && row?.agent === 'antigravity') {
     return `<span class="pill pill-compact pill-cap-auto" title="Antigravity 原生 /compact 通道，实测直接触发系统 CHECKPOINT">${iconSvg('zap')}<span>原生 /compact 通道</span></span>`
   }
-  return `<span class="pill pill-compact pill-cap-auto" title="支持由 omtc 在空闲安全点自动下发 /compact（CLI 终端 / Claude Chat 排队通道）">支持后台自动 /compact</span>`
+  return `<span class="pill pill-compact pill-cap-auto" title="omtc 在空闲安全点向 CLI 终端或 Claude Chat 直发 /compact">支持后台自动 /compact</span>`
 }
 
 function renderGuardTab() {

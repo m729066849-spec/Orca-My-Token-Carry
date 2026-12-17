@@ -1,6 +1,10 @@
-# omtc v0.5.1
+# omtc v0.5.2
 
 omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` 插件 ID 与既有配置），点击右下角状态栏 `omtc` 胶囊即可单实例 Toggle 独立悬浮窗。页面通过本机 `127.0.0.1` 回环 HTTP + SSE 驱动，全面对齐 Orca `.dark` 视觉体系且零外部网络依赖。
+
+## v0.5.2 核心升级
+
+- Claude 普通 Chat 和 Bot Chat 均直发 `/compact`。解析到 `system/compact_boundary` 后，当前上下文水位立即回落到 `postTokens`，缺省时归零。
 
 ## v0.5.1 核心升级
 
@@ -32,7 +36,7 @@ omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` �
    - 导出抽屉预取 `omcz-routes.v1`（自动剥离模型路由组前缀），支持同步保存或一键复制；导入支持文件选择/文本粘贴与三层智能匹配并标红空选未匹配项；一键生成脱敏会话摘要 `~/.orca/omcz-session-digest.json` 与提示词并监听 `~/.orca/omcz-agent-routes.json`。
 5. **自动与手动压缩（三端独立规则）**：
    - 分别为 Antigravity、Codex、Claude 保存规则：默认为 **160k / 35轮、200k / 50轮、240k / 50轮**（轮次触发需当前上下文 ≥50k，默认冷却 180 秒 / 8 轮）。
-   - 总闸暂停全部自动动作与提醒，保留三端规则。Manifest 版本为 `0.5.1`，沿用原有 `contributes` 与 9 项权限以支持免重授权热更新。
+   - 总闸暂停全部自动动作与提醒，保留三端规则。Manifest 版本为 `0.5.2`，沿用原有 `contributes` 与 9 项权限以支持免重授权热更新。
 
 ## 隔离夹具与开发校验
 

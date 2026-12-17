@@ -1,15 +1,15 @@
 // Isolated, in-memory HTTP fixture for reproducible floating-card UI checks.
-// Run: node test/guard-ui-server.mjs; open the printed loopback URL at 440x640.
+// Run: node test/guard-ui-server.mjs; open the printed loopback URL at 440x780.
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { DEFAULT_COMPACT_RULES_BY_AGENT } from '../src/compact-rules.ts'
-import { defaultPrompts, defaultRoutingRules, defaultStageFenceConfig } from '../src/orchestration.mjs'
+import { defaultPrompts, defaultRoutingRules, normalizeInjections } from '../src/orchestration.mjs'
 
 const config = {
   autoCompactEnabled: true, guardShowWaiting: false, syncCodexAutoCompactLimit: true,
   maxContextTokens: 800000, maxTurnsInterval: 200, compactCommand: '/compact',
-  enablePromptInjection: true, injectionScope: 'bot_only', extraOrchestrationNotes: '', agentRoutesIngestMode: 'auto',
-  routingRules: defaultRoutingRules, stageFenceConfig: defaultStageFenceConfig, prompts: defaultPrompts,
+  agentRoutesIngestMode: 'auto', routingRules: defaultRoutingRules,
+  ...normalizeInjections(undefined, undefined, defaultPrompts),
   compactRulesByAgent: structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT), guardConfigRevision: 1
 }
 const calls = []
@@ -17,6 +17,9 @@ const clients = new Set()
 let revision = 1
 function emit(name, value) {
   for (const client of clients) client.write(`event: ${name}\ndata: ${JSON.stringify(value)}\n\n`)
+}
+function botSyncStatus() {
+  return { syncedBots: config.botInjection.enabled ? 3 : 0, totalBots: 3, watching: true, lastError: null }
 }
 function guard() {
   return { config, compactRulesByAgent: config.compactRulesByAgent, guardConfigRevision: revision,
@@ -37,7 +40,13 @@ function request(name, input) {
   if (name === 'guard.getState') return guard()
   if (name === 'dispatch.get') return { sessions: [], totalMatches: 0, page: 0, pageSize: 24, scanning: false, summary: { sessionCount: 3, onlineCount: 3, overThresholdCount: 0, totalTokens: 0, globalOccupancy: [], depthCounts: {} } }
   if (name === 'kernel.getModels') return { agents: [], syncedAt: Date.now(), source: 'fixture', syncing: false }
-  if (name === 'window.getState') return { connected: true, topmost: true, visible: true, hwnd: 'fixture' }
+  if (name === 'dispatch.botSync.get') return botSyncStatus()
+  if (name === 'dispatch.injections.patch') {
+    for (const key of ['botInjection', 'harnessInjection']) Object.assign(config[key], input[key])
+    emit('dispatch.config.changed', config)
+    emit('dispatch.botSync.changed', botSyncStatus())
+    return config
+  }
   if (name === 'guard.rules.patch' || name === 'guard.rules.reset') {
     if (input.expectedRevision !== undefined && input.expectedRevision !== revision) throw Object.assign(new Error('revision conflict'), { code: 'revision_conflict' })
     Object.assign(config.compactRulesByAgent[input.agent], name.endsWith('reset') ? DEFAULT_COMPACT_RULES_BY_AGENT[input.agent] : input.patch)
@@ -51,7 +60,7 @@ function request(name, input) {
   if (name === 'dispatch.config.save') { config.compactCommand = input.config.compactCommand; return config }
   return { ok: true }
 }
-const shim = `window.__OMTC_FLOATING__=true; const events = new EventSource('/events'); const handlers = new Map(); window.orca = {plugin:{async request(name,input){const r=await fetch('/rpc',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name,input})});const v=await r.json();if(v.error)throw Object.assign(new Error(v.error.message),{code:v.error.code});return v.output},on(name,fn){if(!handlers.has(name)){handlers.set(name,new Set());events.addEventListener(name,e=>{for(const h of handlers.get(name))h(JSON.parse(e.data))})}handlers.get(name).add(fn);return{dispose(){handlers.get(name).delete(fn)}}}},on(){}}; window.guardFixture = {async calls(){return (await fetch('/calls')).json()}, emitStorm(){return fetch('/storm',{method:'POST'})}};`
+const shim = ` const events = new EventSource('/events'); const handlers = new Map(); window.orca = {plugin:{async request(name,input){const r=await fetch('/rpc',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name,input})});const v=await r.json();if(v.error)throw Object.assign(new Error(v.error.message),{code:v.error.code});return v.output},on(name,fn){if(!handlers.has(name)){handlers.set(name,new Set());events.addEventListener(name,e=>{for(const h of handlers.get(name))h(JSON.parse(e.data))})}handlers.get(name).add(fn);return{dispose(){handlers.get(name).delete(fn)}}}},on(){}}; window.guardFixture = {async calls(){return (await fetch('/calls')).json()}, emitStorm(){return fetch('/storm',{method:'POST'})}};`
 const server = createServer(async (req, res) => {
   try {
     const path = new URL(req.url, 'http://localhost').pathname

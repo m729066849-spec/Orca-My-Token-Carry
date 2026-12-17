@@ -1,17 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import {
-  compilePrompts,
-  compileRoutingMatrix,
-  defaultRoutingRules,
-  migrateRoutingRule,
-  normalizeInjectionScope,
-  normalizePrompts,
-  normalizeStageFence,
-  scopeAllowsCaller
-} from '../src/orchestration.mjs'
+import { existsSync, readFileSync, watchFile, unwatchFile } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { normalizeInjections, normalizePrompts } from '../src/orchestration.mjs'
 
+const { version } = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8'))
 const orcaDataDir = process.env.ORCA_USER_DATA_PATH || (process.env.APPDATA && join(process.env.APPDATA, 'orca'))
 const storagePath = process.env.OMCZ_STORAGE_PATH || join(
   orcaDataDir || 'orca',
@@ -22,16 +13,13 @@ function readPolicy() {
   let storage
   try {
     storage = JSON.parse(readFileSync(storagePath, 'utf8').replace(/^\uFEFF/, ''))
-  } catch { /* use the defaults */ }
-  const rules = Array.isArray(storage?.routingRules)
-    ? storage.routingRules.map(migrateRoutingRule).filter(Boolean).slice(0, 32)
-    : defaultRoutingRules
-  const rawPrompts = storage?.promptBoxes ?? ((storage?.relayPrompt || storage?.workerFencePrompt)
-    ? { relayPrompt: storage.relayPrompt, workerFencePrompt: storage.workerFencePrompt }
-    : undefined)
-  const stageFenceConfig = normalizeStageFence(storage?.stageFenceConfig)
-  const prompts = normalizePrompts(rawPrompts, storage?.stageFenceConfig)
-  return { rules, prompts, stageFenceConfig, injectionScope: normalizeInjectionScope(storage?.injectionScope) }
+  } catch {
+    return { enabled: false, text: '' }
+  }
+  if (!storage || typeof storage !== 'object' || Array.isArray(storage)) return { enabled: false, text: '' }
+  const legacy = storage.promptBoxes ?? ((storage.relayPrompt || storage.workerFencePrompt) ? storage :
+    normalizePrompts(undefined, storage.stageFenceConfig))
+  return normalizeInjections(undefined, storage.harnessInjection, legacy, storage.enablePromptInjection !== false).harnessInjection
 }
 
 function readDatabase(dataDir, filename, read) {
@@ -50,14 +38,11 @@ function readDatabase(dataDir, filename, read) {
   }
 }
 
-function isBotHome(cwd, botsDir) {
-  const root = resolve(botsDir)
-  const folder = relative(root, resolve(cwd))
-  const [name] = folder.split(sep)
-  if (!name || name === '..' || isAbsolute(folder)) return false
-  const conventionalRoot = process.platform === 'win32' ? root.toLowerCase() : root
-  return existsSync(join(root, name, 'bot.json')) ||
-    (basename(conventionalRoot) === 'bots' && basename(dirname(conventionalRoot)) === '.orca')
+function isBotHome(cwd) {
+  for (let folder = resolve(cwd); ; folder = dirname(folder)) {
+    if (existsSync(join(folder, 'bot.json'))) return true
+    if (dirname(folder) === folder) return false
+  }
 }
 
 function sessionForPid(dataDir, ppid) {
@@ -129,12 +114,9 @@ function lookupCallerKind(dataDir, sessionId, terminalHandle) {
 function resolveCaller(opts) {
   const env = opts?.env ?? process.env
   const terminalHandle = env.ORCA_TERMINAL_HANDLE || ''
-  if (!terminalHandle.startsWith('structworker_')) {
-    const cwd = opts?.cwd ?? env.OMCZ_CALLER_CWD ?? process.cwd()
-    const botsDir = opts?.botsDir ?? env.OMCZ_BOTS_DIR ?? join(homedir(), '.orca', 'bots')
-    if (isBotHome(cwd, botsDir)) return { kind: 'bot', source: 'cwd' }
-    if (env.ORCA_BOT_TOOLS_TOKEN) return { kind: 'bot', source: 'env_bot_token' }
-  }
+  const cwd = opts?.cwd ?? env.OMCZ_CALLER_CWD ?? process.cwd()
+  if (isBotHome(process.cwd()) || isBotHome(cwd)) return { kind: 'bot', source: 'cwd' }
+  if (!terminalHandle.startsWith('structworker_') && env.ORCA_BOT_TOOLS_TOKEN) return { kind: 'bot', source: 'env_bot_token' }
   const dataDir = opts?.orcaDataDir ?? orcaDataDir
   const envSessionId = env.ORCA_AGENT_SESSION_ID?.trim().replace(/^orca_session_id:/, '')
   const sessionId = envSessionId || sessionForPid(dataDir, Number(env.OMCZ_CALLER_PPID || process.ppid))
@@ -149,31 +131,29 @@ function classifyCaller(opts) {
   return caller ??= resolveCaller(opts)
 }
 
-const tools = [
-  {
-    name: 'omtc_route_lookup',
-    summary: '读取任务类型、主路由与备选路由。',
-    properties: { task: { type: 'string', description: '可选任务名称、规则 ID 或关键词。' } },
-    render: ({ rules }, args) => {
-      const task = typeof args?.task === 'string' ? args.task.trim().toLowerCase() : ''
-      const matching = task ? rules.filter(rule =>
-        [rule.id, rule.taskName, rule.taskDesc].some(value => value.toLowerCase().includes(task))) : rules
-      return compileRoutingMatrix(matching) || (task ? '没有匹配的可用路由。' : '当前没有可用路由。')
-    }
-  },
-  {
-    name: 'omtc_stage_playbook',
-    summary: '读取协调层长程四棒拆单教案。',
-    properties: {},
-    render: ({ prompts: { relayPrompt } }) => (relayPrompt.enabled && relayPrompt.text) || '四棒拆单教案已停用。'
-  },
-  {
-    name: 'omtc_worker_fence',
-    summary: '读取当前 Worker 的职责与自检边界。',
-    properties: {},
-    render: ({ prompts: { workerFencePrompt } }) => (workerFencePrompt.enabled && workerFencePrompt.text) || 'Worker 职责围栏已停用。'
-  }
-]
+const toolNames = ['omtc_harness_instructions', 'omtc_worker_fence']
+
+function visiblePolicy() {
+  const policy = readPolicy()
+  return { enabled: policy.enabled && classifyCaller().kind !== 'bot', text: policy.text }
+}
+
+function listTools(policy) {
+  return policy.enabled ? toolNames.map(name => ({
+    name,
+    description: policy.text,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true }
+  })) : []
+}
+
+let observedTools
+function announceToolChange() {
+  const next = JSON.stringify(listTools(visiblePolicy()))
+  if (next === observedTools) return
+  observedTools = next
+  send({ method: 'notifications/tools/list_changed' })
+}
 
 const protocolVersions = new Set(['2024-10-07', '2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'])
 const maxBodySize = 1024 * 1024
@@ -208,37 +188,30 @@ function handleFrame(frame) {
   let result
   switch (method) {
     case 'initialize': {
-      const { rules, prompts, injectionScope } = readPolicy()
-      const allowsPassive = scopeAllowsCaller(injectionScope, classifyCaller().kind)
+      const policy = visiblePolicy()
+      if (observedTools === undefined) {
+        observedTools = JSON.stringify(listTools(policy))
+        watchFile(storagePath, { persistent: false, interval: 200 }, announceToolChange)
+      }
       result = {
         protocolVersion: protocolVersions.has(params?.protocolVersion) ? params.protocolVersion : '2025-11-25',
-        capabilities: { tools: {} },
-        serverInfo: { name: 'omtc-orchestration', version: '0.3.1' },
-        instructions: allowsPassive ? compilePrompts(prompts, rules) : ''
+        capabilities: { tools: { listChanged: true } },
+        serverInfo: { name: 'omtc-orchestration', version },
+        instructions: policy.enabled ? policy.text : ''
       }
       break
     }
     case 'tools/list': {
-      const policy = readPolicy()
-      const allowsPassive = scopeAllowsCaller(policy.injectionScope, classifyCaller().kind)
-      result = {
-        tools: tools.map(tool => ({
-          name: tool.name,
-          description: allowsPassive ? tool.summary + '\n\n' + tool.render(policy) : tool.summary,
-          inputSchema: { type: 'object', properties: tool.properties, additionalProperties: false },
-          annotations: { readOnlyHint: true }
-        }))
-      }
+      result = { tools: listTools(visiblePolicy()) }
       break
     }
     case 'tools/call': {
-      const policy = readPolicy()
-      const tool = tools.find(tool => tool.name === params?.name)
-      if (!tool) {
+      const policy = visiblePolicy()
+      if (!policy.enabled || !toolNames.includes(params?.name)) {
         sendError(id, -32602, 'Unknown tool')
         return
       }
-      result = { content: [{ type: 'text', text: tool.render(policy, params.arguments) }] }
+      result = { content: [{ type: 'text', text: policy.text }] }
       break
     }
     case 'ping':
@@ -284,6 +257,7 @@ function readLineFrame() {
   return true
 }
 
+process.stdin.once('end', () => unwatchFile(storagePath, announceToolChange))
 process.stdin.on('data', chunk => {
   buffer = Buffer.concat([buffer, chunk])
   if (!format) {

@@ -59,7 +59,7 @@ export function compileRoutingMatrix(rules) {
 export function compileStagePlaybook(config) {
   if (!config.playbookEnabled) return ''
   return [
-    '【协调层 · 长程四棒拆单铁律】',
+    '【Bot 编排流程】',
     '① 免费层只读探路，核对事实、边界与行号，交付可执行的手术单。',
     '② 主力按手术单纯编码，完成获准的自检后停手，交付改动和验证入口。',
     '③ 免费层独立运行测试或压测，过滤和汇总日志，报告失败与复现入口。',
@@ -76,7 +76,7 @@ const selfCheck = {
 export function compileWorkerFence(config) {
   if (!config.workerFenceEnabled) return ''
   return [
-    '【执行层 · Worker 单棒职责围栏】',
+    '【Harness 编排职责】',
     '只执行明确分派的阶段和文件范围，完成本棒即停手，报告改动、证据与接棒点。',
     '编码棒自检（' + config.selfCheckBoundary + '）' + selfCheck[config.selfCheckBoundary],
     config.banHeavyTests && '重型测试、全量测试套件和压测由独立验证棒承接。',
@@ -98,6 +98,21 @@ function normalizePromptBox(node, defaultText) {
   return {
     enabled: typeof node?.enabled === 'boolean' ? node.enabled : true,
     text: typeof node?.text === 'string' ? node.text.trim().slice(0, PROMPT_BOX_MAX) : defaultText
+  }
+}
+
+export function normalizeInjections(bot, harness, legacy, legacyEnabled = true) {
+  const box = (value, fallback) => ({
+    enabled: typeof value?.enabled === 'boolean' ? value.enabled : fallback.enabled,
+    text: typeof value?.text === 'string' ? value.text : fallback.text
+  })
+  const migrated = (value, defaults) => {
+    const normalized = box(value, defaults)
+    return { ...normalized, enabled: legacyEnabled && normalized.enabled }
+  }
+  return {
+    botInjection: { ...box(bot, migrated(legacy?.relayPrompt, defaultPrompts.relayPrompt)), includeRouting: bot?.includeRouting !== false },
+    harnessInjection: box(harness, migrated(legacy?.workerFencePrompt, defaultPrompts.workerFencePrompt))
   }
 }
 

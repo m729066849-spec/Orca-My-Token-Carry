@@ -1,10 +1,11 @@
-import { DEFAULT_INJECTION_SCOPE, defaultPrompts, defaultRoutingRules, defaultStageFenceConfig, PROMPT_BOX_MAX } from './orchestration.mjs'
+import { DEFAULT_INJECTION_SCOPE, defaultPrompts, defaultRoutingRules, defaultStageFenceConfig, normalizeInjections, PROMPT_BOX_MAX } from './orchestration.mjs'
 import type { CompactAgent, CompactRule, CompactRulesByAgent } from './compact-rules'
 export { DEFAULT_COMPACT_RULES_BY_AGENT, compactAgents, compactAgent, getRuleForAgent, waterlineTone } from './compact-rules'
 export type { CompactAgent, CompactRule, CompactRulesByAgent } from './compact-rules'
 export {
   compileOrchestrationPrompt,
   compilePrompts,
+  compileRoutingMatrix,
   defaultPrompts,
   defaultRelayPromptText,
   defaultRoutingRules,
@@ -12,6 +13,7 @@ export {
   defaultWorkerFencePromptText,
   migrateRoutingRule,
   normalizeInjectionScope,
+  normalizeInjections,
   normalizePrompts,
   normalizeStageFence,
   PROMPT_BOX_MAX,
@@ -169,6 +171,9 @@ export interface PromptBox {
   text: string
 }
 
+export type BotInjection = PromptBox & { includeRouting: boolean }
+export type BotSyncStatus = { syncedBots: number; totalBots: number; watching: boolean; lastError: string | null; syncing?: boolean }
+
 export interface PromptsConfig {
   relayPrompt: PromptBox
   workerFencePrompt: PromptBox
@@ -194,6 +199,8 @@ export type DispatchConfig = {
   routingRules: RoutingRule[]
   stageFenceConfig: StageFenceConfig
   prompts: PromptsConfig
+  botInjection: BotInjection
+  harnessInjection: PromptBox
 }
 
 export const configDefaults: DispatchConfig = {
@@ -209,7 +216,8 @@ export const configDefaults: DispatchConfig = {
   agentRoutesIngestMode: 'auto',
   routingRules: defaultRoutingRules,
   stageFenceConfig: defaultStageFenceConfig,
-  prompts: defaultPrompts
+  prompts: defaultPrompts,
+  ...normalizeInjections(undefined, undefined, defaultPrompts)
 }
 
 export const limits = {
@@ -355,6 +363,7 @@ export type LedgerQuery = {
 
 export type LedgerPage = {
   summary: Summary
+  botSync?: BotSyncStatus
   sessions: SessionRow[]
   totalMatches: number
   page: number
@@ -465,9 +474,11 @@ declare module 'orca' {
     'dispatch.refresh': { output: { scanning: boolean } }
     'dispatch.config.get': { output: DispatchConfig }
     'dispatch.config.save': {
-      input: { config: Omit<DispatchConfig, 'prompts' | 'injectionScope'> & Partial<Pick<DispatchConfig, 'prompts' | 'injectionScope'>> }
+      input: { config: Omit<DispatchConfig, 'prompts' | 'injectionScope' | 'botInjection' | 'harnessInjection'> & Partial<Pick<DispatchConfig, 'prompts' | 'injectionScope' | 'botInjection' | 'harnessInjection'>> }
       output: DispatchConfig
     }
+    'dispatch.injections.patch': { input: { botInjection?: Partial<BotInjection>; harnessInjection?: Partial<PromptBox> }; output: DispatchConfig }
+    'dispatch.botSync.get': { output: BotSyncStatus }
     'dispatch.openSession': { input: { key: string; mode?: DeepLinkHistoryMode }; output: OpenSessionResult }
     'routes.export': { output: OmczRoutesExportPayload }
     'routes.import': { input: { json: unknown; persist?: boolean }; output: RoutesImportResult }
@@ -481,6 +492,8 @@ declare module 'orca' {
   interface PluginPanelEvents {
     'dispatch.changed': { revision: number }
     'dispatch.config.changed': DispatchConfig
+    'dispatch.botSync.changed': BotSyncStatus
+    'dispatch.refresh.requested': { scanning: boolean }
     'dispatch.routes.updated': RoutesImportResult
     'dispatch.agentRoutes.detected': AgentRoutesFileResult
     'kernel.models.changed': KernelCatalog

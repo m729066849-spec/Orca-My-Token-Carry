@@ -37,27 +37,23 @@ import {
   DEFAULT_COMPACT_RULES_BY_AGENT,
   canonicalModelStem,
   compileOrchestrationPrompt,
-  compilePrompts,
   configDefaults,
   defaultPrompts,
-  defaultRelayPromptText,
   defaultStageFenceConfig,
   defaultRoutingRules,
   defaultWorkerFencePromptText,
   limits,
   matchImportedRouteTarget,
   migrateRoutingRule,
-  normalizeInjectionScope,
   normalizePrompts,
   occupancyCategories,
   RULE_MARKER,
   stripModelRouteGroupPrefix,
   type CallerIdentityKind,
-  type InjectionScope,
   type KernelCatalog,
   type OccupancyCategory
 } from './protocol'
-import { clearCodexAutoCompactLimit, defaultCodexConfigPath, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
+import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { CLAUDE_COMPACT_INSTRUCTION, planCompact } from './compact-channel'
 import {
   CONTROLLER_SCRIPT, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
@@ -77,16 +73,7 @@ function transportTestRules(syncNativeConfig = true) {
   return rules
 }
 
-function snapshotHostCodexConfig(): string | null {
-  try {
-    return createHash('sha256').update(readFileSync(defaultCodexConfigPath())).digest('hex')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw error
-  }
-}
 
-const hostCodexConfigBeforeTests = snapshotHostCodexConfig()
 
 const workspaces: Workspace[] = [
   { id: 'local', hostId: 'local', path: 'F:/project', kind: 'folder', branch: null, name: 'local-app' },
@@ -214,7 +201,7 @@ function createMockKernel(options?: {
 function fakeFloatingController() {
   let state = initialFloatingState()
   let foreground = true
-  let rect: FloatingBounds = { x: 2988, y: 740, w: 440, h: 640 }
+  let rect: FloatingBounds = { x: 2988, y: 740, w: 440, h: 780 }
   const listeners = new Set<(event: FloatingControllerEvent) => void>()
   const calls = { toggle: 0, launch: 0, dispose: 0 }
   function update(next: Partial<FloatingWindowSnapshot>) {
@@ -245,7 +232,7 @@ function fakeFloatingController() {
       return update({ hwnd: null, connected: false, visible: false, iconic: false })
     },
     async move(x, y) {
-      rect = { x, y, w: 440, h: 640 }
+      rect = { ...rect, x, y }
       saveBounds()
       return state
     },
@@ -259,6 +246,7 @@ function fakeFloatingController() {
   }
   return {
     controller, calls,
+    native(event: FloatingControllerEvent) { for (const listener of listeners) listener(event) },
     move(bounds: FloatingBounds) { rect = bounds },
     cover() { foreground = false },
     minimize() { update({ iconic: true }) }
@@ -329,6 +317,8 @@ async function createFixture(options?: {
 
   const kernel = createMockKernel(options)
   const analysisHome = await mkdtemp(join(tmpdir(), 'omcz-worker-'))
+  const orcaBotsDir = join(analysisHome, 'bots')
+  await mkdir(orcaBotsDir)
   const ownsCodexDir = options?.codexConfigPath === undefined
   const codexConfigPath = options?.codexConfigPath ?? join(await mkdtemp(join(tmpdir(), 'omtc-codex-')), 'config.toml')
   let runtime!: ReturnType<typeof main.createWorker>
@@ -355,6 +345,7 @@ async function createFixture(options?: {
         readSessionLinks: async () => options?.links ?? new Map(),
         now: options?.now,
         analysisHome,
+        orcaBotsDir,
         codexConfigPath,
         floating: options?.floating ?? fakeFloatingController().controller,
         floatingHttpPort: 0,
@@ -374,7 +365,7 @@ async function createFixture(options?: {
     await worker.deactivate()
     throw error
   }
-  return { worker, host, kernel, analysisHome, codexConfigPath, runtime, bridge }
+  return { worker, host, kernel, analysisHome, orcaBotsDir, codexConfigPath, runtime, bridge }
 }
 
 test('contains zero deprecated billing, pool, gateway, handoff, or launch-override concepts', () => {
@@ -412,7 +403,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.4.0')
+  assert.equal(manifest.version, '0.4.1')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -536,19 +527,11 @@ $calls = $ast.FindAll({ param($node)
 }, $true)
 if ($calls.Count -ne 1 -or $calls[0].Arguments.Count -ne 3 -or
     $calls[0].Arguments[0].Extent.Text -ne '$script:edgeJob') { throw 'StartEdge must receive the Edge job handle' }
-$styleCalls = $ast.FindAll({ param($node)
-  $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
-  $node.Static -and $node.Expression.Extent.Text -eq '[OmtcWindow]' -and $node.Member.Value -eq 'StyleFloating'
-}, $true)
-if ($styleCalls.Count -ne 2) { throw 'StyleFloating must run on launch and restore' }
-$fitCalls = $ast.FindAll({ param($node)
-  $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
-  $node.Static -and $node.Expression.Extent.Text -eq '[OmtcWindow]' -and $node.Member.Value -eq 'FitContent'
-}, $true)
-if ($fitCalls.Count -ne 1 -or $fitCalls[0].Arguments.Count -ne 5 -or
-    $fitCalls[0].Arguments[3].Extent.Text -ne '440' -or $fitCalls[0].Arguments[4].Extent.Text -ne '640') {
-  throw 'Visible content must always be fixed at 440 by 640'
+$raw = $ast.Extent.Text
+foreach ($token in @('OmtcHostWindow', 'SetParent(window, clip)', 'WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN', 'WM_NCCALCSIZE', 'WM_EXITSIZEMOVE', 'HTTOP', 'HTBOTTOM')) {
+  if (-not $raw.Contains($token)) { throw "Missing native window contract: $token" }
 }
+if ($raw.Contains('WS_EX_APPWINDOW') -or $raw.Contains('SetWindowRgn')) { throw 'Legacy outer Edge frame is still present' }
 `
     const parsed = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
       Buffer.from(parse, 'utf16le').toString('base64')
@@ -604,9 +587,9 @@ if ($fitCalls.Count -ne 1 -or $fitCalls[0].Arguments.Count -ne 5 -or
 test('floating window persists only compact coordinates and topmost; minimize restores and close relaunches', async () => {
   const fake = fakeFloatingController()
   const { worker, host } = await createFixture({ floating: fake.controller })
-  const compactBounds = { x: 2800, y: 730, w: 440, h: 640 }
+  const compactBounds = { x: 2800, y: 730, w: 440, h: 780 }
   try {
-    assert.deepEqual(floatingPrefs({ mode: 'wide', wideBounds: compactBounds, compactBounds: { ...compactBounds, w: 1020 } }), { topmost: true, compactBounds })
+    assert.deepEqual(floatingPrefs({ mode: 'wide', wideBounds: compactBounds, compactBounds: { ...compactBounds, w: 1020, h: 640 } }), { topmost: true, compactBounds, heightVersion: 2 })
     await worker.command('dispatch.toggleFloating')
     await worker.request('window.getState')
     assert.equal((await worker.request('window.move', { x: 2800, y: 730 })).visible, true)
@@ -620,14 +603,14 @@ test('floating window persists only compact coordinates and topmost; minimize re
     assert.equal((await worker.request('window.getState')).visible, true)
     assert.equal(fake.calls.launch, 2)
     await worker.request('window.setTopmost', { value: false })
-    assert.deepEqual(host.data().storage.floatingWindow, { topmost: false, compactBounds })
+    assert.deepEqual(host.data().storage.floatingWindow, { topmost: false, compactBounds, heightVersion: 2 })
     await assert.rejects(worker.request('window.move', { x: NaN, y: 2 }), { code: 'invalid_params' })
     await assert.rejects(worker.request('window.move', { x: 1, y: 100001 }), { code: 'invalid_params' })
   } finally { await worker.deactivate() }
   const restarted = await createFixture({ storage: host.data().storage })
   try {
     assert.equal(restarted.runtime.floatingHttp.listening, false)
-    assert.deepEqual(floatingPrefs(await restarted.worker.request('window.getState')), { topmost: false, compactBounds })
+    assert.deepEqual(floatingPrefs(await restarted.worker.request('window.getState')), { topmost: false, compactBounds, heightVersion: 2 })
   } finally { await restarted.worker.deactivate() }
 })
 
@@ -767,7 +750,7 @@ test('all worker RPCs and events work when the Orca panel mirror throws', async 
   const { worker } = await createFixture({ panelBridge: bridge, skipPanelRequests: true })
   try {
     for (const name of [
-      'dispatch.get', 'dispatch.config.get', 'dispatch.config.save', 'dispatch.openSession', 'routes.export',
+      'dispatch.get', 'dispatch.config.get', 'dispatch.config.save', 'dispatch.injections.patch', 'dispatch.botSync.get', 'dispatch.openSession', 'routes.export',
       'routes.import', 'analysis.preparePrompt', 'analysis.loadRoutesFile', 'kernel.getModels', 'kernel.refreshModels',
       'guard.getState', 'guard.setEnabled', 'guard.rules.patch', 'guard.rules.reset', 'guard.preferences.patch', 'session.sendCompact', 'dispatch.refresh', 'window.getState', 'window.setTopmost', 'window.minimize', 'window.close', 'window.move'
     ]) assert.ok(bridge.rpc.has(name), name)
@@ -1018,7 +1001,7 @@ test('classifies all 10 task categories and 6 depth tiers accurately', () => {
   assert.equal(classifyDepthTier(10, 180_000, 180_000, true), 'burst_heavy')
 })
 
-test('parses kernel CLI payloads and compiles UI routing matrix synchronously into agent.prompt.before', async () => {
+test('parses kernel CLI payloads and injects only Harness into child Worker prompts', async () => {
   const installed = parseInstalledAgents({
     ok: true,
     result: { agents: [{ id: 'claude', name: 'Claude', default: true }, { id: 'codex', name: 'Codex', default: false }] }
@@ -1075,10 +1058,8 @@ test('parses kernel CLI payloads and compiles UI routing matrix synchronously in
     assert.ok(elapsed < 50, `Hook took ${elapsed}ms`)
     assert.equal(orch.kind, 'continue')
     if (orch.kind !== 'continue') throw new Error('expected continue')
-    assert.ok(orch.event.prompt.startsWith(RULE_MARKER))
-    assert.ok(orch.event.prompt.includes('--agent claude --model kk-gpt/deepseek-v4.1-flash-1017'))
-    assert.ok(orch.event.prompt.includes('--agent antigravity --model gemini-4-neon --effort high'))
-    assert.ok(orch.event.prompt.includes('--agent codex --model gpt-6.3-astra --effort xhigh'))
+    assert.equal(orch.event.prompt, defaultWorkerFencePromptText + '\n\n请拆分本需求并分派子任务')
+    assert.doesNotMatch(orch.event.prompt, /编排模型路由矩阵|Bot 编排流程/)
 
     // Idempotent if already marked
     const second = await worker.hooks.fire('agent.prompt.before', {
@@ -1093,47 +1074,13 @@ test('parses kernel CLI payloads and compiles UI routing matrix synchronously in
     const driving = await worker.hooks.fire('agent.prompt.before', { ...promptEvent, inputKind: 'driving' })
     assert.equal(driving.kind === 'continue' && driving.event.prompt, promptEvent.prompt)
     const launch = await worker.hooks.fire('agent.prompt.before', { ...promptEvent, inputKind: 'launch' })
-    assert.ok(launch.kind === 'continue' && launch.event.prompt.includes('长程四棒拆单铁律'))
+    assert.ok(launch.kind === 'continue' && launch.event.prompt.includes('Harness 编排职责'))
     assert.ok(launch.kind === 'continue' && launch.event.prompt.includes('git diff --check'))
 
-    // Custom routing update hot-reloads in memory immediately
-    const customRules = [
-      ...defaultRoutingRules.slice(0, 1),
-      {
-        id: 'custom-sql',
-        icon: '🗄️',
-        taskName: 'SQL 调优',
-        taskDesc: '慢查询分析',
-        primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'max' },
-        fallbacks: [
-          { agent: '', model: '未匹配模型', effort: '' },
-          { agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' },
-          { agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }
-        ],
-        enabled: true
-      }
-    ]
-    const { prompts: _prompts, ...legacyConfig } = configDefaults
-    await worker.request('dispatch.config.save', {
-      config: { ...legacyConfig, routingRules: customRules, extraOrchestrationNotes: '优先跑单测。' }
-    })
-    const updated = await worker.hooks.fire('agent.prompt.before', {
-      agent: 'codex',
-      terminalId: 't-main',
-      inputKind: 'orchestration',
-      prompt: '分派任务'
-    })
-    assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('SQL 调优'))
-    assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('--effort max'))
-    assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('主路由: --agent codex --model gpt-6.2-sol --effort max'))
-    assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('次级路由（备选1）: --agent claude --model kk-gpt/gpt-6.2-sol --effort high'))
-    assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('次级路由（备选2）: --agent codex --model kk-gpt/hy4flash-free'))
-    assert.ok(updated.kind === 'continue' && !updated.event.prompt.includes('未匹配模型'))
-    assert.ok(updated.kind === 'continue' && updated.event.prompt.includes('优先跑单测。'))
+    await worker.request('dispatch.injections.patch', { harnessInjection: { enabled: false } })
+    assert.deepEqual(await worker.hooks.fire('agent.prompt.before', { ...promptEvent, inputKind: 'launch' }),
+      { kind: 'continue', event: { ...promptEvent, inputKind: 'launch' } })
     const fenceOff = { ...defaultStageFenceConfig, playbookEnabled: false, workerFenceEnabled: false }
-    assert.equal(compileOrchestrationPrompt(
-      [{ ...customRules[1], primary: { agent: 'codex', model: '', effort: '' } }], fenceOff
-    ), '')
 
     const catalog = await worker.request('kernel.refreshModels')
     assert.ok(catalog.agents.length >= 3)
@@ -1144,47 +1091,26 @@ test('parses kernel CLI payloads and compiles UI routing matrix synchronously in
   }
 })
 
-const scopeScenarios: { scope: InjectionScope; kinds: CallerIdentityKind[]; allowed: CallerIdentityKind[] }[] = [
-  { scope: 'bot_only', kinds: ['bot', 'bot_worker', 'harness_worker', 'harness_tui', 'unknown'], allowed: ['bot', 'bot_worker'] },
-  { scope: 'all', kinds: ['harness_tui', 'unknown'], allowed: ['harness_tui', 'unknown'] }
-]
-
-for (const { scope, kinds, allowed } of scopeScenarios) {
-  test(`PTY injection matrix for ${scope}`, async () => {
-    const { worker } = await createFixture({
-      storage: scope === 'all' ? { injectionScope: scope } : {},
-      readInjectionScopeIndex: () => ({
-        byTerminal: new Map(kinds.map(kind => [`t-${kind}`, { kind }])),
-        botSessionIds: new Set()
-      }),
-      lookupTerminalIdentitySync: () => { throw new Error('Warm hook should skip SQLite lookup') }
-    })
-    try {
-      assert.equal((await worker.request('dispatch.config.get')).injectionScope, scope)
-      const prompt = '运行任务'
-      for (const kind of kinds) {
-        for (const inputKind of ['launch', 'orchestration', 'driving'] as const) {
-          const start = performance.now()
-          const result = await worker.hooks.fire('agent.prompt.before', { agent: 'codex', terminalId: `t-${kind}`, inputKind, prompt })
-          assert.ok(performance.now() - start < 50)
-          assert.equal(result.kind, 'continue')
-          if (result.kind !== 'continue') throw new Error('expected continue')
-          if (inputKind !== 'driving' && allowed.includes(kind)) {
-            assert.ok(result.event.prompt.startsWith(RULE_MARKER))
-            assert.ok(result.event.prompt.endsWith(prompt))
-          } else {
-            assert.equal(result.event.prompt, prompt)
-          }
-        }
-      }
-      assert.deepEqual(worker.refusals, [])
-    } finally {
-      await worker.deactivate()
-    }
+test('PTY injects Harness for orchestration and launch but skips primary Bot and driving input', async () => {
+  const kinds: CallerIdentityKind[] = ['bot', 'bot_worker', 'harness_worker', 'harness_tui', 'unknown']
+  const { worker } = await createFixture({
+    readInjectionScopeIndex: () => ({ byTerminal: new Map(kinds.map(kind => [kind, { kind }])), botSessionIds: new Set() }),
+    lookupTerminalIdentitySync: () => { throw new Error('Warm hook should skip SQLite lookup') }
   })
-}
+  try {
+    const prompt = '运行任务'
+    for (const kind of kinds) {
+      for (const inputKind of ['launch', 'orchestration', 'driving'] as const) {
+        const result = await worker.hooks.fire('agent.prompt.before', { agent: 'codex', terminalId: kind, inputKind, prompt })
+        assert.equal(result.kind === 'continue' && result.event.prompt,
+          inputKind !== 'driving' && kind !== 'bot' ? defaultWorkerFencePromptText + '\n\n' + prompt : prompt, kind)
+      }
+    }
+    assert.deepEqual(worker.refusals, [])
+  } finally { await worker.deactivate() }
+})
 
-test('cold PTY hook fails closed, looks up each miss once and refreshes the index in the background', async () => {
+test('cold PTY hook caches identities and refreshes the index in the background', async () => {
   const lookedUp: string[] = []
   let indexReads = 0
   let refreshed = false
@@ -1198,7 +1124,7 @@ test('cold PTY hook fails closed, looks up each miss once and refreshes the inde
     },
     lookupTerminalIdentitySync: terminalId => {
       lookedUp.push(terminalId)
-      return { kind: terminalId === 't-confirmed' ? 'bot_worker' : 'unknown' }
+      return { kind: terminalId === 't-confirmed' ? 'bot' : 'unknown' }
     }
   })
   const prompt = '冷启动时运行任务'
@@ -1210,10 +1136,10 @@ test('cold PTY hook fails closed, looks up each miss once and refreshes the inde
     const start = performance.now()
     const cold = await fire('t-unknown')
     assert.ok(performance.now() - start < 50)
-    assert.equal(cold.kind === 'continue' && cold.event.prompt, prompt)
+    assert.ok(cold.kind === 'continue' && cold.event.prompt.startsWith(defaultWorkerFencePromptText))
     assert.deepEqual(await fire('t-unknown'), cold)
     const confirmed = await fire('t-confirmed')
-    assert.ok(confirmed.kind === 'continue' && confirmed.event.prompt.startsWith(RULE_MARKER))
+    assert.equal(confirmed.kind === 'continue' && confirmed.event.prompt, prompt)
     assert.deepEqual(lookedUp, ['t-unknown', 't-confirmed'])
     assert.equal(indexReads, initialReads)
     refreshed = true
@@ -1221,7 +1147,7 @@ test('cold PTY hook fails closed, looks up each miss once and refreshes the inde
     while (indexReads === initialReads && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
     assert.ok(indexReads > initialReads, 'The cold lookup should schedule a background index refresh')
     const warm = await fire('t-unknown')
-    assert.ok(warm.kind === 'continue' && warm.event.prompt.startsWith(RULE_MARKER))
+    assert.ok(warm.kind === 'continue' && warm.event.prompt.startsWith(defaultWorkerFencePromptText))
     assert.deepEqual(lookedUp, ['t-unknown', 't-confirmed'])
     assert.deepEqual(worker.refusals, [])
   } finally {
@@ -1248,7 +1174,8 @@ test('PTY scope cross-checks bound Bot sessions and worker creators against Bot 
       const result = await worker.hooks.fire('agent.prompt.before', {
         agent: 'codex', terminalId, inputKind: 'orchestration', prompt: 'Bot 分派任务'
       })
-      assert.ok(result.kind === 'continue' && result.event.prompt.startsWith(RULE_MARKER))
+      assert.equal(result.kind === 'continue' && result.event.prompt, terminalId === 't-native-bot'
+        ? 'Bot 分派任务' : defaultWorkerFencePromptText + '\n\nBot 分派任务')
     }
   } finally {
     await worker.deactivate()
@@ -1312,46 +1239,16 @@ test('reads main PTY identities from read-only orchestration SQLite with consist
   }
 })
 
-test('scope migrates old storage, broadcasts changes and round-trips through save, restart and route packages', async () => {
-  const { worker, host } = await createFixture({ storage: { routingRules: [] } })
-  let savedStorage: Record<string, JsonValue>
+test('legacy injection scope is read-only and does not affect Harness or route exports', async () => {
+  const { worker, host } = await createFixture({ storage: { injectionScope: 'all', routingRules: [] } })
   try {
     const config = await worker.request('dispatch.config.get')
-    assert.equal(config.injectionScope, 'bot_only')
-    const saved = await worker.request('dispatch.config.save', { config: { ...config, injectionScope: 'all' } })
-    assert.equal(saved.injectionScope, 'all')
-    assert.equal(host.data().storage.injectionScope, 'all')
-    assert.equal(host.data().settings.injectionScope, undefined)
-    assert.deepEqual(worker.posts.filter(post => post.event === 'dispatch.config.changed').at(-1)?.payload, saved)
-    const { injectionScope: _injectionScope, ...legacyConfig } = saved
-    assert.equal((await worker.request('dispatch.config.save', { config: legacyConfig })).injectionScope, 'all')
-    savedStorage = host.data().storage as Record<string, JsonValue>
-  } finally {
-    await worker.deactivate()
-  }
-  const restarted = await createFixture({ storage: savedStorage })
-  try {
-    const config = await restarted.worker.request('dispatch.config.get')
     assert.equal(config.injectionScope, 'all')
-    const exported = await restarted.worker.request('routes.export')
-    assert.equal(exported.injectionScope, 'all')
-    const legacy = await restarted.worker.request('routes.import', { json: exported.rules })
-    assert.equal(legacy.injectionScope, undefined)
-    assert.equal((await restarted.worker.request('dispatch.config.get')).injectionScope, 'all')
-    await restarted.worker.request('dispatch.config.save', { config: { ...config, injectionScope: 'bot_only' } })
-    const preview = await restarted.worker.request('routes.import', { json: exported, persist: false })
-    assert.equal(preview.injectionScope, 'all')
-    assert.equal(restarted.host.data().storage.injectionScope, 'bot_only')
-    const imported = await restarted.worker.request('routes.import', { json: exported })
-    assert.equal(imported.injectionScope, 'all')
-    assert.equal(restarted.host.data().storage.injectionScope, 'all')
-    assert.deepEqual(await restarted.worker.request('routes.export'), exported)
-    assert.deepEqual(restarted.worker.posts.filter(post => post.event === 'dispatch.config.changed').at(-1)?.payload,
-      await restarted.worker.request('dispatch.config.get'))
-    assert.deepEqual(restarted.worker.refusals, [])
-  } finally {
-    await restarted.worker.deactivate()
-  }
+    await worker.request('dispatch.config.save', { config: { ...config, injectionScope: 'bot_only' } })
+    assert.equal(host.data().storage.injectionScope, 'all')
+    assert.equal((await worker.request('routes.export')).injectionScope, undefined)
+    assert.equal((await worker.request('dispatch.config.get')).harnessInjection.enabled, true)
+  } finally { await worker.deactivate() }
 })
 
 test('auto compact respects idle transitions and cooldown while manual compact queues Claude by Orca ID', async () => {
@@ -1581,7 +1478,7 @@ test('matches the three model tiers, isolates clients and version families, and 
   assert.equal(match('codex', '').unmatchedModel, '(空)')
 })
 
-test('exports portable models and imports all targets with preview, persistence, and hot prompt injection', async () => {
+test('exports portable models and imports all targets without changing Harness prompts', async () => {
   const { worker, host } = await createFixture({ storage: { injectionScope: 'all' } })
   try {
     const exported = await worker.request('routes.export')
@@ -1607,7 +1504,7 @@ test('exports portable models and imports all targets with preview, persistence,
     const fired = await worker.hooks.fire('agent.prompt.before', {
       agent: 'codex', terminalId: 't1', inputKind: 'orchestration', prompt: '分派任务'
     })
-    assert.ok(fired.kind === 'continue' && fired.event.prompt.includes('导入规则'))
+    assert.equal(fired.kind === 'continue' && fired.event.prompt, defaultWorkerFencePromptText + '\n\n分派任务')
     assert.ok(fired.kind === 'continue' && !fired.event.prompt.includes('gpt-6.1-sol'))
     assert.deepEqual(worker.refusals, [])
   } finally {
@@ -2317,55 +2214,81 @@ test('Orca CLI failures retain their structured message from stdout or stderr', 
   }
 })
 
-test('prompt boxes save and hot-inject independently, with priority over legacy fields', async () => {
-  const { worker, host } = await createFixture({ storage: { injectionScope: 'all' } })
-  try {
-    const config = await worker.request('dispatch.config.get')
-    assert.deepEqual(config.stageFenceConfig, defaultStageFenceConfig)
-    assert.deepEqual(config.prompts, defaultPrompts)
-    for (const term of ['长程四棒拆单铁律', '①', '②', '③', '④']) {
-      assert.ok(config.prompts.relayPrompt.text.includes(term), term)
-    }
-    for (const term of ['static_only', 'tsc --noEmit', 'node --check', 'git diff --check']) {
-      assert.ok(config.prompts.workerFencePrompt.text.includes(term), term)
-    }
-
-    const relayText = '自定义协调段落\n  保留内部缩进。'
-    const workerText = '自定义执行段落\n  保留内部缩进。'
-    const save = (relayEnabled: boolean, workerEnabled: boolean) => worker.request('dispatch.config.save', {
-      config: {
-        ...config,
-        routingRules: [],
-        extraOrchestrationNotes: '旧版备注',
-        stageFenceConfig: { ...config.stageFenceConfig, customRule: '旧版围栏' },
-        prompts: {
-          relayPrompt: { enabled: relayEnabled, text: relayText },
-          workerFencePrompt: { enabled: workerEnabled, text: workerText }
-        }
-      }
-    })
-    const prompt = '做本棒工作'
-    const launch = () => worker.hooks.fire('agent.prompt.before', {
-      agent: 'codex', terminalId: 't-fence', inputKind: 'launch', prompt
-    })
-    const saved = await save(true, true)
-    assert.deepEqual(host.data().storage.promptBoxes, saved.prompts)
-    const both = await launch()
-    assert.equal(both.kind === 'continue' && both.event.prompt, [RULE_MARKER, relayText, workerText, prompt].join('\n\n'))
-    await save(false, true)
-    const fenceOnly = await launch()
-    assert.equal(fenceOnly.kind === 'continue' && fenceOnly.event.prompt, [RULE_MARKER, workerText, prompt].join('\n\n'))
-    await save(true, false)
-    const relayOnly = await launch()
-    assert.equal(relayOnly.kind === 'continue' && relayOnly.event.prompt, [RULE_MARKER, relayText, prompt].join('\n\n'))
-    const disabled = await save(false, false)
-    assert.equal(compilePrompts(disabled.prompts, disabled.routingRules), '')
-    const unchanged = await launch()
-    assert.equal(unchanged.kind === 'continue' && unchanged.event.prompt, prompt)
-    assert.deepEqual(worker.refusals, [])
-  } finally {
-    await worker.deactivate()
+test('Bot migration preserves text and persona bytes, then syncs routing and new directories immediately', async () => {
+  const legacy = {
+    relayPrompt: { enabled: true, text: '  Bot 提示\r\n末尾留白  ' },
+    workerFencePrompt: { enabled: false, text: ' Harness 提示 \r\n' }
   }
+  const first = await createFixture({ storage: { promptBoxes: legacy } })
+  try {
+    const { worker, host, orcaBotsDir } = first
+    const config = await worker.request('dispatch.config.get')
+    assert.deepEqual(config.botInjection, { ...legacy.relayPrompt, includeRouting: true })
+    assert.deepEqual(config.harnessInjection, legacy.workerFencePrompt)
+    const active = join(orcaBotsDir, 'active')
+    const ignored = join(orcaBotsDir, 'ignored')
+    await Promise.all([mkdir(active), mkdir(ignored)])
+    const soul = join(active, 'SOUL.md')
+    const persona = Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from('人设\r\n保留尾注\r\n'), 0xff])
+    await Promise.all([writeFile(join(active, 'bot.json'), '{}'), writeFile(soul, persona)])
+    const bot = await worker.request('dispatch.injections.patch', { botInjection: { text: legacy.relayPrompt.text + '\n新正文' } })
+    assert.equal(bot.harnessInjection.text, legacy.workerFencePrompt.text)
+    const managed = await readFile(soul)
+    assert.deepEqual(managed.subarray(0, persona.length), persona)
+    assert.match(managed.subarray(persona.length).toString(), /<!-- omtc:bot-orchestration:begin -->/)
+    assert.ok(managed.includes(RULE_MARKER))
+    assert.ok(!managed.includes(legacy.workerFencePrompt.text))
+    assert.equal((await worker.request('dispatch.botSync.get')).syncedBots, 1)
+    await assert.rejects(readFile(join(ignored, 'SOUL.md')), { code: 'ENOENT' })
+
+    const routingRules = [{ ...defaultRoutingRules[0], taskName: '新任务路由' }]
+    await worker.request('dispatch.config.save', { config: { ...bot, routingRules } })
+    assert.match(await readFile(soul, 'utf8'), /新任务路由/)
+    await worker.request('dispatch.injections.patch', { botInjection: { includeRouting: false } })
+    assert.ok(!(await readFile(soul)).includes(RULE_MARKER))
+    const once = await stat(soul)
+    await worker.request('dispatch.injections.patch', { harnessInjection: { enabled: true } })
+    assert.equal((await stat(soul)).mtimeMs, once.mtimeMs)
+
+    const newcomer = join(orcaBotsDir, 'newcomer')
+    await mkdir(newcomer)
+    await delay(160)
+    await writeFile(join(newcomer, 'bot.json'), '{}')
+    const deadline = Date.now() + 2500
+    while ((await worker.request('dispatch.botSync.get')).syncedBots < 2 && Date.now() < deadline) await delay(40)
+    assert.equal((await worker.request('dispatch.botSync.get')).syncedBots, 2)
+    assert.match(await readFile(join(newcomer, 'SOUL.md'), 'utf8'), /新正文/)
+    assert.deepEqual(await readFile(soul), Buffer.concat([persona, Buffer.from('<!-- omtc:bot-orchestration:begin -->\n' + bot.botInjection.text + '\n<!-- omtc:bot-orchestration:end -->')]))
+
+    await worker.request('dispatch.injections.patch', { botInjection: { enabled: false } })
+    assert.deepEqual(await readFile(soul), persona)
+    assert.equal(await readFile(join(newcomer, 'SOUL.md'), 'utf8'), '')
+    assert.equal((await worker.request('dispatch.botSync.get')).syncedBots, 0)
+    assert.deepEqual(host.data().storage.promptBoxes, legacy)
+    assert.deepEqual(host.data().storage.botInjection, { enabled: false, includeRouting: false, text: bot.botInjection.text })
+  } finally { await first.worker.deactivate() }
+})
+
+test('migration honors the legacy master switch once and restores independently edited policies', async () => {
+  const first = await createFixture({
+    settings: { enablePromptInjection: false },
+    storage: { promptBoxes: { relayPrompt: { enabled: true, text: ' Bot  ' }, workerFencePrompt: { enabled: true, text: '执行' } } }
+  })
+  let stored: Record<string, JsonValue>
+  try {
+    const config = await first.worker.request('dispatch.config.get')
+    assert.deepEqual(config.botInjection, { enabled: false, includeRouting: true, text: ' Bot  ' })
+    assert.deepEqual(config.harnessInjection, { enabled: false, text: '执行' })
+    await first.worker.request('dispatch.injections.patch', { harnessInjection: { enabled: true, text: ' 独立 Harness ' } })
+    stored = first.host.data().storage
+  } finally { await first.worker.deactivate() }
+  const restarted = await createFixture({ storage: stored, settings: { enablePromptInjection: false } })
+  try {
+    const config = await restarted.worker.request('dispatch.config.get')
+    assert.deepEqual(config.botInjection, { enabled: false, includeRouting: true, text: ' Bot  ' })
+    assert.deepEqual(config.harnessInjection, { enabled: true, text: ' 独立 Harness ' })
+    assert.equal((await restarted.worker.request('routes.export')).prompts, undefined)
+  } finally { await restarted.worker.deactivate() }
 })
 
 test('normalizes partial prompt boxes without consulting legacy fields', () => {
@@ -2381,93 +2304,19 @@ test('normalizes partial prompt boxes without consulting legacy fields', () => {
   })
 })
 
-test('hydrate migrates legacy settings once and keeps later edits across restarts', async () => {
-  const stageFenceConfig = {
-    ...defaultStageFenceConfig,
-    selfCheckBoundary: 'unit_15s',
-    playbookEnabled: false,
-    workerFenceEnabled: false,
-    customRule: '围栏自定义规则'
-  }
-  const notes = '自定义备注第一行\n  自定义备注第二行'
-  const settings = { extraOrchestrationNotes: `  ${notes}\n` }
-  const first = await createFixture({ storage: { stageFenceConfig, routingRules: [] }, settings })
-  let editedStorage: Record<string, JsonValue>
-  try {
-    const config = await first.worker.request('dispatch.config.get')
-    assert.deepEqual(config.prompts.relayPrompt, { enabled: true, text: notes })
-    assert.equal(config.prompts.workerFencePrompt.enabled, false)
-    assert.ok(config.prompts.workerFencePrompt.text.includes('15 秒'))
-    assert.ok(config.prompts.workerFencePrompt.text.endsWith(stageFenceConfig.customRule))
-    assert.deepEqual(first.host.data().storage.promptBoxes, config.prompts)
-    assert.equal(compilePrompts(config.prompts, config.routingRules), `${RULE_MARKER}\n\n${notes}`)
-    await first.worker.request('dispatch.config.save', {
-      config: {
-        ...config,
-        prompts: {
-          relayPrompt: { enabled: false, text: '修改后的协调提示词' },
-          workerFencePrompt: { enabled: true, text: '修改后的执行提示词' }
-        }
-      }
-    })
-    editedStorage = first.host.data().storage
-  } finally {
-    await first.worker.deactivate()
-  }
-  const restarted = await createFixture({ storage: editedStorage, settings })
-  try {
-    const config = await restarted.worker.request('dispatch.config.get')
-    assert.deepEqual(config.prompts, {
-      relayPrompt: { enabled: false, text: '修改后的协调提示词' },
-      workerFencePrompt: { enabled: true, text: '修改后的执行提示词' }
-    })
-    assert.deepEqual(restarted.host.data().storage.promptBoxes, editedStorage.promptBoxes)
-  } finally {
-    await restarted.worker.deactivate()
-  }
-})
-
-test('route packages round-trip prompt boxes and migrate legacy-only packages', async () => {
-  const { worker, host } = await createFixture()
+test('previews legacy route package fields without overwriting independent injection settings', async () => {
+  const { worker } = await createFixture({ storage: { routingRules: [] } })
   try {
     const config = await worker.request('dispatch.config.get')
     const prompts = {
-      relayPrompt: { enabled: false, text: '导出的协调提示词' },
-      workerFencePrompt: { enabled: true, text: '导出的执行提示词' }
+      relayPrompt: { enabled: true, text: '旧 Bot 配置' }, workerFencePrompt: { enabled: false, text: '旧 Worker 配置' }
     }
-    await worker.request('dispatch.config.save', { config: { ...config, routingRules: [], prompts } })
-    const exported = await worker.request('routes.export')
-    assert.deepEqual(exported.prompts, prompts)
-    assert.deepEqual(exported.stageFenceConfig, config.stageFenceConfig)
-
-    const stageFenceConfig = {
-      ...defaultStageFenceConfig, selfCheckBoundary: 'unit_15s', playbookEnabled: false, workerFenceEnabled: false
-    }
-    const legacy = await worker.request('routes.import', {
-      json: { format: exported.format, rules: [], stageFenceConfig }
-    })
-    assert.equal(legacy.saved, true)
-    assert.deepEqual(legacy.stageFenceConfig, stageFenceConfig)
-    assert.deepEqual(host.data().storage.stageFenceConfig, stageFenceConfig)
-    assert.deepEqual(legacy.prompts?.relayPrompt, { enabled: false, text: defaultRelayPromptText })
-    assert.equal(legacy.prompts?.workerFencePrompt.enabled, false)
-    assert.ok(legacy.prompts?.workerFencePrompt.text.includes('15 秒'))
-    assert.deepEqual(host.data().storage.promptBoxes, legacy.prompts)
-    assert.equal(compilePrompts(legacy.prompts, legacy.rules), '')
-
-    const preview = await worker.request('routes.import', {
-      json: { format: exported.format, rules: [], ...prompts }, persist: false
-    })
-    assert.deepEqual(preview.prompts, prompts)
-    assert.deepEqual(host.data().storage.promptBoxes, legacy.prompts)
-    const restored = await worker.request('routes.import', { json: exported })
-    assert.deepEqual(restored.prompts, prompts)
-    assert.deepEqual(host.data().storage.promptBoxes, prompts)
-    assert.deepEqual(await worker.request('routes.export'), exported)
-    assert.deepEqual(worker.posts.filter(post => post.event === 'dispatch.routes.updated').at(-1)?.payload, restored)
-  } finally {
-    await worker.deactivate()
-  }
+    const result = await worker.request('routes.import', { json: { format: 'omcz-routes.v1', rules: [], prompts } })
+    assert.deepEqual(result.prompts, prompts)
+    const next = await worker.request('dispatch.config.get')
+    assert.deepEqual(next.botInjection, config.botInjection)
+    assert.deepEqual(next.harnessInjection, config.harnessInjection)
+  } finally { await worker.deactivate() }
 })
 
 async function waitForRouteEvent(predicate: () => boolean): Promise<void> {
@@ -2537,198 +2386,28 @@ test('stages changed Agent route files in confirm mode until explicitly applied'
   }
 })
 
-test('panel UI exposes v0.4.0 runtime injection scope switcher, dual prompt boxes, Codex sync controls, clean DOM, and unique IDs', () => {
+test('panel has four tabs, separate injections, one scrolling region and no simulated titlebar', () => {
   const root = process.cwd()
-  const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')) as { version?: string }
   const html = readFileSync(join(root, 'src/panel.html'), 'utf8')
   const js = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
   const css = readFileSync(join(root, 'src/panel.css'), 'utf8')
-
-  assert.equal(manifest.version, '0.4.0')
-  assert.ok(html.includes('v0.4.0'))
-  assert.ok(html.includes('aria-label="omtc v0.4.0"'))
-  for (const staleVer of ['0.3.5', '0.3.4', '0.3.3', '0.3.2']) {
-    assert.equal(html.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel.html`)
-    assert.equal(js.includes(staleVer), false, `Stale version "${staleVer}" still in src/panel-ui.js`)
-  }
-
-  for (const id of [
-    'float-window-controls',
-    'btn-float-topmost',
-    'btn-float-minimize',
-    'btn-float-close',
-    'float-sync-status',
-    'injection-scope-row',
-    'injection-scope-badge',
-    'injection-scope-hint',
-    'btn-scope-bot-only',
-    'btn-scope-all',
-    'cfg-sync-codex',
-    'codex-sync-status-row',
-    'codex-sync-badge',
-    'codex-sync-label',
-    'codex-sync-meta',
-    'cfg-relay-enabled',
-    'cfg-relay-prompt',
-    'btn-reset-relay-prompt',
-    'cfg-worker-fence-enabled',
-    'cfg-worker-fence-prompt',
-    'btn-reset-worker-fence-prompt',
-    'btn-save-prompts',
-    'stage-fence-status'
-  ]) {
-    assert.ok(html.includes(`id="${id}"`), `Missing #${id} in src/panel.html`)
-  }
-  for (const attr of [
-    'data-injection-scope="bot_only"',
-    'data-injection-scope="all"',
-    '运行时注入范围',
-    '仅 Bot（默认）',
-    'Bot + Harness 全部'
-  ]) {
-    assert.ok(html.includes(attr), `Missing "${attr}" in src/panel.html`)
-  }
-  for (const title of ['长程四棒拆单 &amp; Worker 防越界约束', '执行层 · Worker 单棒职责紧箍咒']) {
-    assert.ok(html.includes(title), `Missing title "${title}" in src/panel.html`)
-  }
-  for (const removed of [
-    'data-self-check',
-    'stage-relay-strip',
-    'cfg-stage-playbook',
-    'worker-fence-body',
-    'cfg-ban-heavy-tests',
-    'cfg-ban-deploy',
-    'cfg-ban-unasked-push',
-    'cfg-fence-custom-rule',
-    'btn-copy-stage-fence',
-    'cfg-extra-notes',
-    'routing-preview'
-  ]) {
-    assert.equal(html.includes(removed), false, `Removed legacy token "${removed}" still in src/panel.html`)
-  }
-
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
-  assert.equal(new Set(ids).size, ids.length, 'Duplicate DOM id found in src/panel.html')
-
-  for (const token of [
-    'DEFAULT_INJECTION_SCOPE',
-    'normalizeInjectionScope',
-    'renderInjectionScopeControls',
-    '#injection-scope-row',
-    '#injection-scope-badge',
-    '#injection-scope-hint',
-    '[data-injection-scope]',
-    '已保存运行时注入范围（新会话/重连 MCP 生效）',
-    '运行时注入总开关已关闭，当前 PTY 会话均跳过 Hook 注入。',
-    'engine_native_auto',
-    '⚡ 引擎自动压缩（手动兜底）',
-    '⚡ Codex 引擎原生自动压缩已托管',
-    '⚡ 引擎原生自动压缩',
-    '⚡ 原生 /compact 通道',
-    'codexEngineSync',
-    'syncCodexAutoCompactLimit',
-    'syncNativeConfig',
-    '#codex-sync-badge',
-    '#codex-sync-label',
-    '#codex-sync-meta',
-    'renderPromptBoxes',
-    'readDraftPromptsFromDom',
-    '#cfg-relay-enabled',
-    '#cfg-relay-prompt',
-    '#btn-reset-relay-prompt',
-    '#cfg-worker-fence-enabled',
-    '#cfg-worker-fence-prompt',
-    '#btn-reset-worker-fence-prompt',
-    '#btn-save-prompts',
-    '#stage-fence-status'
-  ]) {
-    assert.ok(js.includes(token), `Missing "${token}" in src/panel-ui.js`)
-  }
-  for (const removedJs of ['customRuleSaveTimer', '#cfg-extra-notes', '#routing-preview', 'data-self-check']) {
-    assert.equal(js.includes(removedJs), false, `Removed legacy JS token "${removedJs}" still in src/panel-ui.js`)
-  }
-
-  assert.ok(css.includes('.injection-scope-row'))
-  assert.ok(css.includes('.injection-scope-head'))
-  assert.ok(css.includes('.injection-scope-row.is-disabled'))
-  assert.ok(css.includes('.pill-cap-engine'))
-  assert.ok(css.includes('#codex-sync-status-row'))
-  assert.ok(css.includes('.stage-fence-card .textarea'))
-  assert.ok(css.includes('.stage-fence-card .textarea.is-disabled'))
-  for (const removedCss of [
-    '.stage-relay-strip',
-    '.stage-step',
-    '.stage-num',
-    '.stage-arrow',
-    '.worker-fence-body',
-    '.boundary-seg',
-    '.boundary-btn',
-    '.boundary-tag',
-    '.redline-list',
-    '.redline-check',
-    '.fence-custom-input'
-  ]) {
-    assert.equal(css.includes(removedCss), false, `Removed legacy CSS "${removedCss}" still in src/panel.css`)
-  }
-})
-
-test('panel-ui.js default prompt constants and injectionScope normalizer stay synced with orchestration.mjs', () => {
-  const js = readFileSync(join(process.cwd(), 'src/panel-ui.js'), 'utf8')
-  const start = js.indexOf('const DEFAULT_INJECTION_SCOPE')
-  const end = js.indexOf('const DEFAULT_STAGE_FENCE')
-  assert.ok(start >= 0 && end > start, 'Could not locate scope/prompt constant declarations in src/panel-ui.js')
-  const snippet = js.slice(start, end)
-  const extracted = runInNewContext(
-    `${snippet};\n({ DEFAULT_INJECTION_SCOPE, normalizeInjectionScope, PROMPT_BOX_MAX, DEFAULT_RELAY_PROMPT, DEFAULT_WORKER_FENCE_PROMPT, DEFAULT_PROMPTS })`,
-    Object.create(null)
-  ) as {
-    DEFAULT_INJECTION_SCOPE: InjectionScope
-    normalizeInjectionScope: (raw: unknown) => InjectionScope
-    PROMPT_BOX_MAX: number
-    DEFAULT_RELAY_PROMPT: string
-    DEFAULT_WORKER_FENCE_PROMPT: string
-    DEFAULT_PROMPTS: typeof defaultPrompts
-  }
-  assert.equal(extracted.DEFAULT_INJECTION_SCOPE, configDefaults.injectionScope)
-  assert.equal(extracted.DEFAULT_INJECTION_SCOPE, 'bot_only')
-  for (const sample of ['bot_only', 'all', 'invalid', '', null, undefined, 123, {}]) {
-    assert.equal(extracted.normalizeInjectionScope(sample), normalizeInjectionScope(sample))
-  }
-  assert.equal(extracted.normalizeInjectionScope('bot_only'), 'bot_only')
-  assert.equal(extracted.normalizeInjectionScope('all'), 'all')
-  assert.equal(extracted.normalizeInjectionScope('invalid'), 'bot_only')
-  assert.equal(extracted.normalizeInjectionScope(undefined), 'bot_only')
-  assert.equal(extracted.PROMPT_BOX_MAX, limits.promptBoxMax)
-  assert.equal(extracted.DEFAULT_RELAY_PROMPT, defaultRelayPromptText)
-  assert.equal(extracted.DEFAULT_WORKER_FENCE_PROMPT, defaultWorkerFencePromptText)
-  assert.deepEqual(structuredClone(extracted.DEFAULT_PROMPTS), defaultPrompts)
-})
-
-test('floating UI has exactly three icon buttons, drag RPC, SSE, and no size switch', () => {
-  const html = readFileSync(join(process.cwd(), 'src/panel.html'), 'utf8')
-  const js = readFileSync(join(process.cwd(), 'src/panel-ui.js'), 'utf8')
-  const css = readFileSync(join(process.cwd(), 'src/panel.css'), 'utf8')
-  const controls = html.match(/id="float-window-controls"[\s\S]*?<\/div>/)?.[0] ?? ''
-  const buttons = [...controls.matchAll(/<button[^>]*id="([^"]+)"[^>]*>([\s\S]*?)<\/button>/g)]
-  assert.deepEqual(buttons.map(match => match[1]), ['btn-float-minimize', 'btn-float-topmost', 'btn-float-close'])
-  for (const button of buttons) {
-    assert.match(button[2], /<svg/)
-    assert.equal(button[2].replace(/<[^>]+>/g, '').trim(), '')
-    assert.match(button[0], /aria-label=/)
-  }
-  for (const token of ['window.getState', 'window.setTopmost', 'window.minimize', 'window.close', 'window.move', "orca.plugin.on('window.state.changed'", 'setPointerCapture', 'devicePixelRatio']) {
-    assert.ok(js.includes(token), token)
-  }
-  for (const source of [html, js, css, CONTROLLER_SCRIPT]) {
-    assert.doesNotMatch(source, /setMode|wideBounds|is-wide|1020|btn-float-mode/)
-  }
-  for (const token of ['WS_EX_TOOLWINDOW', 'WS_EX_APPWINDOW', 'WS_CAPTION', 'WS_THICKFRAME', 'StyleFloating', '0x37']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
-  assert.match(css, /\.float-ctl-btn\[aria-pressed="true"\]/)
-  assert.match(css, /cursor: move/)
-  const floating = readFileSync(join(process.cwd(), 'src/floating-window.ts'), 'utf8')
-  assert.ok(floating.includes("source.addEventListener('window.state.changed'"))
-  assert.ok(floating.includes('source.addEventListener(name, receive)'))
-  assert.ok(floating.includes("if (name === 'window.state.changed' && lastState) handler(lastState)"))
+  assert.equal(new Set(ids).size, ids.length)
+  assert.deepEqual([...html.matchAll(/data-tab="([^"]+)"/g)].map(match => match[1]), ['anatomy', 'guard', 'routing', 'orchestration'])
+  for (const id of ['btn-guard-toggle', 'bot-sync-badge', 'cfg-bot-enabled', 'cfg-bot-routing', 'cfg-bot-text',
+    'cfg-harness-enabled', 'cfg-harness-text', 'btn-save-bot', 'btn-save-harness', 'codex-sync-status-row']) assert.ok(ids.includes(id), id)
+  for (const id of ['scan-dot', 'btn-refresh', 'float-window-controls', 'injection-scope-row', 'cfg-enable-injection', 'btn-save-prompts']) assert.ok(!ids.includes(id), id)
+  for (const token of ['window.move', 'window.state.changed', 'setPointerCapture', 'normalizeInjectionScope']) assert.ok(!js.includes(token), token)
+  assert.match(js, /dispatch\.injections\.patch/)
+  assert.match(js, /dispatch\.botSync\.changed/)
+  assert.match(js, /dispatch\.refresh\.requested/)
+  assert.match(css, /\.main-scroll\s*\{[^}]*min-height: 0;[^}]*overflow-y: auto;/)
+  assert.match(css, /\.tab-panel\.active\s*\{[^}]*min-height: 100%;/)
+  assert.match(css, /@keyframes spin/)
+  assert.doesNotMatch(css, /\.topbar|\.float-ctl-btn|\.injection-scope-row/)
+  for (const token of ['WS_EX_TOOLWINDOW', 'WS_POPUP', 'WS_CLIPCHILDREN', 'SetParent(window, clip)', 'Chrome_RenderWidgetHostHWND',
+    'WM_NCHITTEST', 'WM_GETMINMAXINFO', 'WM_EXITSIZEMOVE', '"cmd":"refresh"', "cmd = 'topmost'"]) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
+  assert.doesNotMatch(CONTROLLER_SCRIPT, /WS_EX_APPWINDOW|SetWindowRgn/)
 })
 
 test('clearing the managed Codex threshold preserves BOM, comments and table-local settings', async () => {
@@ -2824,54 +2503,61 @@ test('guard close during an in-progress scan cancels the pending automatic termi
   } finally { release?.(); await fixture.worker.deactivate() }
 })
 
-test('drag covers the header, coalesces pointer movement at DPI scale and excludes all three buttons', async () => {
-  const source = readFileSync(join(process.cwd(), 'src/panel-ui.js'), 'utf8')
-  const bind = source.slice(source.indexOf('function bindFloatingDrag()'), source.indexOf('async function handleSendCompact'))
-  const listeners = new Map<string, (event: any) => void>()
-  const moves: unknown[] = []
-  const snapshots: unknown[] = []
-  const bar = { addEventListener: (name: string, fn: (e: any) => void) => listeners.set(name, fn), setPointerCapture() {} }
-  runInNewContext(bind + '\nbindFloatingDrag()', {
-    $: (selector: string) => { assert.equal(selector, '.topbar'); return bar },
-    window: { __OMTC_FLOATING__: true, devicePixelRatio: 1.5 },
-    state: { floating: { compactBounds: { x: -400, y: 200, w: 440, h: 640 } } },
-    orca: { plugin: { request: async (_name: string, position: unknown) => { moves.push(position); return position } } },
-    applyFloatingState: (snapshot: unknown) => snapshots.push(snapshot), showToast: assert.fail, Math
-  })
-  const event = (patch = {}) => ({ button: 0, pointerId: 7, screenX: 200, screenY: 100, target: { closest: () => null }, preventDefault() {}, ...patch })
-  for (const id of ['btn-float-minimize', 'btn-float-topmost', 'btn-float-close']) {
-    listeners.get('pointerdown')!(event({ target: { closest: () => ({ id }) } }))
-    listeners.get('pointermove')!(event({ screenX: 240 }))
-  }
-  assert.equal(moves.length, 0)
-  listeners.get('pointerdown')!(event())
-  listeners.get('pointermove')!(event({ screenX: 240, screenY: 120 }))
-  listeners.get('pointermove')!(event({ screenX: 260, screenY: 140 }))
-  listeners.get('pointerup')!(event())
-  await delay(0)
-  assert.deepEqual(structuredClone(moves.at(-1)), { x: -310, y: 260 })
-  const before = moves.length
-  listeners.get('pointermove')!(event({ screenX: 280 }))
-  assert.equal(moves.length, before)
-  assert.ok(snapshots.length)
-  assert.equal(floatingPrefs({ positionedByUser: true }).positionedByUser, true)
-  assert.equal(floatingPrefs({ compactBounds: { x: 1, y: 2, w: 440, h: 640 } }).positionedByUser, undefined)
+test('native commands refresh the panel and persist topmost, position and resized height', async () => {
+  const fake = fakeFloatingController()
+  const { worker, host, bridge } = await createFixture({ floating: fake.controller, storage: {
+    floatingWindow: { topmost: true, positionedByUser: true, compactBounds: { x: -400, y: 200, w: 440, h: 640 } }
+  } })
+  const received: string[] = []
+  const unsubscribe = bridge.events.subscribe(event => received.push(event))
+  try {
+    const migrated = host.data().storage.floatingWindow
+    assert.deepEqual(migrated, { topmost: true, positionedByUser: true, heightVersion: 2, compactBounds: { x: -400, y: 200, w: 440, h: 780 } })
+    const snapshot = { ...initialFloatingState(), positionedByUser: true, resizedByUser: true,
+      compactBounds: { x: -420, y: 140, w: 440, h: 1040 } }
+    fake.native({ type: 'command', cmd: 'refresh' })
+    assert.ok(received.includes('dispatch.refresh.requested'))
+    fake.native({ type: 'placement', snapshot })
+    fake.native({ type: 'command', cmd: 'topmost', topmost: false, snapshot })
+    await worker.request('window.getState')
+    assert.deepEqual(host.data().storage.floatingWindow, floatingPrefs({ ...snapshot, topmost: false }))
+    assert.equal(floatingPrefs({ resizedByUser: true, compactBounds: { ...snapshot.compactBounds, h: 600 } }).compactBounds?.h, 600)
+    assert.equal(floatingPrefs({ heightVersion: 2, compactBounds: { ...snapshot.compactBounds, h: 600 } }).compactBounds?.h, 600)
+  } finally { unsubscribe(); await worker.deactivate() }
 })
 
-if (process.platform === 'win32') test('native placement uses DPI gaps, negative monitors and clamps saved coordinates to the work area', () => {
+if (process.platform === 'win32') test('native placement and Edge clipping use four DPI levels and clamp the on-screen height', () => {
   const csharp = CONTROLLER_SCRIPT.match(/\$source = @'\r?\n([\s\S]*?)\r?\n'@/)![1]
-  const script = `Add-Type -TypeDefinition ([Console]::In.ReadToEnd())
-$work = New-Object OmtcWindow+RECT
-$work.Left=-1920; $work.Top=0; $work.Right=0; $work.Bottom=1040
-$anchor = New-Object OmtcWindow+RECT
-$anchor.Right=-10; $anchor.Top=1000
-foreach ($dpi in @(96,144,192)) {
-  $r=[OmtcWindow]::CalculatePlacement($work,$anchor,$dpi,$false,0,0)
-  if ($r.Left -ne -450 -or $r.Top -ne (360 - 4*$dpi/96) -or $r.Bottom -gt 1000) { throw 'DPI anchor failed' }
-}
-$r=[OmtcWindow]::CalculatePlacement($work,$anchor,144,$true,-99999,99999)
-if ($r.Left -ne -1920 -or $r.Top -ne 400 -or $r.Bottom -ne 1040) { throw 'saved clamp failed' }
-`
+  const script = [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -TypeDefinition ([Console]::In.ReadToEnd())',
+    '$work = New-Object OmtcWindow+RECT',
+    '$work.Left=-2400; $work.Top=-120; $work.Right=0; $work.Bottom=1800',
+    '$anchor = New-Object OmtcWindow+RECT',
+    '$anchor.Right=-10; $anchor.Top=1750',
+    'foreach ($dpi in @(96,120,144,192)) {',
+    '  $width=[OmtcWindow]::Scale(440,$dpi); $height=[OmtcWindow]::Scale(780,$dpi)',
+    '  $r=[OmtcWindow]::CalculatePlacement($work,$anchor,$dpi,$false,0,0,780,$false)',
+    '  if ($r.Left -ne (-10-$width) -or $r.Bottom -ne (1750-[OmtcWindow]::Scale(4,$dpi)) -or ($r.Bottom-$r.Top) -ne $height) { throw "DPI anchor failed" }',
+    '  $insets=New-Object OmtcWindow+RECT',
+    '  $insets.Left=[OmtcWindow]::Scale(7,$dpi); $insets.Right=$insets.Left; $insets.Bottom=$insets.Left; $insets.Top=[OmtcWindow]::Scale(30,$dpi)',
+    '  $viewHeight=$height-[OmtcWindow]::Scale(36,$dpi)',
+    '  $v=[OmtcWindow]::CalculateViewport($width,$viewHeight,$insets)',
+    '  if (($v.Left+$insets.Left) -ne 0 -or ($v.Top+$insets.Top) -ne 0 -or ($v.Right-$insets.Right) -ne $width -or ($v.Bottom-$insets.Bottom) -ne $viewHeight) { throw "DPI clipping failed" }',
+    '}',
+    '$work.Bottom=780',
+    '$r=[OmtcWindow]::CalculatePlacement($work,$anchor,144,$true,-9000,9999,780,$false)',
+    'if ($r.Left -ne -2400 -or $r.Bottom -ne 780 -or $r.Top -ne -84) { throw "legacy growth clamp failed" }',
+    '$r=[OmtcWindow]::CalculatePlacement($work,$anchor,144,$true,-9000,9999,1200,$true)',
+    'if ($r.Bottom -ne 780 -or $r.Top -ne -120) { throw "resized height clamp failed" }',
+    '$r=[OmtcWindow]::CalculatePlacement($work,$anchor,96,$true,-9000,0,30,$true)',
+    'if (($r.Bottom-$r.Top) -ne 500) { throw "minimum tracking height failed" }',
+    '$start = [OmtcWindow]::CalculatePlacement($work,$anchor,96,$true,-450,20,600,$true)',
+    '$top = [OmtcWindow]::CalculateVerticalResize($work,$start,96,-9999,$true)',
+    '$bottom = [OmtcWindow]::CalculateVerticalResize($work,$start,96,9999,$false)',
+    'if ($top.Top -ne $work.Top -or $top.Bottom -ne $start.Bottom -or $bottom.Bottom -ne $work.Bottom -or $bottom.Top -ne $start.Top) { throw "vertical edges clamp failed" }',
+    'if (($top.Right-$top.Left) -ne 440 -or ($bottom.Right-$bottom.Left) -ne 440) { throw "resize changed the width" }'
+  ].join('\n')
   const result = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
     input: csharp, encoding: 'utf8', windowsHide: true, timeout: 10_000
   })
@@ -3245,6 +2931,18 @@ test('v0.4 manifest changes only version and ships only the selected single-card
   assert.deepEqual(structuredClone(defaults), DEFAULT_COMPACT_RULES_BY_AGENT)
 })
 
-test('leaves the host Codex config byte-for-byte unchanged across worker tests', () => {
-  assert.equal(snapshotHostCodexConfig(), hostCodexConfigBeforeTests)
+test('writes Codex thresholds only to the configured sandbox target', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'omtc-codex-boundary-'))
+  const target = join(directory, 'active.toml')
+  const unrelated = join(directory, 'unrelated.toml')
+  const original = Buffer.from('\uFEFF# unrelated\r\nmodel_auto_compact_token_limit = 42\r\n')
+  try {
+    await writeFile(unrelated, original)
+    const { worker } = await createFixture({ codexConfigPath: target })
+    try {
+      assert.equal(await readCodexAutoCompactLimit(target), 200_000)
+      await worker.request('guard.setEnabled', { enabled: false })
+      assert.deepEqual(await readFile(unrelated), original)
+    } finally { await worker.deactivate() }
+  } finally { await rm(directory, { recursive: true, force: true }) }
 })

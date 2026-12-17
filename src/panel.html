@@ -8,44 +8,15 @@
   </head>
   <body>
     <div id="app" class="app-shell">
-      <header class="topbar">
-        <div class="topbar-row">
-          <div class="brand">
-            <span class="brand-dot" id="scan-dot"></span>
-            <span class="brand-title">omtc</span>
-            <span class="brand-ver" aria-label="omtc v0.4.0">v0.4.0</span>
-          </div>
-          <div class="topbar-actions">
-            <span class="pill pill-muted" id="top-summary-badge">载入中…</span>
-            <button type="button" class="icon-btn" id="btn-refresh" title="增量刷新会话与水位">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                <polyline points="21 3 21 9 15 9" />
-              </svg>
-            </button>
-            <div class="float-window-controls hidden" id="float-window-controls" role="group" aria-label="悬浮窗控制">
-              <button type="button" class="float-ctl-btn" id="btn-float-minimize" aria-label="最小化到状态栏" title="最小化到状态栏"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 11h10" /></svg></button>
-              <button type="button" class="float-ctl-btn" id="btn-float-topmost" aria-pressed="true" aria-label="取消置顶" title="取消置顶"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 2 7 7-3 1-3 3-1-4-3-3 3-1zM6 10l-4 4" /></svg></button>
-              <button type="button" class="float-ctl-btn" id="btn-float-close" aria-label="关闭悬浮窗" title="关闭悬浮窗"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" /></svg></button>
-              <span class="float-sync-dot" id="float-sync-status" aria-live="polite" title="独立悬浮窗实时连接状态">●</span>
-            </div>
-          </div>
-        </div>
+      <div class="panel-nav">
         <nav class="tabbar" role="tablist" aria-label="omtc 视图">
-          <button type="button" class="tab-btn active" role="tab" data-tab="anatomy" aria-selected="true">
-            <span>📊 内容占用剖析</span>
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="routing" aria-selected="false">
-            <span>🧭 编排模型路由</span>
-            <span class="tab-badge hidden" id="routing-unmatched-tab-badge">0</span>
-          </button>
-          <button type="button" class="tab-btn" role="tab" data-tab="guard" aria-selected="false">
-            <span>⚡ 自动压缩守卫</span>
-            <span class="tab-badge hidden" id="guard-alert-count">0</span>
-          </button>
+          <button type="button" class="tab-btn active" id="nav-anatomy" role="tab" data-tab="anatomy" aria-controls="tab-anatomy" aria-selected="true">总览</button>
+          <button type="button" class="tab-btn" id="nav-guard" role="tab" data-tab="guard" aria-controls="tab-guard" aria-selected="false">守卫<span class="tab-badge hidden" id="guard-alert-count">0</span></button>
+          <button type="button" class="tab-btn" id="nav-routing" role="tab" data-tab="routing" aria-controls="tab-routing" aria-selected="false">路由<span class="tab-badge hidden" id="routing-unmatched-tab-badge">0</span></button>
+          <button type="button" class="tab-btn" id="nav-orchestration" role="tab" data-tab="orchestration" aria-controls="tab-orchestration" aria-selected="false">编排</button>
         </nav>
         <button type="button" id="btn-guard-toggle" class="btn btn-secondary guard-toggle" role="switch" aria-checked="true">自动压缩：开启</button>
-      </header>
+      </div>
 
       <!-- Agent Routes Detected Banner (visible across all tabs) -->
       <div id="agent-routes-banner" class="agent-banner hidden" role="region" aria-label="Agent 路由更新提示">
@@ -61,7 +32,7 @@
 
       <main class="main-scroll">
         <!-- Tab 1: 内容占用剖析 -->
-        <section id="tab-anatomy" class="tab-panel active">
+        <section id="tab-anatomy" class="tab-panel active" role="tabpanel" aria-labelledby="nav-anatomy">
           <div id="global-overview" class="card overview-card"></div>
 
           <div class="filter-bar">
@@ -84,31 +55,9 @@
         </section>
 
         <!-- Tab 2: 编排模型路由 -->
-        <section id="tab-routing" class="tab-panel">
+        <section id="tab-routing" class="tab-panel" role="tabpanel" aria-labelledby="nav-routing">
           <div class="card control-card">
-            <div class="switch-row">
-              <div class="switch-text">
-                <div class="card-title">编排策略运行时注入</div>
-                <div class="muted-text">命中 orchestration / launch 时纯内存注入（&lt;1ms），并同步至 MCP 服务</div>
-              </div>
-              <label class="toggle">
-                <input type="checkbox" id="cfg-enable-injection" />
-                <span class="toggle-track"></span>
-              </label>
-            </div>
-            <div class="divider"></div>
-            <div class="injection-scope-row" id="injection-scope-row">
-              <div class="injection-scope-head">
-                <div class="fence-sub-title">运行时注入范围</div>
-                <span class="pill pill-ok" id="injection-scope-badge">仅 Bot（默认）</span>
-              </div>
-              <div class="segmented-ctrl" role="group" aria-label="运行时注入范围">
-                <button type="button" class="seg-btn active" id="btn-scope-bot-only" data-injection-scope="bot_only" aria-pressed="true">仅 Bot</button>
-                <button type="button" class="seg-btn" id="btn-scope-all" data-injection-scope="all" aria-pressed="false">Bot + Harness 全部</button>
-              </div>
-              <div class="muted-text" id="injection-scope-hint">仅向 Bot 及 Bot 派出的 Worker 自动注入（PTY Hook + MCP instructions）；手开 Harness 零打扰且 MCP 工具仍可按需调用。切换后新会话/重连 MCP 生效。</div>
-            </div>
-            <div class="divider"></div>
+
             <div class="kernel-sync-row">
               <div class="kernel-sync-info">
                 <div class="kernel-sync-head">
@@ -124,42 +73,7 @@
             </div>
           </div>
 
-          <div class="card stage-fence-card" id="stage-fence-card">
-            <div class="fence-section">
-              <div class="prompt-box-head">
-                <div class="fence-sub-title">长程四棒拆单 &amp; Worker 防越界约束</div>
-                <div class="prompt-box-actions">
-                  <button type="button" class="btn btn-ghost btn-xs" id="btn-reset-relay-prompt">恢复默认</button>
-                  <label class="toggle sm" title="启用/停用协调层拆单提示词">
-                    <input type="checkbox" id="cfg-relay-enabled" />
-                    <span class="toggle-track"></span>
-                  </label>
-                </div>
-              </div>
-              <textarea id="cfg-relay-prompt" class="textarea mono" rows="7" maxlength="16000" spellcheck="false"></textarea>
-            </div>
 
-            <div class="divider"></div>
-
-            <div class="fence-section">
-              <div class="prompt-box-head">
-                <div class="fence-sub-title">执行层 · Worker 单棒职责紧箍咒</div>
-                <div class="prompt-box-actions">
-                  <button type="button" class="btn btn-ghost btn-xs" id="btn-reset-worker-fence-prompt">恢复默认</button>
-                  <label class="toggle sm" title="启用/停用执行层 Worker 围栏提示词">
-                    <input type="checkbox" id="cfg-worker-fence-enabled" />
-                    <span class="toggle-track"></span>
-                  </label>
-                </div>
-              </div>
-              <textarea id="cfg-worker-fence-prompt" class="textarea mono" rows="7" maxlength="16000" spellcheck="false"></textarea>
-            </div>
-
-            <div class="stage-fence-footer">
-              <span class="muted-text" id="stage-fence-status">默认提示词已就绪，修改后点击保存热生效</span>
-              <button type="button" class="btn btn-primary btn-xs" id="btn-save-prompts">保存提示词</button>
-            </div>
-          </div>
 
           <div class="routing-toolbar-card">
             <div class="section-header">
@@ -264,7 +178,7 @@
         </section>
 
         <!-- Tab 3: 自动压缩守卫 -->
-        <section id="tab-guard" class="tab-panel">
+        <section id="tab-guard" class="tab-panel" role="tabpanel" aria-labelledby="nav-guard">
           <div class="guard-global-row">
             <label class="guard-waiting-toggle"><input type="checkbox" id="cfg-guard-show-waiting" /> 包含等待输入会话</label>
             <span class="muted-text" id="guard-waiting-hint"></span>
@@ -327,6 +241,45 @@
             <span class="pill pill-muted" id="log-count-badge">0 条</span>
           </div>
           <div id="compact-log-list" class="log-list"></div>
+        </section>
+        <section id="tab-orchestration" class="tab-panel" role="tabpanel" aria-labelledby="nav-orchestration">
+          <div class="card injection-card">
+            <div class="injection-head">
+              <h2 class="card-title">Bot 编排注入</h2>
+              <label class="toggle">
+                <input type="checkbox" id="cfg-bot-enabled" role="switch" aria-label="Bot 编排注入" disabled />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+            <span class="pill pill-muted injection-badge" id="bot-sync-badge" role="status">正在读取同步状态</span>
+            <div class="switch-row">
+              <label for="cfg-bot-routing">将模型路由规则注入 Bot</label>
+              <label class="toggle sm">
+                <input type="checkbox" id="cfg-bot-routing" role="switch" disabled />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+            <textarea id="cfg-bot-text" class="textarea mono" aria-label="Bot 编排提示词" rows="7" maxlength="16000" spellcheck="false" disabled></textarea>
+            <div class="injection-footer">
+              <span class="muted-text" id="bot-save-status" role="status"></span>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-save-bot" disabled>保存提示词</button>
+            </div>
+          </div>
+          <div class="card injection-card">
+            <div class="injection-head">
+              <h2 class="card-title">Harness 编排注入</h2>
+              <label class="toggle">
+                <input type="checkbox" id="cfg-harness-enabled" role="switch" aria-label="Harness 编排注入" disabled />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+            <span class="pill pill-muted injection-badge">仅非 Bot 客户端与子 Worker · 不含模型路由</span>
+            <textarea id="cfg-harness-text" class="textarea mono" aria-label="Harness 编排提示词" rows="7" maxlength="16000" spellcheck="false" disabled></textarea>
+            <div class="injection-footer">
+              <span class="muted-text" id="harness-save-status" role="status"></span>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-save-harness" disabled>保存提示词</button>
+            </div>
+          </div>
         </section>
       </main>
 

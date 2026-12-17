@@ -40,55 +40,7 @@ const TASK_META = {
   planning_coord: { icon: '🧭', label: '需求拆解与编排调度' }
 }
 
-const RULE_MARKER = '【Orca 编排模型路由矩阵】'
 
-const DEFAULT_INJECTION_SCOPE = 'bot_only'
-
-function normalizeInjectionScope(raw) {
-  return raw === 'all' ? 'all' : DEFAULT_INJECTION_SCOPE
-}
-
-const PROMPT_BOX_MAX = 16000
-
-const DEFAULT_RELAY_PROMPT = [
-  '【协调层 · 长程四棒拆单铁律】',
-  '① 免费层只读探路，核对事实、边界与行号，交付可执行的手术单。',
-  '② 主力按手术单纯编码，完成获准的自检后停手，交付改动和验证入口。',
-  '③ 免费层独立运行测试或压测，过滤和汇总日志，报告失败与复现入口。',
-  '④ 构建、发布和上线由独立阶段承接，取得明确授权后执行。'
-].join('\n')
-
-const DEFAULT_WORKER_FENCE_PROMPT = [
-  '【执行层 · Worker 单棒职责围栏】',
-  '只执行明确分派的阶段和文件范围，完成本棒即停手，报告改动、证据与接棒点。',
-  '编码棒自检（static_only）只许跑 tsc --noEmit、node --check、git diff --check 等秒级静态检查。严禁运行测试套件、压测、启动常驻服务或打包。',
-  '重型测试、全量测试套件和压测由独立验证棒承接。',
-  '严禁自行发布、部署或 SSH 上线。',
-  '未经用户明确要求，严禁推送分支或提交。'
-].join('\n')
-
-const DEFAULT_PROMPTS = {
-  relayPrompt: { enabled: true, text: DEFAULT_RELAY_PROMPT },
-  workerFencePrompt: { enabled: true, text: DEFAULT_WORKER_FENCE_PROMPT }
-}
-
-const DEFAULT_EXTRA_NOTES = '大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。'
-
-const DEFAULT_STAGE_FENCE = {
-  playbookEnabled: true,
-  workerFenceEnabled: true,
-  selfCheckBoundary: 'static_only',
-  banHeavyTests: true,
-  banDeploy: true,
-  banUnaskedPush: true,
-  customRule: ''
-}
-
-const SELF_CHECK_DESC = {
-  static_only: '只许跑 tsc --noEmit、node --check、git diff --check 等秒级静态检查。严禁运行测试套件、压测、启动常驻服务或打包。',
-  unit_15s: '除秒级静态检查外，只许跑总时长不超过 15 秒的目标单测。严禁运行测试套件、压测、启动常驻服务或打包。',
-  code_only: '只提交本棒代码改动，所有检查交给验证阶段。严禁自行运行检查、测试、启动服务或打包。'
-}
 
 const DEFAULT_RULES = [
   { id: 'code-research', icon: '🔍', taskName: '检索调研', taskDesc: '代码检索、架构探路与文件定位', primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }, fallbacks: [{ agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }], enabled: true },
@@ -109,7 +61,8 @@ const state = {
   config: createDefaultConfig(),
   draftConfig: createDefaultConfig(),
   routingDirty: false,
-  promptsDirty: false,
+  botSync: null,
+  injectionEdits: { bot: { draft: null, pending: null, feedback: '' }, harness: { draft: null, pending: null, feedback: '' } },
   catalog: null,
   guard: null,
   guardEditorAgent: 'antigravity',
@@ -130,9 +83,7 @@ const state = {
   analysisResult: null,
   pendingAgentRoutes: null,
   lastRoutesNoticeSig: '',
-  lastRoutesNoticeAt: 0,
-  floating: { connected: false, topmost: true },
-  floatingBusy: false
+  lastRoutesNoticeAt: 0
 }
 
 let toastTimer = null
@@ -265,129 +216,17 @@ function countUnmatchedTargets(rules) {
   return count
 }
 
-function normalizeStageFence(raw) {
-  const cfg = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
-  const boolOrDefault = (key) => typeof cfg[key] === 'boolean' ? cfg[key] : DEFAULT_STAGE_FENCE[key]
-  const boundary = cfg.selfCheckBoundary
-  return {
-    playbookEnabled: boolOrDefault('playbookEnabled'),
-    workerFenceEnabled: boolOrDefault('workerFenceEnabled'),
-    selfCheckBoundary: boundary === 'code_only' || boundary === 'unit_15s' ? boundary : 'static_only',
-    banHeavyTests: boolOrDefault('banHeavyTests'),
-    banDeploy: boolOrDefault('banDeploy'),
-    banUnaskedPush: boolOrDefault('banUnaskedPush'),
-    customRule: typeof cfg.customRule === 'string' ? cfg.customRule.trim().slice(0, 4000) : ''
-  }
-}
-
-function compileStagePlaybook(fence) {
-  if (!fence.playbookEnabled) return ''
-  return [
-    '【协调层 · 长程四棒拆单铁律】',
-    '① 免费层只读探路，核对事实、边界与行号，交付可执行的手术单。',
-    '② 主力按手术单纯编码，完成获准的自检后停手，交付改动和验证入口。',
-    '③ 免费层独立运行测试或压测，过滤和汇总日志，报告失败与复现入口。',
-    '④ 构建、发布和上线由独立阶段承接，取得明确授权后执行。'
-  ].join('\n')
-}
-
-function compileWorkerFence(fence) {
-  if (!fence.workerFenceEnabled) return ''
-  return [
-    '【执行层 · Worker 单棒职责围栏】',
-    '只执行明确分派的阶段和文件范围，完成本棒即停手，报告改动、证据与接棒点。',
-    '编码棒自检（' + fence.selfCheckBoundary + '）' + SELF_CHECK_DESC[fence.selfCheckBoundary],
-    fence.banHeavyTests && '重型测试、全量测试套件和压测由独立验证棒承接。',
-    fence.banDeploy && '严禁自行发布、部署或 SSH 上线。',
-    fence.banUnaskedPush && '未经用户明确要求，严禁推送分支或提交。',
-    fence.customRule
-  ].filter(Boolean).join('\n')
-}
-
-function normalizePromptBox(node, defaultText) {
-  return {
-    enabled: typeof node?.enabled === 'boolean' ? node.enabled : true,
-    text: typeof node?.text === 'string' ? node.text.trim().slice(0, PROMPT_BOX_MAX) : defaultText
-  }
-}
-
-function normalizePrompts(raw, legacyFence, legacyNotes, defaultLegacyNotes = '') {
-  const boxes = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null
-  const prototype = boxes && Object.getPrototypeOf(boxes)
-  if (boxes && (prototype === Object.prototype || prototype === null) &&
-      (Object.hasOwn(boxes, 'relayPrompt') || Object.hasOwn(boxes, 'workerFencePrompt'))) {
-    return {
-      relayPrompt: normalizePromptBox(boxes.relayPrompt, DEFAULT_RELAY_PROMPT),
-      workerFencePrompt: normalizePromptBox(boxes.workerFencePrompt, DEFAULT_WORKER_FENCE_PROMPT)
-    }
-  }
-
-  const fence = normalizeStageFence(legacyFence)
-  const trimmedNotes = typeof legacyNotes === 'string' ? legacyNotes.trim() : ''
-  const notes = trimmedNotes === String(defaultLegacyNotes ?? '').trim() ? '' : trimmedNotes
-  const relay = [compileStagePlaybook(fence), notes].filter(Boolean).join('\n\n')
-  const workerFence = compileWorkerFence({ ...fence, workerFenceEnabled: true })
-  return {
-    relayPrompt: { enabled: Boolean(relay), text: (relay || DEFAULT_RELAY_PROMPT).slice(0, PROMPT_BOX_MAX) },
-    workerFencePrompt: {
-      enabled: fence.workerFenceEnabled !== false,
-      text: (workerFence || DEFAULT_WORKER_FENCE_PROMPT).slice(0, PROMPT_BOX_MAX)
-    }
-  }
-}
-
-function clonePrompts(prompts) {
-  const normalized = normalizePrompts(prompts)
-  return {
-    relayPrompt: { enabled: normalized.relayPrompt.enabled, text: normalized.relayPrompt.text },
-    workerFencePrompt: { enabled: normalized.workerFencePrompt.enabled, text: normalized.workerFencePrompt.text }
-  }
-}
-
 function createDefaultConfig() {
   return {
-    enablePromptInjection: true,
-    injectionScope: DEFAULT_INJECTION_SCOPE,
     autoCompactEnabled: true,
     syncCodexAutoCompactLimit: true,
     guardShowWaiting: false,
     maxContextTokens: 150000,
     maxTurnsInterval: 40,
     compactCommand: '/compact',
-    extraOrchestrationNotes: DEFAULT_EXTRA_NOTES,
     agentRoutesIngestMode: 'auto',
-    routingRules: structuredClone(DEFAULT_RULES),
-    stageFenceConfig: { ...DEFAULT_STAGE_FENCE },
-    prompts: clonePrompts(DEFAULT_PROMPTS)
+    routingRules: structuredClone(DEFAULT_RULES)
   }
-}
-
-function isPromptBoxFocused() {
-  const active = document.activeElement
-  return Boolean(active) && (active === $('#cfg-relay-prompt') || active === $('#cfg-worker-fence-prompt'))
-}
-
-function readDraftPromptsFromDom() {
-  const fallback = normalizePrompts(
-    state.draftConfig?.prompts ?? state.config?.prompts,
-    state.draftConfig?.stageFenceConfig ?? state.config?.stageFenceConfig,
-    state.draftConfig?.extraOrchestrationNotes ?? state.config?.extraOrchestrationNotes,
-    DEFAULT_EXTRA_NOTES
-  )
-  const relayEnabledEl = $('#cfg-relay-enabled')
-  const relayPromptEl = $('#cfg-relay-prompt')
-  const workerEnabledEl = $('#cfg-worker-fence-enabled')
-  const workerPromptEl = $('#cfg-worker-fence-prompt')
-  return normalizePrompts({
-    relayPrompt: {
-      enabled: relayEnabledEl ? Boolean(relayEnabledEl.checked) : fallback.relayPrompt.enabled,
-      text: relayPromptEl ? relayPromptEl.value : fallback.relayPrompt.text
-    },
-    workerFencePrompt: {
-      enabled: workerEnabledEl ? Boolean(workerEnabledEl.checked) : fallback.workerFencePrompt.enabled,
-      text: workerPromptEl ? workerPromptEl.value : fallback.workerFencePrompt.text
-    }
-  })
 }
 
 function initFilterOptions() {
@@ -496,35 +335,15 @@ function renderSessionLinkHtml(key, title, opts = {}) {
   `
 }
 
-function renderTopHeader() {
-  const dot = $('#scan-dot')
-  const refreshBtn = $('#btn-refresh')
-  const badge = $('#top-summary-badge')
+function renderTabBadges() {
   const guardBadge = $('#guard-alert-count')
-  const unmatchedTabBadge = $('#routing-unmatched-tab-badge')
-  const scanning = Boolean(state.ledger?.scanning || state.guard?.scanning)
-
-  dot.classList.toggle('scanning', scanning)
-  refreshBtn.classList.toggle('spinning', scanning)
-
-  if (state.ledger?.summary) {
-    const s = state.ledger.summary
-    badge.textContent = `${s.sessionCount} 会话 · ${s.overThresholdCount} 待压缩`
-    if (s.overThresholdCount > 0) {
-      guardBadge.textContent = String(s.overThresholdCount)
-      guardBadge.classList.remove('hidden')
-    } else {
-      guardBadge.classList.add('hidden')
-    }
-  }
-
-  const unmatched = countUnmatchedTargets(state.draftConfig?.routingRules || state.config?.routingRules || [])
-  if (unmatched > 0) {
-    unmatchedTabBadge.textContent = String(unmatched)
-    unmatchedTabBadge.classList.remove('hidden')
-  } else {
-    unmatchedTabBadge.classList.add('hidden')
-  }
+  const alerts = state.ledger?.summary?.overThresholdCount ?? 0
+  guardBadge.textContent = String(alerts)
+  guardBadge.classList.toggle('hidden', !alerts)
+  const routingBadge = $('#routing-unmatched-tab-badge')
+  const unmatched = countUnmatchedTargets(state.draftConfig?.routingRules || [])
+  routingBadge.textContent = String(unmatched)
+  routingBadge.classList.toggle('hidden', !unmatched)
 }
 
 function renderIngestModePref() {
@@ -980,7 +799,7 @@ function updateUnmatchedIndicators() {
   } else {
     summaryPill.classList.add('hidden')
   }
-  renderTopHeader()
+  renderTabBadges()
 }
 
 function refreshRoutingSelectsInPlace() {
@@ -1080,85 +899,88 @@ function renderDrawers() {
   }
 }
 
-function renderPromptBoxes() {
-  const cfg = state.draftConfig || state.config
-  if (!cfg) return
-  const prompts = normalizePrompts(cfg.prompts, cfg.stageFenceConfig, cfg.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
+const injectionCards = [
+  { name: 'bot', key: 'botInjection' },
+  { name: 'harness', key: 'harnessInjection' }
+]
 
-  const relayEnabledEl = $('#cfg-relay-enabled')
-  const relayPromptEl = $('#cfg-relay-prompt')
-  const workerEnabledEl = $('#cfg-worker-fence-enabled')
-  const workerPromptEl = $('#cfg-worker-fence-prompt')
-
-  if (relayEnabledEl) relayEnabledEl.checked = prompts.relayPrompt.enabled
-  if (relayPromptEl) {
-    if (document.activeElement !== relayPromptEl) {
-      relayPromptEl.value = prompts.relayPrompt.text
+function renderInjections() {
+  for (const { name, key } of injectionCards) {
+    const value = state.config[key]
+    const edit = state.injectionEdits[name]
+    const enabled = document.getElementById('cfg-' + name + '-enabled')
+    const text = document.getElementById('cfg-' + name + '-text')
+    const save = document.getElementById('btn-save-' + name)
+    enabled.checked = edit.pending?.enabled ?? value?.enabled ?? false
+    enabled.disabled = !value || Boolean(edit.pending)
+    if (name === 'bot') {
+      const routing = $('#cfg-bot-routing')
+      routing.checked = edit.pending?.includeRouting ?? value?.includeRouting ?? false
+      routing.disabled = !value || Boolean(edit.pending)
     }
-    relayPromptEl.classList.toggle('is-disabled', !prompts.relayPrompt.enabled)
+    const nextText = edit.draft ?? value?.text ?? ''
+    if (text.value !== nextText) text.value = nextText
+    text.disabled = !value
+    save.disabled = !value || Boolean(edit.pending) || edit.draft === null || edit.draft === value.text
+    document.getElementById(name + '-save-status').textContent = edit.pending ? '正在保存…' :
+      edit.feedback || (edit.draft !== null && edit.draft !== value?.text ? '有未保存修改' : '')
   }
+  const badge = $('#bot-sync-badge')
+  const status = state.botSync
+  const enabled = state.config.botInjection?.enabled === true
+  const synced = Boolean(enabled && status?.watching && !status.syncing && !status.lastError && status.syncedBots === status.totalBots)
+  badge.classList.toggle('pill-ok', synced)
+  badge.classList.toggle('pill-muted', !synced)
+  badge.textContent = !status ? '正在读取同步状态' : status.lastError ? '同步异常 · ' + status.lastError :
+    !enabled ? '已关闭' : status.syncing ? '正在同步 Bot' : synced ? '已实时同步全部 ' + status.syncedBots + ' 个 Bot（下一轮生效）' :
+    '已同步 ' + status.syncedBots + '/' + status.totalBots + ' 个 Bot · ' + (status.watching ? '监听中' : '监听未就绪')
+}
 
-  if (workerEnabledEl) workerEnabledEl.checked = prompts.workerFencePrompt.enabled
-  if (workerPromptEl) {
-    if (document.activeElement !== workerPromptEl) {
-      workerPromptEl.value = prompts.workerFencePrompt.text
-    }
-    workerPromptEl.classList.toggle('is-disabled', !prompts.workerFencePrompt.enabled)
+async function saveInjection(name, key, patch) {
+  const edit = state.injectionEdits[name]
+  if (edit.pending) return
+  edit.pending = patch
+  edit.feedback = ''
+  renderInjections()
+  try {
+    const saved = await orca.plugin.request('dispatch.injections.patch', { [key]: patch })
+    state.config[key] = saved[key]
+    if (patch.text !== undefined && edit.draft === patch.text) edit.draft = null
+    edit.feedback = edit.draft === null ? (patch.text === undefined ? '开关已自动保存' : '提示词已保存') : ''
+  } catch (error) {
+    edit.feedback = '保存失败 · ' + (error?.message || error)
+  } finally {
+    edit.pending = null
+    renderInjections()
   }
 }
 
-const INJECTION_SCOPE_HINTS = {
-  bot_only: '仅向 Bot 及 Bot 派出的 Worker 自动注入（PTY Hook + MCP instructions）；手开 Harness 零打扰且 MCP 工具仍可按需调用。切换后新会话/重连 MCP 生效。',
-  all: 'Bot、Worker 及工作区手开 Harness 客户端均注入（PTY launch/orchestration + MCP instructions）。切换后新会话/重连 MCP 生效。',
-  disabled: '运行时注入总开关已关闭，当前 PTY 会话均跳过 Hook 注入。'
-}
-
-function renderInjectionScopeControls() {
-  const cfg = state.draftConfig || state.config
-  if (!cfg) return
-  const scope = normalizeInjectionScope(cfg.injectionScope)
-  const masterEnabled = Boolean(cfg.enablePromptInjection)
-  const rowEl = $('#injection-scope-row')
-  const badgeEl = $('#injection-scope-badge')
-  const hintEl = $('#injection-scope-hint')
-
-  if (rowEl) rowEl.classList.toggle('is-disabled', !masterEnabled)
-
-  document.querySelectorAll('[data-injection-scope]').forEach(btn => {
-    const active = btn.dataset.injectionScope === scope
-    btn.classList.toggle('active', active)
-    btn.setAttribute('aria-pressed', String(active))
-    btn.disabled = !masterEnabled
+function bindInjections() {
+  for (const { name, key } of injectionCards) {
+    const text = document.getElementById('cfg-' + name + '-text')
+    text.addEventListener('input', () => {
+      state.injectionEdits[name].draft = text.value
+      state.injectionEdits[name].feedback = ''
+      renderInjections()
+    })
+    document.getElementById('cfg-' + name + '-enabled').addEventListener('change', event => {
+      void saveInjection(name, key, { enabled: event.target.checked })
+    })
+    document.getElementById('btn-save-' + name).addEventListener('click', () => {
+      void saveInjection(name, key, { text: text.value })
+    })
+  }
+  $('#cfg-bot-routing').addEventListener('change', event => {
+    void saveInjection('bot', 'botInjection', { includeRouting: event.target.checked })
   })
-
-  if (badgeEl) {
-    if (!masterEnabled) {
-      badgeEl.className = 'pill pill-muted'
-      badgeEl.textContent = '总开关已关闭'
-    } else if (scope === 'all') {
-      badgeEl.className = 'pill pill-info'
-      badgeEl.textContent = 'Bot + Harness 全部'
-    } else {
-      badgeEl.className = 'pill pill-ok'
-      badgeEl.textContent = '仅 Bot（默认）'
-    }
-  }
-
-  if (hintEl) {
-    hintEl.textContent = masterEnabled ? INJECTION_SCOPE_HINTS[scope] : INJECTION_SCOPE_HINTS.disabled
-  }
 }
 
 function renderRoutingTab() {
   renderKernelStatus()
   renderDrawers()
   renderIngestModePref()
-  renderPromptBoxes()
   const cfg = state.draftConfig
   if (!cfg) return
-
-  $('#cfg-enable-injection').checked = Boolean(cfg.enablePromptInjection)
-  renderInjectionScopeControls()
   $('#routing-dirty-dot').classList.toggle('hidden', !state.routingDirty)
   updateUnmatchedIndicators()
 
@@ -1659,7 +1481,7 @@ async function fetchLedger() {
     if (unfiltered) {
       state.overviewPool = state.ledger.sessions || []
     }
-    renderTopHeader()
+    renderTabBadges()
     renderOverview()
     renderSessions()
     if (state.activeTab === 'guard') renderGuardTab()
@@ -1676,7 +1498,7 @@ async function fetchGuard() {
     if (sequence !== guardFetchSequence || snapshot.guardConfigRevision < state.guardConfigRevision) return
     state.guard = snapshot
     mergeGuardRules(snapshot.compactRulesByAgent, snapshot.guardConfigRevision)
-    renderTopHeader()
+    renderTabBadges()
     renderGuardTab()
   } catch (err) {
     showToast(`加载守卫状态失败: ${err?.message || err}`, 'err')
@@ -1689,21 +1511,10 @@ async function fetchConfigAndModels() {
       orca.plugin.request('dispatch.config.get'),
       orca.plugin.request('kernel.getModels')
     ])
-    const normalizedCfg = {
-      ...cfg,
-      injectionScope: normalizeInjectionScope(cfg.injectionScope),
-      prompts: normalizePrompts(cfg.prompts, cfg.stageFenceConfig, cfg.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
-    }
-    mergeGuardRules(normalizedCfg.compactRulesByAgent, normalizedCfg.guardConfigRevision)
-    state.config = normalizedCfg
-    if (!state.routingDirty && !state.promptsDirty) {
-      state.draftConfig = structuredClone(normalizedCfg)
-    } else if (state.draftConfig) {
-      state.draftConfig.injectionScope = normalizedCfg.injectionScope
-      if (!state.promptsDirty && !isPromptBoxFocused()) {
-        state.draftConfig.prompts = clonePrompts(normalizedCfg.prompts)
-      }
-    }
+    mergeGuardRules(cfg.compactRulesByAgent, cfg.guardConfigRevision)
+    state.config = cfg
+    if (!state.routingDirty) state.draftConfig = structuredClone(cfg)
+    renderInjections()
     state.catalog = cat
     renderIngestModePref()
     renderRoutingTab()
@@ -1723,132 +1534,7 @@ async function handleOpenSession(key) {
   }
 }
 
-function renderFloatingControls() {
-  const wrap = $('#float-window-controls')
-  if (!window.__OMTC_FLOATING__) {
-    wrap?.classList.add('hidden')
-    return
-  }
-  if (!wrap) return
-  wrap.classList.remove('hidden')
-  document.body.classList.add('is-floating')
 
-  const topmost = state.floating.topmost !== false
-  const connected = Boolean(state.floating.connected)
-  const busy = Boolean(state.floatingBusy)
-
-  const topBtn = $('#btn-float-topmost')
-  if (topBtn) {
-    topBtn.setAttribute('aria-pressed', String(topmost))
-    topBtn.title = topmost ? '取消置顶' : '置顶悬浮窗'
-    topBtn.setAttribute('aria-label', topBtn.title)
-    topBtn.disabled = busy
-    topBtn.classList.toggle('is-busy', busy)
-  }
-
-  for (const id of ['btn-float-minimize', 'btn-float-close']) {
-    const button = document.getElementById(id)
-    if (button) button.disabled = busy
-  }
-
-  const dot = $('#float-sync-status')
-  if (dot) {
-    dot.textContent = connected ? '●' : '◌'
-    dot.classList.toggle('is-connected', connected)
-    dot.classList.toggle('is-disconnected', !connected)
-    dot.title = connected ? '独立悬浮窗实时连接已建立' : '独立悬浮窗实时连接重连中…'
-  }
-}
-
-function applyFloatingState(snapshot) {
-  if (!window.__OMTC_FLOATING__ || !snapshot || typeof snapshot !== 'object') return
-  state.floating = {
-    ...state.floating,
-    ...snapshot,
-    connected: Boolean(snapshot.connected),
-    topmost: snapshot.topmost !== false
-  }
-  renderFloatingControls()
-}
-
-async function refreshFloatingState() {
-  if (!window.__OMTC_FLOATING__ || !window.orca?.plugin?.request) return
-  renderFloatingControls()
-  try {
-    const snapshot = await orca.plugin.request('window.getState')
-    applyFloatingState(snapshot)
-  } catch {
-    renderFloatingControls()
-  }
-}
-
-async function handleToggleFloatingTopmost() {
-  if (!window.__OMTC_FLOATING__ || state.floatingBusy) return
-  const next = !state.floating.topmost
-  state.floatingBusy = true
-  renderFloatingControls()
-  try {
-    const snapshot = await orca.plugin.request('window.setTopmost', { value: next })
-    applyFloatingState(snapshot)
-    showToast(state.floating.topmost ? '📌 已开启置顶悬浮' : '📍 已取消置顶悬浮', 'ok')
-  } catch (err) {
-    showToast(`切换置顶失败: ${err?.message || err}`, 'err')
-  } finally {
-    state.floatingBusy = false
-    renderFloatingControls()
-  }
-}
-
-async function handleFloatingAction(method) {
-  if (!window.__OMTC_FLOATING__ || state.floatingBusy) return
-  state.floatingBusy = true
-  renderFloatingControls()
-  try {
-    const snapshot = await orca.plugin.request(method)
-    applyFloatingState(snapshot)
-  } catch (err) {
-    showToast(`窗口操作失败: ${err?.message || err}`, 'err')
-  } finally {
-    state.floatingBusy = false
-    renderFloatingControls()
-  }
-}
-
-function bindFloatingDrag() {
-  const bar = $('.topbar')
-  if (!bar || !window.__OMTC_FLOATING__) return
-  let drag
-  let pending
-  let sending = false
-  async function flush() {
-    if (sending) return
-    sending = true
-    try {
-      while (pending) {
-        const position = pending
-        pending = undefined
-        applyFloatingState(await orca.plugin.request('window.move', position))
-      }
-    } catch (err) {
-      pending = undefined
-      showToast(`移动窗口失败: ${err?.message || err}`, 'err')
-    } finally { sending = false }
-  }
-  bar.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || event.target.closest('button, input, select, a') || !state.floating.compactBounds) return
-    drag = { id: event.pointerId, screenX: event.screenX, screenY: event.screenY, ...state.floating.compactBounds }
-    bar.setPointerCapture(event.pointerId)
-  })
-  bar.addEventListener('pointermove', event => {
-    if (!drag || drag.id !== event.pointerId) return
-    const scale = window.devicePixelRatio || 1
-    pending = { x: Math.round(drag.x + (event.screenX - drag.screenX) * scale), y: Math.round(drag.y + (event.screenY - drag.screenY) * scale) }
-    void flush()
-  })
-  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-    bar.addEventListener(name, () => { drag = undefined })
-  }
-}
 
 async function handleSendCompact(key) {
   if (!key || state.sendingCompactKey) return
@@ -1883,36 +1569,27 @@ async function handleSendCompact(key) {
 }
 
 async function saveConfig(partial, successMsg, options = {}) {
-  const preserveRoutingDraft = Boolean(options.preserveRoutingDraft && (state.routingDirty || state.promptsDirty))
-  const base = preserveRoutingDraft ? (state.config || state.draftConfig) : (state.draftConfig || state.config)
+  const preserveRoutingDraft = Boolean(options.preserveRoutingDraft && state.routingDirty)
+  const base = preserveRoutingDraft ? state.config : state.draftConfig
   if (!base) return null
   const next = { ...structuredClone(base), ...partial }
+  delete next.botInjection
+  delete next.harnessInjection
   try {
     const saved = await orca.plugin.request('dispatch.config.save', { config: next })
-    const normalizedSaved = {
-      ...saved,
-      injectionScope: normalizeInjectionScope(saved.injectionScope),
-      prompts: normalizePrompts(saved.prompts, saved.stageFenceConfig, saved.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
-    }
-    state.config = normalizedSaved
+    state.config = saved
     if (preserveRoutingDraft && state.draftConfig) {
-      for (const key of Object.keys(partial)) {
-        state.draftConfig[key] = structuredClone(normalizedSaved[key])
-      }
-      if (JSON.stringify(state.draftConfig) === JSON.stringify(normalizedSaved)) {
-        state.routingDirty = false
-        state.promptsDirty = false
-      }
+      for (const key of Object.keys(partial)) state.draftConfig[key] = structuredClone(saved[key])
     } else {
-      state.draftConfig = structuredClone(normalizedSaved)
+      state.draftConfig = structuredClone(saved)
       state.routingDirty = false
-      state.promptsDirty = false
     }
+    renderInjections()
     renderIngestModePref()
     renderRoutingTab()
     renderGuardTab()
     if (successMsg) showToast(successMsg, 'ok')
-    return normalizedSaved
+    return saved
   } catch (err) {
     showToast(`保存失败: ${err?.message || err}`, 'err')
     return null
@@ -1923,18 +1600,11 @@ function applyRoutesImportResult(result, prefix = '已载入路由') {
   if (!result || !Array.isArray(result.rules)) return
   const base = state.config || state.draftConfig
   if (base) {
-    const nextCfg = {
-      ...structuredClone(base),
-      routingRules: structuredClone(result.rules),
-      ...(result.injectionScope !== undefined ? { injectionScope: normalizeInjectionScope(result.injectionScope) } : {}),
-      ...(result.stageFenceConfig ? { stageFenceConfig: normalizeStageFence(result.stageFenceConfig) } : {}),
-      ...(result.prompts ? { prompts: normalizePrompts(result.prompts) } : {})
-    }
+    const nextCfg = { ...structuredClone(base), routingRules: structuredClone(result.rules) }
     state.config = nextCfg
     state.draftConfig = structuredClone(nextCfg)
   }
   state.routingDirty = false
-  state.promptsDirty = false
   state.pendingAgentRoutes = null
   renderAgentRoutesBanner()
   renderRoutingTab()
@@ -2086,7 +1756,9 @@ function setActiveTab(tab) {
     panel.classList.toggle('active', panel.id === `tab-${tab}`)
   })
   if (tab === 'guard') void fetchGuard()
+  $('.main-scroll').scrollTop = 0
   if (tab === 'routing') renderRoutingTab()
+  if (tab === 'orchestration') renderInjections()
 }
 
 function bindEvents() {
@@ -2141,28 +1813,7 @@ function bindEvents() {
     })
   })
 
-  // Top refresh & floating window controls
-  $('#btn-refresh').addEventListener('click', async () => {
-    try {
-      await orca.plugin.request('dispatch.refresh')
-      await Promise.all([fetchLedger(), fetchGuard()])
-      showToast('已触发增量扫描刷新', 'ok')
-    } catch (err) {
-      showToast(`刷新失败: ${err?.message || err}`, 'err')
-    }
-  })
-
-  $('#btn-float-topmost')?.addEventListener('click', () => {
-    void handleToggleFloatingTopmost()
-  })
-
-  $('#btn-float-minimize')?.addEventListener('click', () => {
-    void handleFloatingAction('window.minimize')
-  })
-  $('#btn-float-close')?.addEventListener('click', () => {
-    void handleFloatingAction('window.close')
-  })
-  bindFloatingDrag()
+  bindInjections()
 
   // Search & filters
   $('#filter-search').addEventListener('input', (e) => {
@@ -2236,122 +1887,7 @@ function bindEvents() {
     }
   })
 
-  // Dual editable prompt boxes (Coordination Relay + Execution Worker Fence)
-  const setPromptStatus = (text) => {
-    const statusEl = $('#stage-fence-status')
-    if (statusEl) statusEl.textContent = text
-  }
 
-  const onPromptTextInput = () => {
-    if (!state.draftConfig) return
-    state.draftConfig.prompts = readDraftPromptsFromDom()
-    state.routingDirty = true
-    state.promptsDirty = true
-    $('#routing-dirty-dot')?.classList.remove('hidden')
-    setPromptStatus('有未保存修改，点击保存热生效')
-  }
-
-  const onPromptToggleChange = async () => {
-    if (!state.draftConfig) return
-    const prompts = readDraftPromptsFromDom()
-    state.draftConfig.prompts = prompts
-    renderPromptBoxes()
-    setPromptStatus('保存中…')
-    const saved = await saveConfig(
-      { prompts },
-      '✓ 提示词开关已保存并热生效',
-      { preserveRoutingDraft: true }
-    )
-    if (saved) {
-      state.promptsDirty = false
-      setPromptStatus('✓ 提示词开关已保存并热生效')
-    } else {
-      setPromptStatus('保存失败，请重试')
-    }
-  }
-
-  $('#cfg-relay-prompt')?.addEventListener('input', onPromptTextInput)
-  $('#cfg-worker-fence-prompt')?.addEventListener('input', onPromptTextInput)
-  $('#cfg-relay-enabled')?.addEventListener('change', () => { void onPromptToggleChange() })
-  $('#cfg-worker-fence-enabled')?.addEventListener('change', () => { void onPromptToggleChange() })
-
-  $('#btn-reset-relay-prompt')?.addEventListener('click', () => {
-    const promptEl = $('#cfg-relay-prompt')
-    const enabledEl = $('#cfg-relay-enabled')
-    if (promptEl) promptEl.value = DEFAULT_RELAY_PROMPT
-    if (enabledEl) enabledEl.checked = true
-    if (state.draftConfig) state.draftConfig.prompts = readDraftPromptsFromDom()
-    state.routingDirty = true
-    state.promptsDirty = true
-    renderPromptBoxes()
-    $('#routing-dirty-dot')?.classList.remove('hidden')
-    setPromptStatus('已恢复默认提示词，点击保存生效')
-  })
-
-  $('#btn-reset-worker-fence-prompt')?.addEventListener('click', () => {
-    const promptEl = $('#cfg-worker-fence-prompt')
-    const enabledEl = $('#cfg-worker-fence-enabled')
-    if (promptEl) promptEl.value = DEFAULT_WORKER_FENCE_PROMPT
-    if (enabledEl) enabledEl.checked = true
-    if (state.draftConfig) state.draftConfig.prompts = readDraftPromptsFromDom()
-    state.routingDirty = true
-    state.promptsDirty = true
-    renderPromptBoxes()
-    $('#routing-dirty-dot')?.classList.remove('hidden')
-    setPromptStatus('已恢复默认提示词，点击保存生效')
-  })
-
-  $('#btn-save-prompts')?.addEventListener('click', async () => {
-    const prompts = readDraftPromptsFromDom()
-    const injectionScope = normalizeInjectionScope(state.draftConfig?.injectionScope)
-    if (state.draftConfig) {
-      state.draftConfig.prompts = prompts
-      state.draftConfig.injectionScope = injectionScope
-    }
-    setPromptStatus('保存中…')
-    const saved = await saveConfig(
-      { prompts, injectionScope },
-      '✓ 提示词已保存并热生效',
-      { preserveRoutingDraft: true }
-    )
-    if (saved) {
-      state.promptsDirty = false
-      setPromptStatus('✓ 提示词已保存并热生效')
-    } else {
-      setPromptStatus('保存失败，请重试')
-    }
-  })
-
-  // Routing tab controls
-  $('#cfg-enable-injection').addEventListener('change', (e) => {
-    if (!state.draftConfig) return
-    state.draftConfig.enablePromptInjection = e.target.checked
-    state.routingDirty = true
-    $('#routing-dirty-dot').classList.remove('hidden')
-    renderInjectionScopeControls()
-  })
-
-  document.querySelectorAll('[data-injection-scope]').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      if (btn.disabled || !state.draftConfig) return
-      const nextScope = normalizeInjectionScope(btn.dataset.injectionScope)
-      const prevScope = normalizeInjectionScope(state.draftConfig.injectionScope)
-      if (nextScope === prevScope && nextScope === normalizeInjectionScope(state.config?.injectionScope)) {
-        return
-      }
-      state.draftConfig.injectionScope = nextScope
-      renderInjectionScopeControls()
-      const saved = await saveConfig(
-        { injectionScope: nextScope },
-        '已保存运行时注入范围（新会话/重连 MCP 生效）',
-        { preserveRoutingDraft: true }
-      )
-      if (!saved && state.draftConfig) {
-        state.draftConfig.injectionScope = normalizeInjectionScope(state.config?.injectionScope ?? prevScope)
-        renderInjectionScopeControls()
-      }
-    })
-  })
 
   $('#btn-sync-kernel').addEventListener('click', async () => {
     if (state.syncingKernel) return
@@ -2468,18 +2004,8 @@ function bindEvents() {
     showToast('已恢复默认 8 条路由，点击保存生效', 'ok')
   })
 
-  $('#btn-save-routing').addEventListener('click', async () => {
-    const prompts = readDraftPromptsFromDom()
-    const injectionScope = normalizeInjectionScope(state.draftConfig?.injectionScope)
-    if (state.draftConfig) {
-      state.draftConfig.prompts = prompts
-      state.draftConfig.injectionScope = injectionScope
-    }
-    const saved = await saveConfig({ prompts, injectionScope }, '✓ 编排模型路由与双直编提示词已保存并热生效')
-    if (saved) {
-      state.promptsDirty = false
-      setPromptStatus('✓ 提示词已保存并热生效')
-    }
+  $('#btn-save-routing').addEventListener('click', () => {
+    void saveConfig({}, '模型路由已保存')
   })
 
   // Delegation on routing matrix inputs (primary + fallbacks)
@@ -2664,30 +2190,24 @@ function subscribeWorker() {
 
   orca.plugin.on('dispatch.changed', scheduleReload)
   orca.plugin.on('guard.changed', scheduleReload)
-  orca.plugin.on('dispatch.config.changed', (nextCfg) => {
-    const normalizedCfg = {
-      ...nextCfg,
-      injectionScope: normalizeInjectionScope(nextCfg.injectionScope),
-      prompts: normalizePrompts(nextCfg.prompts, nextCfg.stageFenceConfig, nextCfg.extraOrchestrationNotes, DEFAULT_EXTRA_NOTES)
-    }
-    mergeGuardRules(normalizedCfg.compactRulesByAgent, normalizedCfg.guardConfigRevision)
-    state.config = normalizedCfg
-    if (!state.routingDirty && !state.promptsDirty) {
-      state.draftConfig = structuredClone(normalizedCfg)
+  orca.plugin.on('dispatch.config.changed', (cfg) => {
+    mergeGuardRules(cfg.compactRulesByAgent, cfg.guardConfigRevision)
+    state.config = cfg
+    if (!state.routingDirty) {
+      state.draftConfig = structuredClone(cfg)
       renderRoutingTab()
-    } else if (state.draftConfig) {
-      state.draftConfig.injectionScope = normalizedCfg.injectionScope
-      state.draftConfig.stageFenceConfig = normalizeStageFence(normalizedCfg.stageFenceConfig)
-      state.draftConfig.syncCodexAutoCompactLimit = normalizedCfg.syncCodexAutoCompactLimit
-      state.draftConfig.autoCompactEnabled = normalizedCfg.autoCompactEnabled
-      if (!state.promptsDirty && !isPromptBoxFocused()) {
-        state.draftConfig.prompts = clonePrompts(normalizedCfg.prompts)
-        renderPromptBoxes()
-      }
-      renderInjectionScopeControls()
     }
+    renderInjections()
     renderIngestModePref()
     renderGuardTab()
+  })
+  orca.plugin.on('dispatch.botSync.changed', status => {
+    state.botSync = status
+    renderInjections()
+  })
+  orca.plugin.on('dispatch.refresh.requested', () => {
+    void Promise.all([fetchLedger(), fetchGuard()])
+    showToast('已触发增量扫描刷新', 'ok')
   })
   orca.plugin.on('dispatch.routes.updated', (result) => {
     applyRoutesImportResult(result, '🤖 已更新编排路由')
@@ -2701,11 +2221,7 @@ function subscribeWorker() {
     renderKernelStatus()
     refreshRoutingSelectsInPlace()
   })
-  if (window.__OMTC_FLOATING__) {
-    orca.plugin.on('window.state.changed', (snapshot) => {
-      applyFloatingState(snapshot)
-    })
-  }
+
   orca.on('theme', ({ colorScheme }) => {
     document.documentElement.classList.toggle('light', colorScheme === 'light')
     document.documentElement.classList.toggle('dark', colorScheme === 'dark')
@@ -2714,12 +2230,13 @@ function subscribeWorker() {
 
 async function boot() {
   initFilterOptions()
-  renderPromptBoxes()
-  renderInjectionScopeControls()
-  renderFloatingControls()
   bindEvents()
   subscribeWorker()
-  await Promise.all([fetchConfigAndModels(), fetchLedger(), fetchGuard(), refreshFloatingState()])
+  await Promise.all([fetchConfigAndModels(), fetchLedger(), fetchGuard(),
+    orca.plugin.request('dispatch.botSync.get').then(status => {
+      state.botSync ??= status
+      renderInjections()
+    }).catch(() => {})])
 }
 
 void boot()

@@ -39,7 +39,7 @@ export function normalizeStageFence(raw) {
 
 export function compileRoutingMatrix(rules) {
   const valid = target => target.agent.trim() && target.model.trim()
-  const active = rules.filter(rule => rule.enabled && rule.taskName.trim() && valid(rule.primary))
+  const active = rules.map(migrateRoutingRule).filter(rule => rule?.enabled && rule.taskName && valid(rule.primary))
   if (!active.length) return ''
   const lines = [RULE_MARKER, '按任务类型分派 Worker，主路由不可用时按次级路由顺序尝试。']
   const args = ({ agent, model, effort }) =>
@@ -104,7 +104,7 @@ function normalizePromptBox(node, defaultText) {
 export function normalizeInjections(bot, harness, legacy, legacyEnabled = true) {
   const box = (value, fallback) => ({
     enabled: typeof value?.enabled === 'boolean' ? value.enabled : fallback.enabled,
-    text: typeof value?.text === 'string' ? value.text : fallback.text
+    text: (typeof value?.text === 'string' ? value.text : fallback.text).slice(0, PROMPT_BOX_MAX)
   })
   const migrated = (value, defaults) => {
     const normalized = box(value, defaults)
@@ -147,9 +147,7 @@ export function compilePrompts(prompts, rules) {
     prompts?.relayPrompt?.enabled && prompts.relayPrompt.text?.trim(),
     prompts?.workerFencePrompt?.enabled && prompts.workerFencePrompt.text?.trim()
   ].filter(Boolean).join('\n\n')
-  const sections = [matrix, body].filter(Boolean)
-  if (sections.length && !matrix) sections.unshift(RULE_MARKER)
-  return sections.join('\n\n')
+  return [matrix, body].filter(Boolean).join('\n\n')
 }
 
 export function compileOrchestrationPrompt(rules, fence, notes = '') {
@@ -159,7 +157,7 @@ export function compileOrchestrationPrompt(rules, fence, notes = '') {
 export const defaultRoutingRules = [
   {
     id: 'code-research',
-    icon: '🔍',
+    icon: '\u{1F50D}',
     taskName: '检索调研',
     taskDesc: '代码检索、架构探路与文件定位',
     primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' },
@@ -168,7 +166,7 @@ export const defaultRoutingRules = [
   },
   {
     id: 'log-diag',
-    icon: '🐛',
+    icon: '\u{1F41B}',
     taskName: '日志排障',
     taskDesc: '线上排障、日志分析与根因定位',
     primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' },
@@ -177,7 +175,7 @@ export const defaultRoutingRules = [
   },
   {
     id: 'script-chores',
-    icon: '🛠️',
+    icon: '\u{1F6E0}\uFE0F',
     taskName: '脚本杂活',
     taskDesc: '轻脚本处理、格式转换与批处理杂活',
     primary: { agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' },
@@ -186,7 +184,7 @@ export const defaultRoutingRules = [
   },
   {
     id: 'frontend-ui',
-    icon: '🎨',
+    icon: '\u{1F3A8}',
     taskName: '前端交互',
     taskDesc: '前端界面、视觉精修与交互组件开发',
     primary: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
@@ -195,7 +193,7 @@ export const defaultRoutingRules = [
   },
   {
     id: 'backend-api',
-    icon: '⚙️',
+    icon: '\u2699\uFE0F',
     taskName: '后端业务',
     taskDesc: '后端接口、核心业务与并发状态机',
     primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
@@ -204,7 +202,7 @@ export const defaultRoutingRules = [
   },
   {
     id: 'protocol-db',
-    icon: '🗄️',
+    icon: '\u{1F5C4}\uFE0F',
     taskName: '协议与数据库',
     taskDesc: '协议对接、采集逆向与数据库迁移',
     primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
@@ -213,7 +211,7 @@ export const defaultRoutingRules = [
   },
   {
     id: 'deep-arch',
-    icon: '🧠',
+    icon: '\u{1F9E0}',
     taskName: '疑难架构攻坚',
     taskDesc: '高难度缺陷攻坚与核心架构演进',
     primary: { agent: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' },
@@ -222,7 +220,7 @@ export const defaultRoutingRules = [
   },
   {
     id: 'multimodal-review',
-    icon: '👁️',
+    icon: '\u{1F441}\uFE0F',
     taskName: '多模态与全局审校',
     taskDesc: '视觉审校、多模态核查与全局把关',
     primary: { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'high' },
@@ -236,7 +234,9 @@ function record(value) {
 }
 
 function textField(value, maxLength) {
-  return typeof value === 'string' ? value.trim().replace(/[\r\n\t]+/g, ' ').slice(0, maxLength) : ''
+  return typeof value === 'string'
+    ? value.replace(/<!--\s*omtc:[\s\S]*?(?:-->|$)|-->/gi, ' ').replace(/[\r\n\t]+/g, ' ').trim().slice(0, maxLength)
+    : ''
 }
 
 function readRouteTarget(raw) {

@@ -1,8 +1,9 @@
-import { readdirSync, readFileSync } from 'node:fs'
+import { createHook } from 'node:async_hooks'
+import { readdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { get as httpGet } from 'node:http'
+import { link, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { get as httpGet, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -56,17 +57,19 @@ import {
   type OccupancyCategory,
   type SessionSortBy
 } from './protocol'
+import { createBotSync } from './bot-injection'
 import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { planCompact } from './compact-channel'
 import {
-  CONTROLLER_SCRIPT, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
+  CONTROLLER_SCRIPT, createFloatingHttpServer, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
   initialFloatingState, resolvePanelAssetDir, within,
   type FloatingBounds, type FloatingControllerEvent, type FloatingWindowController, type FloatingWindowSnapshot
 } from './floating-window'
 import { readSessionLinks, type SessionLink } from './session-links'
 import * as main from './worker'
 import { assembleLedger, evaluateCompactNeed } from './audit'
-import { discoverAgy } from './audit-files'
+import { createFileAudit, discoverAgy } from './audit-files'
+import { compileRoutingMatrix, normalizeInjections } from './orchestration.mjs'
 import { compactAgent, normalizeCompactRules, validateCompactPatch, waterlineTone, type CompactAgent } from './compact-rules'
 
 
@@ -416,7 +419,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.5.4')
+  assert.equal(manifest.version, '0.5.5')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -3750,7 +3753,7 @@ test('v0.5.4 Codex merges rollouts with weighted TPS, full-sample percentiles, a
   assert.equal(row.lastHopTps, 30)
   assert.equal(row.lastHopAt, tpsEpoch + 8000)
   assert.equal(row.activeHopStartedAt, tpsEpoch + 8000)
-  assert.equal(row.activeHopIndex, 2)
+  assert.equal(row.activeHopIndex, 3)
   assert.equal(row.strippedToolDurationMs, 1000)
   assert.equal('tpsHops' in row, false)
   assert.equal(rows.find(item => item.sessionId === 'only-history')!.effectiveTps, null)
@@ -4140,4 +4143,386 @@ test('v0.5.0 cleans legacy Emoji routing rules into vector icons and preserves a
   assert.ok(routingList.innerHTML.includes('aria-expanded="true"'))
   assert.ok(routingList.innerHTML.includes('只读探路与调研 · 已刷新'))
   assert.equal(emojiRegex.test(routingList.innerHTML), false)
+})
+
+test('v0.5.5 file audits queue scans and preserve only the roots with incomplete discovery', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'omtc-audit-queue-'))
+  const projects = join(home, '.claude', 'projects')
+  const agy = join(home, 'agy-sessions')
+  const claude = join(projects, 'session.jsonl')
+  const agyTranscript = join(agy, 'agy-session', 'transcript.jsonl')
+  const signal = new AbortController().signal
+  let blocked = new Set<string>()
+  let release: (() => void) | undefined
+  let entered: (() => void) | undefined
+  const barrier = new Promise<void>(resolve => { entered = resolve })
+  const audit = createFileAudit({ home, orcaHome: home, async list(folder) {
+    if (blocked.has(folder)) throw Object.assign(new Error('busy directory'), { code: 'EBUSY' })
+    if (folder === projects && entered) {
+      const notify = entered
+      entered = undefined
+      await new Promise<void>(resolve => { release = resolve; notify() })
+    }
+    return readdir(folder, { withFileTypes: true })
+  } })
+  try {
+    await mkdir(projects, { recursive: true })
+    await mkdir(dirname(agyTranscript), { recursive: true })
+    await writeFile(claude, JSON.stringify(claudeTpsReply('msg_file_audit', 60)) + '\n')
+    await writeFile(agyTranscript, '{"type":"PLANNER_RESPONSE","output_tokens":40}\n')
+    const order: string[] = []
+    const first = audit.scan(signal, () => { order.push('first') })
+    await barrier
+    const second = audit.scan(signal, () => { order.push('second') })
+    await delay(20)
+    assert.deepEqual(order, ['first'])
+    release!()
+    await Promise.all([first, second])
+    assert.ok(order.lastIndexOf('first') < order.indexOf('second'))
+
+    const agents = async () => {
+      let result: string[] = []
+      await audit.scan(signal, row => { result = Array.from(row.raw, item => item.agent).sort() })
+      return result
+    }
+    assert.deepEqual(await agents(), ['antigravity', 'claude'])
+    blocked = new Set([projects, agy])
+    await writeFile(claude, '{broken}\n')
+    assert.deepEqual(await agents(), ['antigravity', 'claude'])
+    blocked.delete(projects)
+    assert.deepEqual(await agents(), ['antigravity'])
+    blocked.clear()
+    await rm(agyTranscript)
+    assert.deepEqual(await agents(), [])
+  } finally {
+    release?.()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('v0.5.5 Claude removes cloned usage even without cwd and retains short message IDs', () => {
+  const reports = ['origin', 'continuation'].map(id => {
+    const parser = transcriptParser('claude', id)
+    addTpsRow(parser, 1000, claudeTpsReply('msg_shared_without_cwd', 60))
+    addTpsRow(parser, 2000, claudeTpsReply('short', 20))
+    return parser.finish()!
+  })
+  const ledger = assembleLedger([], workspaces, reports, [], [], configDefaults)
+  assert.ok(reports.every(report => !report.cwd))
+  assert.deepEqual(ledger.map(row => row.totalTokens), [80, 80])
+  assert.equal(summarize(ledger).totalTokens, 100)
+})
+
+test('v0.5.5 active hop numbering uses the retained TPS window', () => {
+  const parser = transcriptParser('codex', 'retained-hops')
+  for (let hop = 0; hop < 4002; hop++) {
+    const offset = hop * 1000
+    addTpsRow(parser, offset, { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-' + hop } })
+    addTpsRow(parser, offset + 800, codexTpsUsage('response-' + hop, 24))
+  }
+  const row = parser.finish()!
+  assert.equal(row.tpsHopCount, 4000)
+  assert.equal(row.activeHopIndex, 4001)
+})
+
+test('v0.5.5 cold start skips dormant tabs and releases them on new activity', async () => {
+  let clock = 20_000_000
+  let measurement = measured('dormant-tab', { agent: 'claude', currentContext: 350_000, updatedAt: clock - 7_200_001, lastAgentReplyAt: clock - 7_200_001 })
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  rules.claude.idleGateMinutes = 1
+  const { worker, host } = await createFixture({ raw: [measurement], onScan: () => [measurement], now: () => clock,
+    storage: { compactRulesByAgent: rules }, settings: { autoCompactEnabled: false } })
+  try {
+    await waitForFixture(async () => !(await worker.request('dispatch.get')).scanning, 'The first audit did not finish')
+    await worker.request('guard.setEnabled', { enabled: true })
+    clock += 60_000
+    await worker.request('guard.preferences.patch', { guardShowWaiting: true })
+    assert.equal((await worker.request('dispatch.get')).scanning, false)
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+
+    measurement = { ...measurement, updatedAt: clock, lastAgentReplyAt: clock }
+    await worker.request('dispatch.refresh')
+    await waitForFixture(async () => (await worker.request('dispatch.get')).sessions[0]?.compactStatus === 'waiting_idle', 'Activity did not rearm the dormant tab')
+    clock += 60_000
+    await worker.request('guard.preferences.patch', { guardShowWaiting: false })
+    await waitForFixture(() => host.callsOf('terminal.sendText').length === 1, 'The reactivated tab did not compact')
+  } finally { await worker.deactivate() }
+})
+
+test('v0.5.5 master and per-agent rule changes restart the gate countdown', async () => {
+  let clock = 5_000_000
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  rules.claude.idleGateMinutes = 1
+  const { worker, host } = await createFixture({
+    raw: [measured('warm-after-settings', { agent: 'claude', currentContext: 400_000, updatedAt: clock - 500_000, lastAgentReplyAt: clock - 500_000 })],
+    now: () => clock, storage: { compactRulesByAgent: rules }, settings: { autoCompactEnabled: false }
+  })
+  const readRow = async () => (await worker.request('dispatch.get')).sessions[0]
+  const patchRule = (patch: Partial<typeof rules.claude>) => worker.request('guard.rules.patch', { agent: 'claude', patch })
+  try {
+    await waitForFixture(async () => Boolean(await readRow()), 'The ledger did not load')
+    clock += 55_000
+    await worker.request('guard.setEnabled', { enabled: true })
+    assert.equal((await readRow()).idleMs, 0)
+    const changes = [{ maxContextTokens: 250_000 }, { maxTurnsInterval: 45 }, { idleGateMinutes: 2 },
+      { enabled: false }, { enabled: true }, { idleGateEnabled: false }, { idleGateEnabled: true }]
+    for (const change of changes) {
+      clock += 30_000
+      await patchRule(change)
+      const row = await readRow()
+      if (row.effectiveGuardEnabled && row.idleGateEnabled) {
+        assert.equal(row.idleMs, 0)
+        assert.equal(row.compactStatus, 'waiting_idle')
+      }
+    }
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+  } finally { await worker.deactivate() }
+})
+
+test('v0.5.5 ready tabs dispatch one at a time with a stagger', async () => {
+  let clock = 5_000_000
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  rules.claude.idleGateMinutes = 1
+  const { worker, host } = await createFixture({
+    raw: ['ready-newer', 'ready-older'].map((id, index) => measured(id, {
+      agent: 'claude', currentContext: 350_000, updatedAt: clock - index, lastAgentReplyAt: clock - index
+    })), now: () => clock, storage: { compactRulesByAgent: rules }
+  })
+  try {
+    await waitForFixture(async () => (await worker.request('dispatch.get')).sessions.length === 2, 'The tabs did not load')
+    const startedAt = performance.now()
+    clock += 60_000
+    await worker.request('guard.preferences.patch', { guardShowWaiting: true })
+    await waitForFixture(() => host.callsOf('terminal.sendText').length === 1, 'The first tab did not dispatch')
+    await worker.request('guard.preferences.patch', { guardShowWaiting: false })
+    assert.equal(host.callsOf('terminal.sendText').length, 1)
+    for (let attempt = 0; attempt < 125 && host.callsOf('terminal.sendText').length < 2; attempt++) await delay(20)
+    assert.ok(performance.now() - startedAt >= 1450)
+    assert.deepEqual(host.callsOf('terminal.sendText'), [
+      { terminalId: 't-ready-newer', text: '/compact', enter: true },
+      { terminalId: 't-ready-older', text: '/compact', enter: true }
+    ])
+  } finally { await worker.deactivate() }
+})
+
+test('v0.5.5 disposal suppresses the result of an interrupted compact call', async () => {
+  const native = 'dispose-native'
+  const chat = 'dispose-chat'
+  let entered: (() => void) | undefined
+  let fail: ((error: Error) => void) | undefined
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const { worker, bridge, host, runtime } = await createFixture({
+    raw: [measured(native, { agent: 'claude' })],
+    links: new Map([[native, chatLink(chat, native)]]), liveAgents: [liveChat(chat, 'claude')],
+    onChatSend: () => new Promise((_resolve, reject) => { fail = reject; entered!() })
+  })
+  const cancellation = new Error('in-flight compact interrupted')
+  try {
+    await waitForFixture(async () => !(await worker.request('dispatch.get')).scanning, 'The initial scan did not finish')
+    const compact = bridge.rpc.invoke('session.sendCompact', { key: 'claude:' + native }, new AbortController().signal)
+    await within(started, 1000, () => { throw new Error('Compact did not enter the transport') })
+    await runtime!.dispose()
+    fail!(cancellation)
+    assert.deepEqual(await compact, { ok: false, detail: '压缩请求已中断' })
+    assert.equal(host.data().storage.compactLogs, undefined)
+    assert.equal(host.data().storage.compactCooldowns, undefined)
+  } finally {
+    fail?.(cancellation)
+    await worker.deactivate()
+  }
+})
+
+test('v0.5.5 Codex updates replace the original atomically and detect edits while staging', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'omtc-atomic-config-'))
+  const config = join(directory, 'config.toml')
+  const originalLink = join(directory, 'original.toml')
+  const original = 'model_auto_compact_token_limit = 300000\n[profiles.default]\nmodel = "example"\n'
+  try {
+    await writeFile(config, original)
+    await link(config, originalLink)
+    assert.equal((await writeCodexAutoCompactLimit(config, 200_000)).synced, true)
+    assert.equal(await readFile(originalLink, 'utf8'), original)
+    assert.equal(await readCodexAutoCompactLimit(config), 200_000)
+    assert.equal((await clearCodexAutoCompactLimit(config, 200_000)).synced, true)
+    assert.equal(await readFile(config, 'utf8'), '[profiles.default]\nmodel = "example"\n')
+
+    const external = 'model_auto_compact_token_limit = 350000\n'
+    let changed = false
+    let editError: unknown
+    await writeFile(config, original + ('# retained bytes\n'.repeat(40_000)))
+    const watcher = watch(directory, { persistent: false }, (_event, name) => {
+      if (!name?.startsWith('.omtc-codex-') || changed) return
+      changed = true
+      try { writeFileSync(config, external) } catch (error) { editError = error }
+    })
+    try {
+      const conflict = await writeCodexAutoCompactLimit(config, 200_000)
+      assert.equal(editError, undefined)
+      assert.equal(changed, true)
+      assert.equal(conflict.synced, false)
+      assert.match(conflict.error ?? '', /同步期间被外部修改/)
+      assert.equal(await readFile(config, 'utf8'), external)
+      assert.deepEqual((await readdir(directory)).sort(), ['config.toml', 'original.toml'])
+    } finally { watcher.close() }
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test('v0.5.5 Codex drops native ownership when a scan sees a modified or deleted key', async () => {
+  let clock = 1_000_000
+  const { worker, host, codexConfigPath } = await createFixture({ now: () => clock, storage: { compactRulesByAgent: immediateTestRules() } })
+  try {
+    for (const [text, change] of [['model_auto_compact_token_limit = 350000\n', '修改'], ['model = "external"\n', '删除']]) {
+      assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 200_000)
+      await writeFile(codexConfigPath, text)
+      clock += 30_000
+      await worker.request('dispatch.refresh')
+      await waitForFixture(async () => /外部/.test((await worker.request('guard.getState')).codexEngineSync.error ?? ''), 'Native ownership did not change')
+      const native = (await worker.request('guard.getState')).codexEngineSync
+      assert.equal(native.synced, false)
+      assert.equal(native.operation, 'none')
+      assert.match(native.error ?? '', new RegExp(change))
+      await waitForFixture(() => host.data().storage.compactCodexNativeManaged === undefined, 'Native ownership remained in storage')
+      assert.equal(await readFile(codexConfigPath, 'utf8'), text)
+      await worker.request('guard.setEnabled', { enabled: false })
+      await worker.request('guard.setEnabled', { enabled: true })
+    }
+  } finally { await worker.deactivate() }
+})
+
+test('v0.5.5 hydration safely retracts the managed key from a previous Codex path', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'omtc-native-path-'))
+  const old = join(directory, 'old.toml')
+  const current = join(directory, 'current.toml')
+  try {
+    await writeFile(old, 'model_auto_compact_token_limit = 200000\nmodel = "old"\n')
+    const { worker, host } = await createFixture({ codexConfigPath: current, storage: {
+      compactRulesByAgent: immediateTestRules(), compactCodexNativeManaged: { path: old, lastWrittenLimit: 200_000 }
+    } })
+    try {
+      assert.equal(await readFile(old, 'utf8'), 'model = "old"\n')
+      assert.equal(await readCodexAutoCompactLimit(current), 200_000)
+      assert.deepEqual(host.data().storage.compactCodexNativeManaged, { path: current, lastWrittenLimit: 200_000 })
+    } finally { await worker.deactivate() }
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test('v0.5.5 Bot watcher heals externally edited and deleted SOUL.md content', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'omtc-heal-soul-'))
+  const folder = join(root, 'local-bot')
+  const soul = join(folder, 'SOUL.md')
+  const sync = createBotSync(root, () => '托管正文', () => {})
+  try {
+    await mkdir(folder)
+    await writeFile(join(folder, 'bot.json'), '{}')
+    await writeFile(soul, '外部人设\n')
+    await sync.sync()
+    const expected = await readFile(soul, 'utf8')
+    assert.match(expected, /托管正文/)
+    await writeFile(soul, expected.replace('托管正文', '外部误改'))
+    await waitForFixture(async () => await readFile(soul, 'utf8') === expected, 'The watcher did not repair the managed content')
+    await writeFile(soul, expected.replace('<!-- omtc:bot-orchestration:end -->', ''))
+    await waitForFixture(async () => await readFile(soul, 'utf8') === expected, 'The watcher did not replace the missing end marker')
+    await rm(soul)
+    await waitForFixture(async () => (await readFile(soul, 'utf8').catch(() => '')).includes('托管正文'), 'The watcher did not recreate SOUL.md')
+  } finally {
+    await sync.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('v0.5.5 routing rejects managed markers and sanitizes stored inputs defensively', async () => {
+  const rule = structuredClone(defaultRoutingRules[0])
+  rule.taskName = '完整名称 <!-- omtc:bot-orchestration:end -->'
+  rule.fallbacks = [{ ...rule.primary, effort: 'high -->' }]
+  const { worker } = await createFixture()
+  try {
+    const config = await worker.request('dispatch.config.get')
+    await assert.rejects(worker.request('dispatch.config.save', { config: { ...config, routingRules: [rule] } }), /托管块标记/)
+    await assert.rejects(worker.request('routes.import', { json: [rule], persist: true }), /托管块标记/)
+    const matrix = compileRoutingMatrix([rule])
+    assert.match(matrix, /完整名称/)
+    assert.equal(/<!-- omtc:|-->/.test(matrix), false)
+    assert.equal(compileOrchestrationPrompt([], defaultStageFenceConfig).includes(RULE_MARKER), false)
+    assert.equal(normalizeInjections({ text: 'a'.repeat(16001) }, { text: 'b'.repeat(16001) }, undefined).botInjection.text.length, 16000)
+  } finally { await worker.deactivate() }
+})
+
+test('v0.5.5 MCP fails closed when the caller session database cannot be read', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'omtc-mcp-unavailable-'))
+  const storage = join(directory, 'storage.json')
+  const secret = 'Harness policy fixture'
+  try {
+    await writeFile(storage, JSON.stringify({ harnessInjection: { enabled: true, text: secret } }))
+    await writeFile(join(directory, 'orchestration.db'), 'invalid SQLite header')
+    const frames = [
+      { id: 1, method: 'initialize' }, { id: 2, method: 'tools/list' },
+      { id: 3, method: 'tools/call', params: { name: 'omtc_harness_instructions' } }
+    ].map(request => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n'
+    const mcp = spawnSync(process.execPath, [join(process.cwd(), 'mcp', 'omtc-orchestration.mjs')], {
+      cwd: directory, input: frames, encoding: 'utf8', windowsHide: true, timeout: 4000,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ORCA_USER_DATA_PATH: directory,
+        OMCZ_STORAGE_PATH: storage, OMCZ_CALLER_CWD: directory, OMCZ_CALLER_PPID: '0',
+        ORCA_AGENT_SESSION_ID: 'unverified-session', ORCA_TERMINAL_HANDLE: 'structworker_unverified', ORCA_BOT_TOOLS_TOKEN: '' }
+    })
+    assert.equal(mcp.status, 0, mcp.stderr)
+    assert.equal(mcp.stdout.includes(secret), false)
+    const [init, list, call] = mcp.stdout.trim().split('\n').map(line => JSON.parse(line))
+    assert.equal(init.result.instructions, '')
+    assert.deepEqual(list.result.tools, [])
+    assert.equal(call.error.code, -32602)
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test('v0.5.5 floating HTTP ignores an aborted RPC body and clears every SSE heartbeat', async () => {
+  const bridge = createPanelBridge({ panels: { handle() { throw new Error('No panel') }, post() {} } })
+  const logs: string[] = []
+  const server = createFloatingHttpServer({ ...bridge, getWindowState: initialFloatingState, log: message => logs.push(message) })
+  bridge.rpc.register('failing-probe', () => { throw new Error('fixture internal failure') })
+  const timers = new Map<number, { hasRef(): boolean }>()
+  const destroyed = new Set<number>()
+  const hook = createHook({
+    init(id, type, _trigger, resource) {
+      const timer = resource as ReturnType<typeof setInterval> & { _idleTimeout?: number }
+      if (type === 'Timeout' && timer._idleTimeout === 25_000) timers.set(id, timer)
+    },
+    destroy(id) { if (timers.has(id)) destroyed.add(id) }
+  })
+  try {
+    await server.start()
+    const cookie = await floatingCookie(server)
+    await within(new Promise<void>((resolve, reject) => {
+      const request = httpRequest(server.origin + '/api/rpc', {
+        method: 'POST', headers: { ...browserHeaders, Cookie: cookie, 'Content-Length': '300' }
+      })
+      request.on('error', () => {})
+      request.once('close', resolve)
+      request.write('{"name":', error => {
+        if (error) { reject(error); return }
+        setTimeout(() => request.destroy(), 35)
+      })
+    }), 1000, () => { throw new Error('Aborted HTTP request did not close') })
+    const response = await fetch(server.origin + '/api/rpc', {
+      method: 'POST', headers: { ...browserHeaders, Cookie: cookie }, body: '{"name":"failing-probe"}'
+    })
+    assert.equal(response.status, 500)
+    await response.text()
+    assert.equal(logs.length, 1)
+    assert.match(logs[0], /fixture internal failure/)
+    assert.equal(logs.filter(line => line.includes('Error: aborted')).length, 0)
+
+    hook.enable()
+    for (let index = 0; index < 2; index++) {
+      const stream = await readEventStream(server, cookie)
+      assert.match(await stream.next(), /event: ready/)
+    }
+    assert.equal(server.sseClientCount, 2)
+    assert.equal(timers.size, 2)
+    assert.ok([...timers.values()].every(timer => !timer.hasRef()))
+    server.closeAllSse()
+    assert.equal(server.sseClientCount, 0)
+    await waitForFixture(() => destroyed.size === 2, 'The SSE heartbeat handles were not cleared')
+  } finally {
+    hook.disable()
+    await server.close()
+  }
 })

@@ -595,7 +595,7 @@ function validHop(startedAt: number | undefined, endedAt: number, outputTokens: 
   if (duration >= minMs && duration <= MAX_TPS_DURATION_MS) return { startedAt, endedAt, outputTokens }
 }
 
-function summarizeTps(hops: TpsHop[], strippedToolDurationMs: number): TpsMetrics & { tpsHops: TpsHop[] } {
+function summarizeTps(hops: TpsHop[], strippedToolDurationMs: number): TpsMetrics & { tpsHops: TpsHop[]; tpsHopCount: number } {
   const tpsHops = hops.sort((left, right) => left.endedAt - right.endedAt).slice(-MAX_TPS_HOPS).map(hop => ({ ...hop }))
   const netLlmDurationMs = tpsHops.reduce((total, hop) => total + hop.endedAt - hop.startedAt, 0)
   const tpsOutputTokens = tpsHops.reduce((total, hop) => total + hop.outputTokens, 0)
@@ -1233,11 +1233,12 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       stripped = timing.stripped
       activeHopStartedAt = timing.activeAt
     }
+    const timing = summarizeTps(hops, stripped)
     return {
-      ...summarizeTps(hops, stripped),
+      ...timing,
       tpsPrecision: agent === 'antigravity' ? 'estimated' : 'measured',
       activeHopStartedAt,
-      activeHopIndex: activeHopStartedAt !== null ? hops.length + 1 : null
+      activeHopIndex: activeHopStartedAt !== null ? timing.tpsHopCount + 1 : null
     }
   }
 
@@ -1417,8 +1418,10 @@ function mergeCodexRollouts(rollouts: Measurement[]): Measurement {
     writeSample(merged, sample)
     merged.hasRecordedTokenUsage = true
   }
-  Object.assign(merged, summarizeTps(segments.flatMap(segment => segment.tpsHops ?? []),
-    segments.reduce((total, segment) => total + (segment.strippedToolDurationMs ?? 0), 0)))
+  const timing = summarizeTps(segments.flatMap(segment => segment.tpsHops ?? []),
+    segments.reduce((total, segment) => total + (segment.strippedToolDurationMs ?? 0), 0))
+  Object.assign(merged, timing)
+  merged.activeHopIndex = merged.activeHopStartedAt != null ? timing.tpsHopCount + 1 : null
   return merged
 }
 
@@ -1648,8 +1651,8 @@ export function assembleLedger(
       tpsPrecision: measurement ? (agent === 'antigravity' ? 'estimated' : 'measured') : undefined,
       activeHopStartedAt: measurement?.activeHopStartedAt ?? null,
       activeHopIndex: measurement?.activeHopIndex ?? null,
-      ...(measurement?.cwd && measurement.claudeMessageUsage
-        ? { claudeMessageUsage: { cwd: workspacePath(measurement.cwd), samples: measurement.claudeMessageUsage } }
+      ...(measurement?.claudeMessageUsage
+        ? { claudeMessageUsage: { cwd: measurement.cwd ? workspacePath(measurement.cwd) : '__missing_cwd__', samples: measurement.claudeMessageUsage } }
         : {}),
       refetchMultiplier,
       toolOutputBytes,

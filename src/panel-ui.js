@@ -1750,13 +1750,14 @@ function syncGuardTicker(rows) {
   guardTicker = setInterval(() => {
     for (const label of document.querySelectorAll('[data-guard-idle-label]')) {
       const row = waiting.get(label.dataset.guardIdleLabel)
-      if (row) label.parentElement.title = label.textContent = guardIdleCountdown(row)
+      if (row && label.parentElement) label.parentElement.title = label.textContent = guardIdleCountdown(row)
     }
     for (const metric of document.querySelectorAll('[data-guard-idle-elapsed]')) {
       const row = waiting.get(metric.dataset.guardIdleElapsed)
       if (row) metric.textContent = guardIdleMetric(row)
     }
   }, 1000)
+  guardTicker?.unref?.()
 }
 
 function getGuardStatusMeta(row) {

@@ -71,6 +71,14 @@ function rpcError(code: string) {
   return Object.assign(new Error(code), { code })
 }
 
+const disconnectCodes = new Set(['ECONNRESET', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE', 'ABORT_ERR'])
+
+function clientDisconnected(req: IncomingMessage, res: ServerResponse, error?: unknown): boolean {
+  const cause = error as NodeJS.ErrnoException | undefined
+  return req.aborted || (req.destroyed && !req.complete) || res.destroyed ||
+    cause?.message === 'aborted' || disconnectCodes.has(cause?.code ?? '')
+}
+
 export type FloatingBounds = { x: number; y: number; w: number; h: number }
 export type FloatingWindowPrefs = {
   topmost: boolean
@@ -262,7 +270,7 @@ export function createFloatingHttpServer(options: {
   const title = `omtc-floating-${instanceTag}`
   const token = Buffer.from(randomBytes(32).toString('hex'))
   const sessions = new Map<string, number>()
-  const clients = new Set<ServerResponse>()
+  const clients = new Map<ServerResponse, ReturnType<typeof setInterval>>()
   const sockets = new Set<import('node:net').Socket>()
   let origin = ''
   let host = ''
@@ -272,9 +280,25 @@ export function createFloatingHttpServer(options: {
   let unsubscribe: (() => void) | undefined
   let assetDir: string
 
+  function clearSse(res: ServerResponse): boolean {
+    const heartbeat = clients.get(res)
+    if (!heartbeat) return false
+    clearInterval(heartbeat)
+    clients.delete(res)
+    return true
+  }
+
+  function dropSse(res: ServerResponse): void {
+    const removed = clearSse(res)
+    res.destroy()
+    if (removed) broadcastWindowState()
+  }
+
   function writeEvent(res: ServerResponse, event: string, payload: unknown): void {
-    if (res.writableNeedDrain) res.destroy()
-    else res.write(`event: ${event}\ndata: ${JSON.stringify(payload ?? null)}\n\n`)
+    try {
+      if (res.destroyed || res.writableEnded || res.writableNeedDrain) dropSse(res)
+      else res.write(`event: ${event}\ndata: ${JSON.stringify(payload ?? null)}\n\n`)
+    } catch { dropSse(res) }
   }
 
   function windowState(): FloatingWindowSnapshot {
@@ -291,14 +315,17 @@ export function createFloatingHttpServer(options: {
       Connection: 'keep-alive', 'X-Accel-Buffering': 'no'
     })
     const heartbeat = setInterval(() => {
-      if ((sessions.get(sid) ?? 0) <= Date.now() || res.writableNeedDrain) res.destroy()
-      else res.write(': ping\n\n')
+      try {
+        if ((sessions.get(sid) ?? 0) <= Date.now() || res.destroyed || res.writableEnded || res.writableNeedDrain) dropSse(res)
+        else res.write(': ping\n\n')
+      } catch { dropSse(res) }
     }, 25_000)
+    heartbeat.unref?.()
+    clients.set(res, heartbeat)
     res.once('close', () => {
-      clearInterval(heartbeat)
-      if (clients.delete(res)) broadcastWindowState()
+      if (clearSse(res)) broadcastWindowState()
     })
-    clients.add(res)
+    res.once('error', () => dropSse(res))
     writeEvent(res, 'ready', {})
     broadcastWindowState()
   }
@@ -312,11 +339,17 @@ export function createFloatingHttpServer(options: {
     if (Number(req.headers['content-length']) > BODY_LIMIT) return tooLarge()
     const chunks: Buffer[] = []
     let length = 0
-    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-      length += chunk.length
-      if (length > BODY_LIMIT) return tooLarge()
-      chunks.push(chunk)
+    try {
+      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+        length += chunk.length
+        if (length > BODY_LIMIT) return tooLarge()
+        chunks.push(chunk)
+      }
+    } catch (error) {
+      if (clientDisconnected(req, res, error)) return
+      throw error
     }
+    if (clientDisconnected(req, res)) return
 
     let input: { name?: unknown; input?: unknown; timeoutMs?: unknown } | null
     try { input = JSON.parse(Buffer.concat(chunks, length).toString('utf8')) }
@@ -333,23 +366,35 @@ export function createFloatingHttpServer(options: {
     const deadline = setTimeout(() => controller.abort(rpcError('timeout')), timeoutMs)
     res.once('close', onClose)
     let onAbort: () => void = () => {}
+    let output: unknown
     try {
       signal.throwIfAborted()
       const aborted = new Promise<never>((_resolve, reject) => {
         onAbort = () => reject(signal.reason)
         signal.addEventListener('abort', onAbort, { once: true })
       })
-      const output = await Promise.race([options.rpc.invoke(input.name, input.input, signal), aborted])
-      if (!res.destroyed) sendJson(res, 200, { ok: true, output })
+      output = await Promise.race([options.rpc.invoke(input.name, input.input, signal), aborted])
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'action_failed'
+      if (clientDisconnected(req, res, error)) return
       const code = (error as { code?: unknown } | null)?.code
-      if (!res.destroyed) sendJson(res, 200, { ok: false, error: { message, code: typeof code === 'string' ? code : 'action_failed' } })
+      const message = error instanceof Error ? error.message : 'action_failed'
+      if (typeof code !== 'string') {
+        logHttpError(error)
+        sendJson(res, 500, { ok: false, error: { message, code: 'action_failed' } })
+      } else {
+        sendJson(res, 200, { ok: false, error: { message, code } })
+      }
+      return
     } finally {
       clearTimeout(deadline)
       res.removeListener('close', onClose)
       signal.removeEventListener('abort', onAbort)
     }
+    if (!clientDisconnected(req, res)) sendJson(res, 200, { ok: true, output })
+  }
+
+  function expireSessions(now: number): void {
+    for (const [sid, expires] of sessions) if (expires <= now) sessions.delete(sid)
   }
 
   async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -373,7 +418,7 @@ export function createFloatingHttpServer(options: {
       const candidate = Buffer.from(values[0] ?? '')
       if (query.size !== 1 || candidate.length !== token.length || !timingSafeEqual(candidate, token)) return forbidden()
       const now = Date.now()
-      for (const [sid, expires] of sessions) if (expires <= now) sessions.delete(sid)
+      expireSessions(now)
       const sid = randomBytes(24).toString('hex')
       sessions.set(sid, now + SESSION_SECONDS * 1000)
       res.writeHead(303, {
@@ -383,10 +428,8 @@ export function createFloatingHttpServer(options: {
       return
     }
     const sid = /(?:^|;\s*)omtc_sid=([a-f0-9]{48})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1]
-    if (!sid || (sessions.get(sid) ?? 0) <= Date.now()) {
-      if (sid) sessions.delete(sid)
-      return forbidden()
-    }
+    expireSessions(Date.now())
+    if (!sid || !sessions.has(sid)) return forbidden()
 
     if (req.method === 'POST' && target === '/api/rpc') return handleRpc(req, res)
     if (req.method !== 'GET') return forbidden()
@@ -409,10 +452,14 @@ export function createFloatingHttpServer(options: {
     }
   }
 
+  function logHttpError(error: unknown): void {
+    options.log?.(`omtc floating HTTP: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
+  }
+
   const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
     void serve(req, res).catch(error => {
-      options.log?.(`omtc floating HTTP: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
-      if (res.destroyed) return
+      if (clientDisconnected(req, res, error)) return
+      logHttpError(error)
       if (res.headersSent) res.destroy()
       else sendJson(res, 500, { error: 'internal_error' })
     })
@@ -424,9 +471,10 @@ export function createFloatingHttpServer(options: {
 
   function closeAllSse(): void {
     if (!clients.size) return
-    const open = [...clients]
-    clients.clear()
-    for (const res of open) res.end()
+    for (const res of clients.keys()) {
+      clearSse(res)
+      res.end()
+    }
     broadcastWindowState()
   }
 
@@ -445,7 +493,7 @@ export function createFloatingHttpServer(options: {
           origin = `http://${host}`
           unsubscribe = options.events.subscribe((event, payload) => {
             if (!/^[\w.-]+$/.test(event)) return
-            for (const res of clients) writeEvent(res, event, payload)
+            for (const res of clients.keys()) writeEvent(res, event, payload)
           })
           resolve()
         })

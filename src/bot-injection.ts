@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
 import { lstat, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { BotSyncStatus } from './protocol'
 
 const beginMarker = Buffer.from('<!-- omtc:bot-orchestration:begin -->')
@@ -9,12 +10,24 @@ const endMarker = Buffer.from('<!-- omtc:bot-orchestration:end -->')
 
 export function reconcileSoul(source: Buffer, text: string | null): Buffer {
   const start = source.indexOf(beginMarker)
-  const body = text === null ? null : Buffer.concat([beginMarker, Buffer.from('\n' + text + '\n'), endMarker])
+  const content = text === null ? null : Buffer.from('\n' + text + '\n')
+  const body = content && Buffer.concat([beginMarker, content, endMarker])
   if (start < 0) {
+    const end = source.indexOf(endMarker)
+    if (content && end >= content.length && source.subarray(end - content.length, end).equals(content)) {
+      return Buffer.concat([source.subarray(0, end - content.length), beginMarker, source.subarray(end - content.length)])
+    }
     return body ? Buffer.concat([source, body]) : source
   }
   const end = source.indexOf(endMarker, start + beginMarker.length)
-  if (end < 0) throw new Error('SOUL.md 的 omtc 托管块缺少结束标记')
+  if (end < 0) {
+    const first = start + beginMarker.length
+    if (content && source.subarray(first, first + content.length).equals(content)) {
+      const boundary = first + content.length
+      return Buffer.concat([source.subarray(0, boundary), endMarker, source.subarray(boundary)])
+    }
+    throw new Error('SOUL.md 的 omtc 托管块缺少结束标记')
+  }
   const before = source.subarray(0, start)
   const after = source.subarray(end + endMarker.length)
   return body ? Buffer.concat([before, body, after]) : Buffer.concat([before, after])
@@ -33,9 +46,18 @@ async function updateSoul(path: string, text: string | null): Promise<void> {
   const temporary = join(dirname(path), '.omtc-soul-' + randomUUID() + '.tmp')
   try {
     await writeFile(temporary, next, { flag: 'wx', mode: metadata?.mode ?? 0o600 })
-    const current = await readFile(path).catch(error => { if (!missing(error)) throw error })
-    if (metadata ? !current?.equals(original) : current !== undefined) throw new Error('SOUL.md 在同步时发生变更')
-    await rename(temporary, path)
+    for (let attempt = 0; ; attempt++) {
+      const current = await readFile(path).catch(error => { if (!missing(error)) throw error })
+      if (metadata ? !current?.equals(original) : current !== undefined) throw new Error('SOUL.md 在同步时发生变更')
+      try {
+        await rename(temporary, path)
+        return
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (process.platform !== 'win32' || attempt >= 3 || (code !== 'EBUSY' && code !== 'EPERM')) throw error
+        await delay(40 * 2 ** attempt)
+      }
+    }
   } finally {
     await unlink(temporary).catch(error => { if (!missing(error)) throw error })
   }
@@ -106,7 +128,7 @@ export function createBotSync(root: string, getText: () => string | null, publis
         if (stopped) break
         if (!dir.isDirectory()) continue
         const bot = join(root, dir.name)
-        try { observe(bot, (_event, name) => !name || name === 'bot.json') } catch (error) { if (!missing(error)) report(error) }
+        try { observe(bot, (_event, name) => !name || name === 'bot.json' || name === 'SOUL.md') } catch (error) { if (!missing(error)) report(error) }
         try {
           if (!(await lstat(join(bot, 'bot.json'))).isFile()) continue
         } catch (error) {

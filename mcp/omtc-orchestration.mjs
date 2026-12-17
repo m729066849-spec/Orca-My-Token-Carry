@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, watchFile, unwatchFile } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, watchFile, unwatchFile } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { normalizeInjections, normalizePrompts } from '../src/orchestration.mjs'
 
@@ -39,10 +39,16 @@ function readDatabase(dataDir, filename, read) {
 }
 
 function isBotHome(cwd) {
-  for (let folder = resolve(cwd); ; folder = dirname(folder)) {
-    if (existsSync(join(folder, 'bot.json'))) return true
-    if (dirname(folder) === folder) return false
+  const original = resolve(cwd)
+  let real = original
+  try { real = realpathSync.native(original) } catch {}
+  for (const path of new Set([real, original])) {
+    for (let folder = path; ; folder = dirname(folder)) {
+      if (existsSync(join(folder, 'bot.json'))) return true
+      if (dirname(folder) === folder) break
+    }
   }
+  return false
 }
 
 function sessionForPid(dataDir, ppid) {
@@ -107,7 +113,7 @@ function lookupCallerKind(dataDir, sessionId, terminalHandle) {
       `).get(terminalHandle, terminalHandle)
       if (resource) return dispatchKind(resource)
     }
-    return undefined
+    return null
   })
 }
 
@@ -122,6 +128,7 @@ function resolveCaller(opts) {
   const sessionId = envSessionId || sessionForPid(dataDir, Number(env.OMCZ_CALLER_PPID || process.ppid))
   const kind = lookupCallerKind(dataDir, sessionId, terminalHandle)
   if (kind) return { kind, source: 'orchestration_db' }
+  if (kind === undefined && envSessionId) return { kind: 'restricted', source: 'orchestration_db_unavailable' }
   if (sessionId) return { kind: 'harness', source: envSessionId ? 'session_env' : 'parent_pid' }
   return { kind: 'unknown' }
 }
@@ -134,8 +141,10 @@ function classifyCaller(opts) {
 const toolNames = ['omtc_harness_instructions', 'omtc_worker_fence']
 
 function visiblePolicy() {
+  const { kind } = classifyCaller()
+  if (kind === 'bot' || kind === 'restricted') return { enabled: false, text: '' }
   const policy = readPolicy()
-  return { enabled: policy.enabled && classifyCaller().kind !== 'bot', text: policy.text }
+  return policy
 }
 
 function listTools(policy) {

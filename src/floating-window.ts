@@ -124,8 +124,9 @@ export function normalizeBounds(raw: unknown, heightVersion = 0, resizedByUser =
   if (!raw || typeof raw !== 'object') return null
   const { x, y, w, h } = raw as FloatingBounds
   if (![x, y, w, h].every(value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647)) return null
-  const height = heightVersion < 2 && !resizedByUser && h <= 640 ? 780 : h
-  return w >= 120 && h >= 1 ? { x, y, w: 440, h: height } : null
+  if (w < 120 || h < 1) return null
+  const upgraded = heightVersion < 3 && !resizedByUser && h <= 780 ? 820 : h
+  return { x, y, w: 480, h: Math.max(520, upgraded) }
 }
 
 export function floatingPrefs(raw: unknown): FloatingWindowPrefs {
@@ -133,7 +134,7 @@ export function floatingPrefs(raw: unknown): FloatingWindowPrefs {
   return {
     topmost: value.topmost !== false,
     compactBounds: normalizeBounds(value.compactBounds, value.heightVersion, value.resizedByUser),
-    heightVersion: Math.max(2, Number.isSafeInteger(value.heightVersion) ? value.heightVersion! : 2),
+    heightVersion: Math.max(3, Number.isSafeInteger(value.heightVersion) ? value.heightVersion! : 3),
     ...(value.resizedByUser === true ? { resizedByUser: true } : {}),
     ...(value.positionedByUser === true ? { positionedByUser: true } : {})
   }
@@ -185,13 +186,11 @@ export function resolvePanelAssetDir(
 const SHIM = `(() => {
   const source = new EventSource('/api/events')
   const listeners = new Map()
-  const scheme = window.matchMedia('(prefers-color-scheme: light)')
   function applyScheme() {
-    document.documentElement.classList.toggle('light', scheme.matches)
-    document.documentElement.classList.toggle('dark', !scheme.matches)
+    document.documentElement.classList.remove('light')
+    document.documentElement.classList.add('dark')
   }
   applyScheme()
-  scheme.addEventListener('change', applyScheme)
 
   window.__OMTC_FLOATING__ = true;
   window.orca = {
@@ -232,12 +231,10 @@ const SHIM = `(() => {
       }
     },
     on(name, handler) {
-      const notify = () => handler({ colorScheme: scheme.matches ? 'light' : 'dark' })
       if (name === 'theme') {
-        scheme.addEventListener('change', notify)
-        notify()
+        handler({ colorScheme: 'dark' })
       }
-      return { dispose() { scheme.removeEventListener('change', notify) } }
+      return { dispose() {} }
     }
   }
 })()`
@@ -399,7 +396,7 @@ export function createFloatingHttpServer(options: {
       case '/': {
         const html = await readFile(join(assetDir, 'panel.html'), 'utf8')
         sendText(res, 'text/html', html
-          .replace('<html lang="zh-CN">', `<html lang="zh-CN" class="${options.themeClass ?? 'dark'}">`)
+          .replace('<html lang="zh-CN">', '<html lang="zh-CN" class="dark">')
           .replace('<title>omtc</title>', `<title>${title}</title>`)
           .replace('</head>', '<script src="/shim.js"></script>\n  </head>'))
         return
@@ -616,9 +613,9 @@ public static class OmtcWindow {
   }
 
   public static RECT CalculatePlacement(RECT work, RECT anchor, uint dpi, bool saved, int x, int y, int heightDip, bool resized) {
-    int width = Scale(440, dpi);
+    int width = Scale(480, dpi);
     int available = Math.Max(1, work.Bottom - work.Top - (resized ? 0 : Scale(24, dpi)));
-    int height = Math.Min(available, Scale(Math.Max(500, Math.Min(100000, heightDip)), dpi));
+    int height = Math.Min(available, Scale(Math.Max(520, Math.Min(100000, heightDip)), dpi));
     if (!saved) { x = anchor.Right - width; y = anchor.Top - height - Scale(4, dpi); }
     x = Math.Max(work.Left, Math.Min(work.Right - width, x));
     y = Math.Max(work.Top, Math.Min(work.Bottom - height, y));
@@ -630,9 +627,9 @@ public static class OmtcWindow {
   }
 
   public static RECT CalculateVerticalResize(RECT work, RECT start, uint dpi, int delta, bool fromTop) {
-    int minimum = Math.Min(Scale(500, dpi), work.Bottom - work.Top);
-    start.Left = Math.Max(work.Left, Math.Min(work.Right - Scale(440, dpi), start.Left));
-    start.Right = start.Left + Scale(440, dpi);
+    int minimum = Math.Min(Scale(520, dpi), work.Bottom - work.Top);
+    start.Left = Math.Max(work.Left, Math.Min(work.Right - Scale(480, dpi), start.Left));
+    start.Right = start.Left + Scale(480, dpi);
     if (fromTop) {
       start.Bottom = Math.Max(work.Top + minimum, Math.Min(work.Bottom, start.Bottom));
       start.Top = Math.Max(work.Top, Math.Min(start.Bottom - minimum, start.Top + delta));
@@ -845,6 +842,9 @@ public sealed class OmtcHostWindow : IDisposable {
   [DllImport("gdi32.dll")] static extern IntPtr CreatePen(int style, int width, uint color);
   [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr handle);
   [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr handle);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateRoundRectRgn(int left, int top, int right, int bottom, int ellipseWidth, int ellipseHeight);
+  [DllImport("gdi32.dll")] static extern bool FillRgn(IntPtr dc, IntPtr region, IntPtr brush);
+  [DllImport("gdi32.dll")] static extern bool FrameRgn(IntPtr dc, IntPtr region, IntPtr brush, int width, int height);
   [DllImport("gdi32.dll")] static extern bool Polyline(IntPtr dc, OmtcWindow.POINT[] points, int count);
   [DllImport("gdi32.dll")] static extern int SetBkMode(IntPtr dc, int mode);
   [DllImport("gdi32.dll")] static extern uint SetTextColor(IntPtr dc, uint color);
@@ -1047,7 +1047,7 @@ public sealed class OmtcHostWindow : IDisposable {
     if (message == 0x000F) {
       PaintInfo paint;
       IntPtr dc = BeginPaint(hwnd, out paint);
-      try { Fill(dc, paint.Paint, 0x202229); }
+      try { Fill(dc, paint.Paint, 0x0a0a0a); }
       finally { EndPaint(hwnd, ref paint); }
       return IntPtr.Zero;
     }
@@ -1110,9 +1110,9 @@ public sealed class OmtcHostWindow : IDisposable {
       case WM_GETMINMAXINFO:
         var limits = (MinMaxInfo)Marshal.PtrToStructure(lparam, typeof(MinMaxInfo));
         var work = OmtcWindow.WorkArea(hwnd);
-        limits.MinTrackSize.X = limits.MaxTrackSize.X = Px(440);
+        limits.MinTrackSize.X = limits.MaxTrackSize.X = Px(480);
         limits.MaxTrackSize.Y = work.Bottom - work.Top;
-        limits.MinTrackSize.Y = Math.Min(Px(500), limits.MaxTrackSize.Y);
+        limits.MinTrackSize.Y = Math.Min(Px(520), limits.MaxTrackSize.Y);
         Marshal.StructureToPtr(limits, lparam, false);
         return IntPtr.Zero;
       case WM_DPICHANGED:
@@ -1181,12 +1181,31 @@ public sealed class OmtcHostWindow : IDisposable {
   }
   static void Fill(IntPtr dc, OmtcWindow.RECT rect, uint color) {
     IntPtr brush = CreateSolidBrush(Color(color));
+    if (brush == IntPtr.Zero) return;
     try { FillRect(dc, ref rect, brush); } finally { DeleteObject(brush); }
   }
-  void Text(IntPtr dc, OmtcWindow.RECT rect, string value, int size, uint color) {
+  void FillRoundedBox(IntPtr dc, OmtcWindow.RECT rect, int radiusDip, uint fillColor, uint borderColor) {
+    int diameter = Math.Max(2, Px(radiusDip * 2));
+    IntPtr region = CreateRoundRectRgn(rect.Left, rect.Top, rect.Right, rect.Bottom, diameter, diameter);
+    IntPtr fillBrush = CreateSolidBrush(Color(fillColor));
+    IntPtr borderBrush = CreateSolidBrush(Color(borderColor));
+    try {
+      if (region != IntPtr.Zero && fillBrush != IntPtr.Zero) FillRgn(dc, region, fillBrush);
+      if (region != IntPtr.Zero && borderBrush != IntPtr.Zero) {
+        int stroke = Math.Max(1, Px(1));
+        FrameRgn(dc, region, borderBrush, stroke, stroke);
+      }
+    } finally {
+      if (borderBrush != IntPtr.Zero) DeleteObject(borderBrush);
+      if (fillBrush != IntPtr.Zero) DeleteObject(fillBrush);
+      if (region != IntPtr.Zero) DeleteObject(region);
+    }
+  }
+  void Text(IntPtr dc, OmtcWindow.RECT rect, string value, int size, uint color, uint flags = 0x824) {
     var font = CreateFont(-Px(size), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI");
+    if (font == IntPtr.Zero) return;
     var old = SelectObject(dc, font);
-    try { SetTextColor(dc, Color(color)); DrawText(dc, value, value.Length, ref rect, 0x824); }
+    try { SetTextColor(dc, Color(color)); DrawText(dc, value, value.Length, ref rect, flags); }
     finally { SelectObject(dc, old); DeleteObject(font); }
   }
   void Stroke(IntPtr dc, int x, int y, params int[] coordinates) {
@@ -1200,25 +1219,41 @@ public sealed class OmtcHostWindow : IDisposable {
     try {
       OmtcWindow.RECT area;
       OmtcWindow.GetClientRect(hwnd, out area);
-      Fill(dc, Box(0, 0, area.Right, Px(36)), 0x202229);
-      Fill(dc, Box(0, Px(35), area.Right, Px(1)), 0x333640);
+      Fill(dc, Box(0, 0, area.Right, Px(36)), 0x101010);
+      Fill(dc, Box(0, Px(35), area.Right, Px(1)), 0x212121);
       SetBkMode(dc, 1);
-      Text(dc, Box(Px(11), 0, Px(70), Px(36)), "\u26a1 omtc", 14, 0xf3f4f7);
-      Fill(dc, Box(Px(73), Px(9), Px(55), Px(18)), 0x343846);
-      Text(dc, Box(Px(79), 0, Px(49), Px(36)), version, 11, 0xc4cce0);
+      var brandPen = CreatePen(0, Math.Max(1, Px(1)), Color(0xf0f0f0u));
+      if (brandPen != IntPtr.Zero) {
+        var oldBrand = SelectObject(dc, brandPen);
+        try {
+          int bx = Px(12), by = Px(10);
+          Stroke(dc, bx, by, 1,3, 15,3, 15,13, 1,13, 1,3);
+          Stroke(dc, bx, by, 4,6, 6,8, 4,10);
+          Stroke(dc, bx, by, 8,10, 11,10);
+        } finally { SelectObject(dc, oldBrand); DeleteObject(brandPen); }
+      }
+      Text(dc, Box(Px(31), 0, Px(38), Px(36)), "omtc", 14, 0xf0f0f0);
+      var badge = Box(Px(68), Px(9), Px(52), Px(18));
+      FillRoundedBox(dc, badge, 6, 0x262626u, 0x212121u);
+      Text(dc, badge, version, 11, 0xacacac, 0x825);
       for (int button = 0; button < 4; button++) {
         int left = area.Right - (4 - button) * Px(36), x = left + Px(10), y = Px(10);
-        if (button == hover || button == pressed || (button == 1 && topmost))
-          Fill(dc, Box(left, 0, Px(36), Px(35)), button == 3 ? (pressed == button ? 0x9f343eu : 0xb83b48u) :
-            pressed == button ? 0x525a70u : button == 1 && topmost ? (hover == button ? 0x344d6au : 0x2b405au) : 0x383c48u);
-        var pen = CreatePen(0, Math.Max(1, Px(1)), Color(button == 1 && topmost ? 0x8dccffu : 0xe6e8efu));
-        var old = SelectObject(dc, pen);
-        try {
-          if (button == 0) { Stroke(dc, x, y, 13,6, 11,3, 7,2, 3,4, 2,8, 4,12, 8,14, 12,12, 14,9); Stroke(dc, x, y, 14,2, 14,7, 9,7); }
-          if (button == 1) { Stroke(dc, x, y, 4,3, 12,3, 10,5, 10,8, 13,10, 3,10, 6,8, 6,5, 4,3); Stroke(dc, x, y, 8,10, 8,15); }
-          if (button == 2) Stroke(dc, x, y, 2,11, 15,11);
-          if (button == 3) { Stroke(dc, x, y, 3,3, 13,13); Stroke(dc, x, y, 13,3, 3,13); }
-        } finally { SelectObject(dc, old); DeleteObject(pen); }
+        bool active = button == hover || button == pressed || (button == 1 && topmost);
+        if (active) {
+          uint bg = pressed == button ? (button == 3 ? 0x404040u : 0x2c2c2cu) :
+            (button == 1 && topmost ? (hover == button ? 0x303030u : 0x262626u) : 0x212121u);
+          Fill(dc, Box(left, 0, Px(36), Px(35)), bg);
+        }
+        var pen = CreatePen(0, Math.Max(1, Px(1)), Color(active ? 0xffffffu : 0xacacacu));
+        if (pen != IntPtr.Zero) {
+          var old = SelectObject(dc, pen);
+          try {
+            if (button == 0) { Stroke(dc, x, y, 13,6, 11,3, 7,2, 3,4, 2,8, 4,12, 8,14, 12,12, 14,9); Stroke(dc, x, y, 14,2, 14,7, 9,7); }
+            if (button == 1) { Stroke(dc, x, y, 4,3, 12,3, 10,5, 10,8, 13,10, 3,10, 6,8, 6,5, 4,3); Stroke(dc, x, y, 8,10, 8,15); }
+            if (button == 2) Stroke(dc, x, y, 2,11, 15,11);
+            if (button == 3) { Stroke(dc, x, y, 3,3, 13,13); Stroke(dc, x, y, 13,3, 3,13); }
+          } finally { SelectObject(dc, old); DeleteObject(pen); }
+        }
       }
     } finally { EndPaint(hwnd, ref paint); }
   }
@@ -1299,7 +1334,7 @@ function Save-Bounds {
   $rect = New-Object OmtcWindow+RECT
   if ([OmtcWindow]::GetWindowRect($window, [ref]$rect)) {
     $dpi = [OmtcWindow]::GetDpiForWindow($window)
-    $script:prefs.compactBounds = @{ x = $rect.Left; y = $rect.Top; w = 440; h = [OmtcWindow]::ToDip(($rect.Bottom - $rect.Top), $dpi) }
+    $script:prefs.compactBounds = @{ x = $rect.Left; y = $rect.Top; w = 480; h = [OmtcWindow]::ToDip(($rect.Bottom - $rect.Top), $dpi) }
   }
 }
 
@@ -1307,7 +1342,7 @@ function Get-Bounds {
   $saved = $script:prefs.compactBounds
   $positioned = [bool]($saved -and $script:prefs.positionedByUser)
   $resized = [bool]$script:prefs.resizedByUser
-  $height = if ($saved -and ($resized -or $positioned)) { [int]$saved.h } else { 780 }
+  $height = if ($saved -and ($resized -or $positioned)) { [int]$saved.h } else { 820 }
   $script:anchorWindow = [OmtcWindow]::OrcaWindow()
   $rect = [OmtcWindow]::Placement($script:anchorWindow, $positioned, $(if ($positioned) { $saved.x } else { 0 }), $(if ($positioned) { $saved.y } else { 0 }), $height, $resized)
   if (-not $positioned) {

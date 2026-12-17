@@ -1,5 +1,5 @@
 // Isolated, in-memory HTTP fixture for reproducible floating-card UI checks.
-// Run: node test/guard-ui-server.mjs; open the printed loopback URL at 440x780.
+// Run: node test/guard-ui-server.mjs; open the printed loopback URL at 480x820.
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { DEFAULT_COMPACT_RULES_BY_AGENT } from '../src/compact-rules.ts'
@@ -57,10 +57,16 @@ function request(name, input) {
   }
   if (name === 'guard.setEnabled') { config.autoCompactEnabled = input.enabled; return { autoCompactEnabled: input.enabled } }
   if (name === 'guard.preferences.patch') { config.guardShowWaiting = input.guardShowWaiting; return { guardShowWaiting: config.guardShowWaiting } }
-  if (name === 'dispatch.config.save') { config.compactCommand = input.config.compactCommand; return config }
+  if (name === 'dispatch.config.save') {
+    if (input?.config?.compactCommand !== undefined) config.compactCommand = input.config.compactCommand
+    if (input?.config?.agentRoutesIngestMode !== undefined) config.agentRoutesIngestMode = input.config.agentRoutesIngestMode
+    if (Array.isArray(input?.config?.routingRules)) config.routingRules = structuredClone(input.config.routingRules)
+    emit('dispatch.config.changed', config)
+    return config
+  }
   return { ok: true }
 }
-const shim = ` const events = new EventSource('/events'); const handlers = new Map(); window.orca = {plugin:{async request(name,input){const r=await fetch('/rpc',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name,input})});const v=await r.json();if(v.error)throw Object.assign(new Error(v.error.message),{code:v.error.code});return v.output},on(name,fn){if(!handlers.has(name)){handlers.set(name,new Set());events.addEventListener(name,e=>{for(const h of handlers.get(name))h(JSON.parse(e.data))})}handlers.get(name).add(fn);return{dispose(){handlers.get(name).delete(fn)}}}},on(){}}; window.guardFixture = {async calls(){return (await fetch('/calls')).json()}, emitStorm(){return fetch('/storm',{method:'POST'})}};`
+const shim = `if (document.documentElement && document.documentElement.classList) { document.documentElement.classList.add('dark'); document.documentElement.classList.remove('light'); }\nconst events = new EventSource('/events'); const handlers = new Map(); window.orca = {plugin:{async request(name,input){const r=await fetch('/rpc',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name,input})});const v=await r.json();if(v.error)throw Object.assign(new Error(v.error.message),{code:v.error.code});return v.output},on(name,fn){if(!handlers.has(name)){handlers.set(name,new Set());events.addEventListener(name,e=>{for(const h of handlers.get(name))h(JSON.parse(e.data))})}handlers.get(name).add(fn);return{dispose(){handlers.get(name).delete(fn)}}}},on(){}}; window.guardFixture = {async calls(){return (await fetch('/calls')).json()}, emitStorm(){return fetch('/storm',{method:'POST'})}};`
 const server = createServer(async (req, res) => {
   try {
     const path = new URL(req.url, 'http://localhost').pathname

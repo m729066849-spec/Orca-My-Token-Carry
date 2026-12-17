@@ -54,13 +54,13 @@ export const occupancyCategories = [
 export type OccupancyCategory = typeof occupancyCategories[number]
 
 export const occupancyMeta: Record<OccupancyCategory, { icon: string; label: string; short: string; color: string }> = {
-  file_read: { icon: '📄', label: '代码与文件读取', short: '文件读取', color: '#3b82f6' },
-  search_grep: { icon: '🔎', label: '搜索与目录扫描', short: '搜索扫描', color: '#06b6d4' },
-  shell_logs: { icon: '💻', label: '终端命令与运行日志', short: '终端日志', color: '#f59e0b' },
-  large_payload: { icon: '🌐', label: '抓包/JSON/网页大载荷', short: '大载荷', color: '#f43f5e' },
-  code_edit: { icon: '✏️', label: '代码修改与补丁', short: '代码修改', color: '#10b981' },
-  reasoning_reply: { icon: '🧠', label: '模型思考与回复正文', short: '思考回复', color: '#8b5cf6' },
-  prompt_system: { icon: '⚙️', label: '系统基座与用户输入', short: '系统输入', color: '#64748b' }
+  file_read: { icon: 'file-text', label: '代码与文件读取', short: '文件读取', color: '#54a2ff' },
+  search_grep: { icon: 'search', label: '搜索与目录扫描', short: '搜索扫描', color: '#00d3bd' },
+  shell_logs: { icon: 'terminal', label: '终端命令与运行日志', short: '终端日志', color: '#fcbb00' },
+  large_payload: { icon: 'alert-octagon', label: '抓包/JSON/网页大载荷', short: '大载荷', color: '#ff6568' },
+  code_edit: { icon: 'code', label: '代码修改与补丁', short: '代码修改', color: '#00d294' },
+  reasoning_reply: { icon: 'sparkles', label: '模型思考与回复正文', short: '思考回复', color: '#a685ff' },
+  prompt_system: { icon: 'sliders', label: '系统基座与用户输入', short: '系统输入', color: '#737373' }
 }
 
 export const taskCategories = [
@@ -79,16 +79,16 @@ export const taskCategories = [
 export type TaskCategory = typeof taskCategories[number]
 
 export const taskCategoryMeta: Record<TaskCategory, { icon: string; label: string }> = {
-  code_research: { icon: '🔍', label: '代码检索与架构调研' },
-  bug_log_diag: { icon: '🐛', label: '线上排障与日志诊断' },
-  frontend_ui: { icon: '🎨', label: '前端界面与交互开发' },
-  backend_api: { icon: '⚙️', label: '后端接口与核心业务' },
-  database_sql: { icon: '🗄️', label: '数据库与迁移脚本' },
-  protocol_crawl: { icon: '🕸️', label: '协议对接与逆向采集' },
-  devops_deploy: { icon: '🚀', label: '部署运维与容器发版' },
-  testing_bench: { icon: '🧪', label: '测试验证与压测基准' },
-  plugin_infra: { icon: '🔌', label: '插件工具与工程基建' },
-  planning_coord: { icon: '🧭', label: '需求拆解与编排调度' }
+  code_research: { icon: 'search', label: '代码检索与架构调研' },
+  bug_log_diag: { icon: 'bug', label: '线上排障与日志诊断' },
+  frontend_ui: { icon: 'palette', label: '前端界面与交互开发' },
+  backend_api: { icon: 'cpu', label: '后端接口与核心业务' },
+  database_sql: { icon: 'database', label: '数据库与迁移脚本' },
+  protocol_crawl: { icon: 'network', label: '协议对接与逆向采集' },
+  devops_deploy: { icon: 'rocket', label: '部署运维与容器发版' },
+  testing_bench: { icon: 'flask', label: '测试验证与压测基准' },
+  plugin_infra: { icon: 'plug', label: '插件工具与工程基建' },
+  planning_coord: { icon: 'compass', label: '需求拆解与编排调度' }
 }
 
 export type OccupancyItem = {

@@ -1,3 +1,168 @@
+const ICONS = {
+  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  'file-text': '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+  terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+  'alert-octagon': '<path d="M12 16h.01"/><path d="M12 8v4"/><path d="M15.312 2a2 2 0 0 1 1.414.586l4.688 4.688A2 2 0 0 1 22 8.688v6.624a2 2 0 0 1-.586 1.414l-4.688 4.688a2 2 0 0 1-1.414.586H8.688a2 2 0 0 1-1.414-.586l-4.688-4.688A2 2 0 0 1 2 15.312V8.688a2 2 0 0 1 .586-1.414l4.688-4.688A2 2 0 0 1 8.688 2z"/>',
+  code: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
+  sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/>',
+  sliders: '<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+  bug: '<path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/>',
+  wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+  palette: '<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>',
+  settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  database: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
+  brain: '<path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/>',
+  eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
+  cpu: '<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>',
+  network: '<rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/>',
+  rocket: '<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>',
+  flask: '<path d="M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/>',
+  plug: '<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>',
+  compass: '<path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/><circle cx="12" cy="12" r="10"/>',
+  target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
+  bot: '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>',
+  shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+  route: '<circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/>',
+  layers: '<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>',
+  refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>',
+  save: '<path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  'alert-triangle': '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  'chevron-down': '<path d="m6 9 6 6 6-6"/>',
+  'chevron-up': '<path d="m18 15-6-6-6 6"/>',
+  'chevron-right': '<path d="m9 18 6-6-6-6"/>',
+  'arrow-up-right': '<path d="M7 7h10v10"/><path d="M7 17 17 7"/>',
+  'arrow-left': '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+  'arrow-right': '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+  zap: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
+  flame: '<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
+  gauge: '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
+  feather: '<path d="M12.67 19a2 2 0 0 0 1.416-.588l6.154-6.172a6 6 0 0 0-8.49-8.49L5.586 9.914A2 2 0 0 0 5 11.328V18a1 1 0 0 0 1 1z"/><path d="M16 8 2 22"/><path d="M17.5 15H9"/>',
+  'message-square': '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  keyboard: '<path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/>',
+  folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>'
+}
+
+const ROUTE_ICON_OPTIONS = [
+  ['search', '检索'],
+  ['bug', '排障'],
+  ['wrench', '脚本'],
+  ['palette', '前端'],
+  ['settings', '后端'],
+  ['database', '数据'],
+  ['brain', '架构'],
+  ['eye', '审校'],
+  ['flask', '测试'],
+  ['rocket', '发布'],
+  ['compass', '规划'],
+  ['target', '目标'],
+  ['cpu', '计算'],
+  ['network', '协议'],
+  ['plug', '插件'],
+  ['code', '代码'],
+  ['terminal', '终端'],
+  ['sparkles', '推理'],
+  ['sliders', '配置'],
+  ['route', '路由'],
+  ['layers', '分层'],
+  ['shield', '守卫'],
+  ['bot', '智能体']
+]
+
+const EMOJI_STRIP_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0E\uFE0F\u200D]/gu
+const LEGACY_EMOJI_MAP = {
+  '\u{1F50D}': 'search',
+  '\u{1F50E}': 'search',
+  '\u{1F4C4}': 'file-text',
+  '\u{1F4DD}': 'file-text',
+  '\u{1F4BB}': 'terminal',
+  '\u{1F5A5}': 'cpu',
+  '\u{1F310}': 'network',
+  '\u{1F578}': 'network',
+  '\u270F': 'code',
+  '\u{1F9E0}': 'brain',
+  '\u2699': 'settings',
+  '\u{1F41B}': 'bug',
+  '\u{1F6E0}': 'wrench',
+  '\u{1F527}': 'wrench',
+  '\u{1F3A8}': 'palette',
+  '\u{1F5C4}': 'database',
+  '\u{1F441}': 'eye',
+  '\u{1F680}': 'rocket',
+  '\u{1F9EA}': 'flask',
+  '\u{1F50C}': 'plug',
+  '\u{1F9ED}': 'compass',
+  '\u{1F3AF}': 'target',
+  '\u{1F3AE}': 'target',
+  '\u{1F916}': 'bot',
+  '\u{1F6E1}': 'shield',
+  '\u{1F512}': 'shield',
+  '\u26A1': 'zap',
+  '\u{1F525}': 'flame',
+  '\u2728': 'sparkles',
+  '\u{1F4CA}': 'layers',
+  '\u{1F9F1}': 'layers',
+  '\u{1F4AC}': 'message-square',
+  '\u2328': 'keyboard',
+  '\u{1F4C1}': 'folder',
+  '\u{1F5C2}': 'folder',
+  '\u{1F514}': 'bell',
+  '\u{1F4CB}': 'copy',
+  '\u{1F4BE}': 'save',
+  '\u{1F504}': 'refresh',
+  '\u{1F4E4}': 'upload',
+  '\u{1F4E5}': 'download',
+  '\u26A0': 'alert-triangle',
+  '\u2705': 'check'
+}
+
+function iconSvg(key, cls = '') {
+  const body = ICONS[key] || ICONS.route
+  const className = cls ? `ui-icon ${cls}` : 'ui-icon'
+  return `<svg class="${className}" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`
+}
+
+function stripEmojiText(text) {
+  return String(text ?? '')
+    .replace(EMOJI_STRIP_RE, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+function legacyIconKey(rawIcon, ruleId = '', taskName = '') {
+  const trimmed = String(rawIcon ?? '').trim()
+  if (trimmed && Object.hasOwn(ICONS, trimmed)) return trimmed
+  const cleaned = trimmed.replace(/[\uFE0E\uFE0F\u200D]/g, '')
+  if (cleaned && Object.hasOwn(LEGACY_EMOJI_MAP, cleaned)) return LEGACY_EMOJI_MAP[cleaned]
+  for (const ch of cleaned) {
+    if (Object.hasOwn(LEGACY_EMOJI_MAP, ch)) return LEGACY_EMOJI_MAP[ch]
+  }
+  const hint = `${ruleId} ${taskName}`.toLowerCase()
+  if (/(?:research|probe|search|探路|调研|检索)/.test(hint)) return 'search'
+  if (/(?:diag|bug|排障|日志)/.test(hint)) return 'bug'
+  if (/(?:script|chore|杂活|脚本)/.test(hint)) return 'wrench'
+  if (/(?:frontend|ui|前端|界面|交互)/.test(hint)) return 'palette'
+  if (/(?:backend|api|后端|业务|接口)/.test(hint)) return 'settings'
+  if (/(?:db|sql|database|protocol|协议|数据库)/.test(hint)) return 'database'
+  if (/(?:arch|deep|疑难|架构|攻坚)/.test(hint)) return 'brain'
+  if (/(?:review|multimodal|多模态|审校|视觉)/.test(hint)) return 'eye'
+  if (/(?:test|bench|测试|验证|压测)/.test(hint)) return 'flask'
+  if (/(?:deploy|devops|release|发布|上线|部署)/.test(hint)) return 'rocket'
+  if (/(?:plan|coord|需求|拆解|编排)/.test(hint)) return 'compass'
+  if (/(?:game|游戏|target|custom)/.test(hint)) return 'target'
+  if (/(?:plug|infra|插件)/.test(hint)) return 'plug'
+  if (/(?:bot)/.test(hint)) return 'bot'
+  if (/(?:shield|guard|守卫)/.test(hint)) return 'shield'
+  return 'route'
+}
+
 const DEPTH_META = {
   short_light: { label: '短平快 · ≤10轮/<40k', short: '短平快', tone: 'neutral' },
   medium_normal: { label: '常规会话 · 11-25轮/40k-100k', short: '常规会话', tone: 'info' },
@@ -18,39 +183,37 @@ const OCC_ORDER = [
 ]
 
 const OCC_META = {
-  file_read: { icon: '📄', label: '代码与文件读取', short: '文件读取', color: 'var(--occ-file_read)' },
-  search_grep: { icon: '🔎', label: '搜索与目录扫描', short: '搜索扫描', color: 'var(--occ-search_grep)' },
-  shell_logs: { icon: '💻', label: '终端命令与运行日志', short: '终端日志', color: 'var(--occ-shell_logs)' },
-  large_payload: { icon: '🌐', label: '抓包/JSON/网页大载荷', short: '大载荷', color: 'var(--occ-large_payload)' },
-  code_edit: { icon: '✏️', label: '代码修改与补丁', short: '代码修改', color: 'var(--occ-code_edit)' },
-  reasoning_reply: { icon: '🧠', label: '模型思考与回复正文', short: '思考回复', color: 'var(--occ-reasoning_reply)' },
-  prompt_system: { icon: '⚙️', label: '系统基座与用户输入', short: '系统输入', color: 'var(--occ-prompt_system)' }
+  file_read: { icon: 'file-text', label: '代码与文件读取', short: '文件读取', color: 'var(--occ-file_read)' },
+  search_grep: { icon: 'search', label: '搜索与目录扫描', short: '搜索扫描', color: 'var(--occ-search_grep)' },
+  shell_logs: { icon: 'terminal', label: '终端命令与运行日志', short: '终端日志', color: 'var(--occ-shell_logs)' },
+  large_payload: { icon: 'alert-octagon', label: '抓包/JSON/网页大载荷', short: '大载荷', color: 'var(--occ-large_payload)' },
+  code_edit: { icon: 'code', label: '代码修改与补丁', short: '代码修改', color: 'var(--occ-code_edit)' },
+  reasoning_reply: { icon: 'sparkles', label: '模型思考与回复正文', short: '思考回复', color: 'var(--occ-reasoning_reply)' },
+  prompt_system: { icon: 'sliders', label: '系统基座与用户输入', short: '系统输入', color: 'var(--occ-prompt_system)' }
 }
 
 const TASK_META = {
-  code_research: { icon: '🔍', label: '代码检索与架构调研' },
-  bug_log_diag: { icon: '🐛', label: '线上排障与日志诊断' },
-  frontend_ui: { icon: '🎨', label: '前端界面与交互开发' },
-  backend_api: { icon: '⚙️', label: '后端接口与核心业务' },
-  database_sql: { icon: '🗄️', label: '数据库与迁移脚本' },
-  protocol_crawl: { icon: '🕸️', label: '协议对接与逆向采集' },
-  devops_deploy: { icon: '🚀', label: '部署运维与容器发版' },
-  testing_bench: { icon: '🧪', label: '测试验证与压测基准' },
-  plugin_infra: { icon: '🔌', label: '插件工具与工程基建' },
-  planning_coord: { icon: '🧭', label: '需求拆解与编排调度' }
+  code_research: { icon: 'search', label: '代码检索与架构调研' },
+  bug_log_diag: { icon: 'bug', label: '线上排障与日志诊断' },
+  frontend_ui: { icon: 'palette', label: '前端界面与交互开发' },
+  backend_api: { icon: 'cpu', label: '后端接口与核心业务' },
+  database_sql: { icon: 'database', label: '数据库与迁移脚本' },
+  protocol_crawl: { icon: 'network', label: '协议对接与逆向采集' },
+  devops_deploy: { icon: 'rocket', label: '部署运维与容器发版' },
+  testing_bench: { icon: 'flask', label: '测试验证与压测基准' },
+  plugin_infra: { icon: 'plug', label: '插件工具与工程基建' },
+  planning_coord: { icon: 'compass', label: '需求拆解与编排调度' }
 }
 
-
-
 const DEFAULT_RULES = [
-  { id: 'code-research', icon: '🔍', taskName: '检索调研', taskDesc: '代码检索、架构探路与文件定位', primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }, fallbacks: [{ agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }], enabled: true },
-  { id: 'log-diag', icon: '🐛', taskName: '日志排障', taskDesc: '线上排障、日志分析与根因定位', primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }, fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }], enabled: true },
-  { id: 'script-chores', icon: '🛠️', taskName: '脚本杂活', taskDesc: '轻脚本处理、格式转换与批处理杂活', primary: { agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }, fallbacks: [{ agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }], enabled: true },
-  { id: 'frontend-ui', icon: '🎨', taskName: '前端交互', taskDesc: '前端界面、视觉精修与交互组件开发', primary: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }, fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }], enabled: true },
-  { id: 'backend-api', icon: '⚙️', taskName: '后端业务', taskDesc: '后端接口、核心业务与并发状态机', primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, fallbacks: [{ agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' }], enabled: true },
-  { id: 'protocol-db', icon: '🗄️', taskName: '协议与数据库', taskDesc: '协议对接、采集逆向与数据库迁移', primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, fallbacks: [{ agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' }], enabled: true },
-  { id: 'deep-arch', icon: '🧠', taskName: '疑难架构攻坚', taskDesc: '高难度缺陷攻坚与核心架构演进', primary: { agent: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' }, fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }], enabled: true },
-  { id: 'multimodal-review', icon: '👁️', taskName: '多模态与全局审校', taskDesc: '视觉审校、多模态核查与全局把关', primary: { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'high' }, fallbacks: [{ agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }], enabled: true }
+  { id: 'code-research', icon: 'search', taskName: '检索调研', taskDesc: '代码检索、架构探路与文件定位', primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }, fallbacks: [{ agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }], enabled: true },
+  { id: 'log-diag', icon: 'bug', taskName: '日志排障', taskDesc: '线上排障、日志分析与根因定位', primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }, fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }], enabled: true },
+  { id: 'script-chores', icon: 'wrench', taskName: '脚本杂活', taskDesc: '轻脚本处理、格式转换与批处理杂活', primary: { agent: 'codex', model: 'kk-gpt/hy4flash-free', effort: '' }, fallbacks: [{ agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' }], enabled: true },
+  { id: 'frontend-ui', icon: 'palette', taskName: '前端交互', taskDesc: '前端界面、视觉精修与交互组件开发', primary: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }, fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }], enabled: true },
+  { id: 'backend-api', icon: 'settings', taskName: '后端业务', taskDesc: '后端接口、核心业务与并发状态机', primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, fallbacks: [{ agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' }], enabled: true },
+  { id: 'protocol-db', icon: 'database', taskName: '协议与数据库', taskDesc: '协议对接、采集逆向与数据库迁移', primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, fallbacks: [{ agent: 'claude', model: 'kk-gpt/gpt-6.2-sol', effort: 'high' }], enabled: true },
+  { id: 'deep-arch', icon: 'brain', taskName: '疑难架构攻坚', taskDesc: '高难度缺陷攻坚与核心架构演进', primary: { agent: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh' }, fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' }], enabled: true },
+  { id: 'multimodal-review', icon: 'eye', taskName: '多模态与全局审校', taskDesc: '视觉审校、多模态核查与全局把关', primary: { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'high' }, fallbacks: [{ agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }], enabled: true }
 ]
 
 const state = {
@@ -61,6 +224,8 @@ const state = {
   config: createDefaultConfig(),
   draftConfig: createDefaultConfig(),
   routingDirty: false,
+  expandedRouteIds: new Set(),
+  knownRouteIds: new Set(),
   botSync: null,
   injectionEdits: { bot: { draft: null, pending: null, feedback: '' }, harness: { draft: null, pending: null, feedback: '' } },
   catalog: null,
@@ -135,10 +300,13 @@ function fmtClock(ts) {
 
 function showToast(msg, tone = 'ok') {
   const el = $('#toast')
-  el.textContent = msg
+  if (!el) return
+  const cleanMsg = stripEmojiText(msg)
+  const iconKey = tone === 'err' ? 'x' : tone === 'warn' ? 'alert-triangle' : tone === 'info' ? 'bell' : 'check'
+  el.innerHTML = `${iconSvg(iconKey)}<span>${esc(cleanMsg)}</span>`
   el.className = `toast ${tone}`
   clearTimeout(toastTimer)
-  const duration = String(msg ?? '').length > 28 ? 4200 : 3000
+  const duration = cleanMsg.length > 28 ? 4200 : 3000
   toastTimer = setTimeout(() => el.classList.add('hidden'), duration)
 }
 
@@ -236,11 +404,11 @@ function initFilterOptions() {
 
   const taskSel = $('#filter-task')
   taskSel.innerHTML = `<option value="">全部 10 类场景</option>` + Object.entries(TASK_META)
-    .map(([k, v]) => `<option value="${k}">${v.icon} ${esc(v.label)}</option>`).join('')
+    .map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join('')
 
   const occSel = $('#filter-occupancy')
   occSel.innerHTML = `<option value="">全部占用元凶</option>` + OCC_ORDER
-    .map(k => `<option value="${k}">${OCC_META[k].icon} ${esc(OCC_META[k].short)}</option>`).join('')
+    .map(k => `<option value="${k}">${esc(OCC_META[k].short)}</option>`).join('')
 }
 
 function renderSessionMorphBadges(row, opts = {}) {
@@ -252,24 +420,24 @@ function renderSessionMorphBadges(row, opts = {}) {
       : ''
     return `
       <span class="morph-badges">
-        <span class="pill pill-purple ${cls}" title="Bot 对话：${esc(row.botName)}">🤖 ${esc(row.botName)}</span>
+        <span class="pill pill-purple ${cls}" title="Bot 对话：${esc(row.botName)}">${iconSvg('bot')}<span>${esc(row.botName)}</span></span>
         ${archived}
       </span>
     `
   }
   if (row.liveKind === 'chat') {
-    return `<span class="morph-badges"><span class="pill pill-info ${cls}" title="结构化 Chat 对话">💬 Chat</span></span>`
+    return `<span class="morph-badges"><span class="pill pill-info ${cls}" title="结构化 Chat 对话">${iconSvg('message-square')}<span>Chat</span></span></span>`
   }
   if (row.liveKind === 'terminal') {
-    return `<span class="morph-badges"><span class="pill pill-neutral ${cls}" title="TUI 终端 CLI 会话">⌨️ CLI</span></span>`
+    return `<span class="morph-badges"><span class="pill pill-neutral ${cls}" title="TUI 终端 CLI 会话">${iconSvg('terminal')}<span>CLI</span></span></span>`
   }
-  return `<span class="morph-badges"><span class="pill pill-muted ${cls}" title="CLI 历史会话">⌨️ CLI</span></span>`
+  return `<span class="morph-badges"><span class="pill pill-muted ${cls}" title="CLI 历史会话">${iconSvg('keyboard')}<span>CLI</span></span></span>`
 }
 
 function getOpenSessionLabel(row) {
-  if (row?.botName && !row.botChatClosed) return '↗ 打开 Bot 对话'
-  if (!row?.botName && row?.liveKind === 'terminal' && row?.running && row?.terminalId) return '↗ 聚焦终端'
-  return '↗ 打开所属窗口'
+  if (row?.botName && !row.botChatClosed) return '打开 Bot 对话'
+  if (!row?.botName && row?.liveKind === 'terminal' && row?.running && row?.terminalId) return '聚焦终端'
+  return '打开所属窗口'
 }
 
 function canCompactSession(row) {
@@ -287,7 +455,8 @@ function getCompactActionMeta(row, opts = {}) {
   if (isEngineNative) {
     return {
       mode: 'direct',
-      label: '⚡ 引擎自动压缩（手动兜底）',
+      iconKey: 'zap',
+      label: '引擎自动压缩（手动兜底）',
       busyLabel: '提交中…',
       title: 'Codex 已同步 ~/.codex/config.toml 原生自动压缩；点击可手动兜底触发 /compact',
       btnClass: 'btn-accent-soft'
@@ -296,7 +465,8 @@ function getCompactActionMeta(row, opts = {}) {
   if (isAutoSupported) {
     return {
       mode: 'direct',
-      label: '🗜️ 立即压缩',
+      iconKey: 'layers',
+      label: '立即压缩',
       busyLabel: '提交中…',
       title: '运行中自动排队在本轮结束后压缩（CLI 终端 / Antigravity & Claude Chat），手动无视冷却锁',
       btnClass: 'btn-danger-soft'
@@ -305,7 +475,8 @@ function getCompactActionMeta(row, opts = {}) {
   const isManualCta = Boolean(opts.emphasizeManual || row.compactStatus === 'manual_required')
   return {
     mode: 'assist',
-    label: isManualCta ? '📋 复制 /compact 并打开窗口' : '📋 复制 /compact 并开窗',
+    iconKey: 'copy',
+    label: isManualCta ? '复制 /compact 并打开窗口' : '复制 /compact 并开窗',
     busyLabel: '处理中…',
     title: '当前未启用自动压缩通道（Codex 可开启 config.toml 同步），点击将复制 /compact 并打开所属窗口',
     btnClass: isManualCta ? 'btn-warn-cta' : 'btn-warn-soft'
@@ -318,7 +489,7 @@ function renderCompactBtnHtml(row, opts = {}) {
   const isSending = state.sendingCompactKey === row.key
   return `
     <button type="button" class="btn ${meta.btnClass} btn-xs" data-send-compact="${esc(row.key)}" title="${esc(meta.title)}" ${isSending ? 'disabled' : ''}>
-      ${isSending ? meta.busyLabel : meta.label}
+      ${isSending ? '' : iconSvg(meta.iconKey)}<span>${esc(isSending ? meta.busyLabel : meta.label)}</span>
     </button>
   `
 }
@@ -330,7 +501,7 @@ function renderSessionLinkHtml(key, title, opts = {}) {
   return `
     <button type="button" class="session-link ${smCls}" data-open-session="${esc(key)}" title="${esc(tip)}">
       <span class="session-link-text">${esc(label)}</span>
-      <span class="session-link-icon" aria-hidden="true">↗</span>
+      <span class="session-link-icon" aria-hidden="true">${iconSvg('arrow-up-right')}</span>
     </button>
   `
 }
@@ -338,12 +509,16 @@ function renderSessionLinkHtml(key, title, opts = {}) {
 function renderTabBadges() {
   const guardBadge = $('#guard-alert-count')
   const alerts = state.ledger?.summary?.overThresholdCount ?? 0
-  guardBadge.textContent = String(alerts)
-  guardBadge.classList.toggle('hidden', !alerts)
+  if (guardBadge) {
+    guardBadge.textContent = String(alerts)
+    guardBadge.classList.toggle('hidden', !alerts)
+  }
   const routingBadge = $('#routing-unmatched-tab-badge')
   const unmatched = countUnmatchedTargets(state.draftConfig?.routingRules || [])
-  routingBadge.textContent = String(unmatched)
-  routingBadge.classList.toggle('hidden', !unmatched)
+  if (routingBadge) {
+    routingBadge.textContent = String(unmatched)
+    routingBadge.classList.toggle('hidden', !unmatched)
+  }
 }
 
 function renderIngestModePref() {
@@ -357,6 +532,7 @@ function renderAgentRoutesBanner() {
   const banner = $('#agent-routes-banner')
   const meta = $('#agent-banner-meta')
   const pending = state.pendingAgentRoutes
+  if (!banner || !meta) return
   if (!pending || !pending.found) {
     banner.classList.add('hidden')
     return
@@ -365,7 +541,7 @@ function renderAgentRoutesBanner() {
   const matched = pending.matchedTargets ?? 0
   const unmatched = pending.unmatchedTargets ?? 0
   meta.textContent = unmatched > 0
-    ? `${ruleCount} 条规则 · 可自动匹配 ${matched} 项 · ⚠ ${unmatched} 项待补全`
+    ? `${ruleCount} 条规则 · 可自动匹配 ${matched} 项 · ${unmatched} 项待补全`
     : `${ruleCount} 条规则 · ${matched} 项全部匹配本机模型`
   banner.classList.remove('hidden')
 }
@@ -377,7 +553,7 @@ function renderOccBarHtml(items, small = false) {
   }
   const segs = active.map(i => {
     const meta = OCC_META[i.category]
-    return `<div class="occ-seg" style="width:${i.share}%;background:${meta.color}" title="${esc(meta.icon + ' ' + meta.label + ' · ' + i.share + '% (' + fmtTokens(i.tokens) + ')')}"></div>`
+    return `<div class="occ-seg" style="width:${i.share}%;background:${meta.color}" title="${esc(meta.label + ' · ' + i.share + '% (' + fmtTokens(i.tokens) + ')')}"></div>`
   }).join('')
   return `<div class="occ-bar ${small ? 'sm' : ''}">${segs}</div>`
 }
@@ -396,6 +572,7 @@ function getOverviewFocusSessions() {
 
 function renderOverview() {
   const el = $('#global-overview')
+  if (!el) return
   const s = state.ledger?.summary
   if (!s) {
     el.innerHTML = `<div class="muted-text">正在扫描本机 Claude / Codex / Antigravity 会话日志…</div>`
@@ -410,7 +587,7 @@ function renderOverview() {
       <button type="button" class="legend-item ${isSel ? 'active' : ''}" data-occ="${item.category}" title="${esc(meta.label)} · 约 ${fmtTokens(item.tokens)} tokens（点击筛选）">
         <span class="legend-left">
           <span class="legend-dot" style="background:${meta.color}"></span>
-          <span class="legend-name">${meta.icon} ${esc(meta.short)}</span>
+          <span class="legend-name">${esc(meta.short)}</span>
         </span>
         <span class="legend-pct">${item.share}%</span>
       </button>
@@ -422,7 +599,7 @@ function renderOverview() {
     ? `
       <div class="overview-top-list">
         <div class="overview-top-head">
-          <span>🔥 Top 高占 / 高重刷会话（点击直达）</span>
+          <span class="inline-icon-text">${iconSvg('flame')}<span>Top 高占 / 高重刷会话（点击直达）</span></span>
           <span class="mono">重刷 · 总量</span>
         </div>
         ${focusRows.map(row => {
@@ -437,7 +614,7 @@ function renderOverview() {
                 ${renderSessionLinkHtml(row.key, row.title, { sm: true, title: getOpenSessionLabel(row) })}
               </div>
               <div class="overview-top-metrics">
-                <span title="${esc(domMeta.label)}">${domMeta.icon}</span>
+                <span class="overview-dom-icon" title="${esc(domMeta.label)}">${iconSvg(domMeta.icon)}</span>
                 <span class="${row.refetchMultiplier >= 12 ? 'metric-v hot' : row.refetchMultiplier >= 6 ? 'metric-v warm' : ''}">${multText}</span>
                 <span>${fmtTokens(row.totalTokens)}</span>
               </div>
@@ -487,7 +664,7 @@ function renderSessionDrawer(row) {
         <div class="breakdown-top">
           <span class="breakdown-label">
             <span class="legend-dot" style="background:${meta.color}"></span>
-            <span>${meta.icon} ${esc(meta.short)}</span>
+            <span>${esc(meta.short)}</span>
           </span>
           <span class="mono">${item.share}%</span>
         </div>
@@ -510,7 +687,7 @@ function renderSessionDrawer(row) {
             <div class="consumer-left">
               <span class="consumer-rank">#${idx + 1}</span>
               <span class="legend-dot" style="background:${meta.color}"></span>
-              <span class="consumer-label" title="${esc(item.label)}">${meta.icon} ${esc(item.label)}</span>
+              <span class="consumer-label" title="${esc(item.label)}">${iconSvg(meta.icon)}<span>${esc(item.label)}</span></span>
             </div>
             <div class="consumer-right">
               <span>T${item.turn}</span>
@@ -528,7 +705,7 @@ function renderSessionDrawer(row) {
   const openLabel = getOpenSessionLabel(row)
   const quickOpenBtns = `
     <div class="drawer-quick-links">
-      <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${openLabel}</button>
+      <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${iconSvg('arrow-up-right')}<span>${esc(openLabel)}</span></button>
     </div>
   `
 
@@ -560,6 +737,7 @@ function renderSessionDrawer(row) {
 function renderSessions() {
   const list = $('#session-list')
   const pager = $('#pagination-bar')
+  if (!list || !pager) return
   if (!state.ledger) {
     list.innerHTML = `<div class="empty-state">正在加载会话剖析数据…</div>`
     pager.classList.add('hidden')
@@ -602,7 +780,7 @@ function renderSessions() {
             ${renderSessionMorphBadges(row)}
             <span class="pill pill-muted mono">${esc(row.agent)} · ${esc(modelShort)}</span>
             <span class="pill pill-muted" title="工作区">${esc(row.workspace)}</span>
-            <span class="pill pill-neutral">${task.icon} ${esc(task.label)}</span>
+            <span class="pill pill-neutral">${iconSvg(task.icon)}<span>${esc(task.label)}</span></span>
             <span class="pill pill-${depth.tone}" title="${esc(depth.label)}">${esc(depth.short)}</span>
           </div>
 
@@ -624,8 +802,8 @@ function renderSessions() {
           ${renderOccBarHtml(row.occupancyBreakdown, true)}
 
           <div class="dominant-hint">
-            <span class="dominant-hint-text">头号占用: <strong>${domMeta.icon} ${esc(domMeta.short)} ${domItem ? domItem.share + '%' : ''}</strong>${esc(topLabel)}</span>
-            <span>${expanded ? '收起 ▲' : '解剖 ▼'}</span>
+            <span class="dominant-hint-text">头号占用: <strong>${iconSvg(domMeta.icon)}<span>${esc(domMeta.short)} ${domItem ? domItem.share + '%' : ''}</span></strong>${esc(topLabel)}</span>
+            <span class="dominant-toggle-label">${expanded ? '收起' : '解剖'}${iconSvg(expanded ? 'chevron-up' : 'chevron-down')}</span>
           </div>
         </div>
         ${expanded ? renderSessionDrawer(row) : ''}
@@ -637,9 +815,9 @@ function renderSessions() {
   if (totalPages > 1) {
     pager.classList.remove('hidden')
     pager.innerHTML = `
-      <button type="button" class="btn btn-secondary btn-xs" id="btn-prev-page" ${state.ledger.page <= 0 ? 'disabled' : ''}>← 上一页</button>
+      <button type="button" class="btn btn-secondary btn-xs" id="btn-prev-page" ${state.ledger.page <= 0 ? 'disabled' : ''}>${iconSvg('arrow-left')}<span>上一页</span></button>
       <span class="muted-text mono">第 ${state.ledger.page + 1} / ${totalPages} 页 · 共 ${state.ledger.totalMatches} 条</span>
-      <button type="button" class="btn btn-secondary btn-xs" id="btn-next-page" ${state.ledger.page >= totalPages - 1 ? 'disabled' : ''}>下一页 →</button>
+      <button type="button" class="btn btn-secondary btn-xs" id="btn-next-page" ${state.ledger.page >= totalPages - 1 ? 'disabled' : ''}><span>下一页</span>${iconSvg('arrow-right')}</button>
     `
   } else {
     pager.classList.add('hidden')
@@ -669,10 +847,11 @@ function renderKernelStatus() {
   const btn = $('#btn-sync-kernel')
   const icon = $('#kernel-sync-icon')
   const btnText = $('#kernel-sync-btn-text')
+  if (!sourceBadge || !label || !meta || !btn || !icon || !btnText) return
 
   btn.classList.toggle('syncing', state.syncingKernel)
   btn.disabled = state.syncingKernel
-  icon.textContent = state.syncingKernel ? '🔄' : '⚡'
+  icon.innerHTML = iconSvg(state.syncingKernel ? 'refresh' : 'zap')
   btnText.textContent = state.syncingKernel ? '同步中…' : '同步内核模型'
 
   if (!state.catalog) {
@@ -709,10 +888,10 @@ function buildTargetSelectData(rawTarget) {
   const agentOptions = agentUnmatched
     ? [
         `<option value="" selected>未匹配客户端: ${esc(target.unmatchedAgent || '未指定')}（请手动选择）</option>`,
-        ...agents.map(a => `<option value="${esc(a.id)}">${esc(a.name)}${a.default ? ' ★' : ''}</option>`)
+        ...agents.map(a => `<option value="${esc(a.id)}">${esc(a.name)}${a.default ? ' (默认)' : ''}</option>`)
       ].join('')
     : [
-        ...agents.map(a => `<option value="${esc(a.id)}" ${a.id === target.agent ? 'selected' : ''}>${esc(a.name)}${a.default ? ' ★' : ''}</option>`),
+        ...agents.map(a => `<option value="${esc(a.id)}" ${a.id === target.agent ? 'selected' : ''}>${esc(a.name)}${a.default ? ' (默认)' : ''}</option>`),
         ...(!matchedAgent && target.agent ? [`<option value="${esc(target.agent)}" selected>${esc(target.agent)} (自定义)</option>`] : [])
       ].join('')
 
@@ -721,10 +900,10 @@ function buildTargetSelectData(rawTarget) {
   const modelOptions = modelUnmatched
     ? [
         `<option value="" selected>未匹配模型: ${esc(target.unmatchedModel || '空')}（请手动选择）</option>`,
-        ...models.map(m => `<option value="${esc(m.id)}">${esc(m.label)}${m.isDefault ? ' ★' : ''}</option>`)
+        ...models.map(m => `<option value="${esc(m.id)}">${esc(m.label)}${m.isDefault ? ' (默认)' : ''}</option>`)
       ].join('')
     : [
-        ...models.map(m => `<option value="${esc(m.id)}" ${m.id === target.model ? 'selected' : ''}>${esc(m.label)}${m.isDefault ? ' ★' : ''}</option>`),
+        ...models.map(m => `<option value="${esc(m.id)}" ${m.id === target.model ? 'selected' : ''}>${esc(m.label)}${m.isDefault ? ' (默认)' : ''}</option>`),
         ...(!matchedModel && target.model ? [`<option value="${esc(target.model)}" selected>${esc(target.model)}</option>`] : [])
       ].join('')
 
@@ -738,7 +917,7 @@ function buildTargetSelectData(rawTarget) {
 
   const effortDisabled = modelUnmatched || (efforts.length === 0 && !target.effort)
   const modelHintText = modelUnmatched
-    ? `⚠ 未匹配模型: ${target.unmatchedModel || '空'}（请手动选择）`
+    ? `未匹配模型: ${target.unmatchedModel || '空'}（请手动选择）`
     : (target.model || '未选择模型')
 
   return {
@@ -761,8 +940,8 @@ function renderTargetRowHtml(target, ruleIdx, slot, fallbackIdx = -1) {
     : `data-target-slot="primary"`
 
   const headerRight = isFallback
-    ? `<button type="button" class="rule-del-btn" data-del-fallback="${ruleIdx}:${fallbackIdx}" title="移除该次级备选">×</button>`
-    : `<button type="button" class="btn btn-ghost btn-xs" data-add-fallback="${ruleIdx}" title="新增一条次级备选路由">+ 备选</button>`
+    ? `<button type="button" class="rule-del-btn" data-del-fallback="${ruleIdx}:${fallbackIdx}" title="移除该次级备选" aria-label="移除该次级备选">${iconSvg('x')}</button>`
+    : `<button type="button" class="btn btn-ghost btn-xs" data-add-fallback="${ruleIdx}" title="新增一条次级备选路由">${iconSvg('plus')}<span>备选</span></button>`
 
   return `
     <div class="route-target-block ${isFallback ? 'is-fallback' : ''} ${targetUnmatched ? 'has-unmatched-target' : ''}" ${slotAttrs}>
@@ -778,7 +957,7 @@ function renderTargetRowHtml(target, ruleIdx, slot, fallbackIdx = -1) {
         <div class="sel-group rule-sel-model">
           <span class="sel-label">模型</span>
           <select class="select ${d.modelUnmatched ? 'is-unmatched' : ''}" data-target-field="model" aria-label="模型">${d.modelOptions}</select>
-          <div class="model-id-hint ${d.modelUnmatched ? 'unmatched' : ''}" title="${esc(d.modelHintText)}">${esc(d.modelHintText)}</div>
+          <div class="model-id-hint ${d.modelUnmatched ? 'unmatched' : ''}" title="${esc(d.modelHintText)}">${d.modelUnmatched ? iconSvg('alert-triangle') : ''}<span>${esc(d.modelHintText)}</span></div>
         </div>
         <div class="sel-group">
           <span class="sel-label">思考强度</span>
@@ -793,13 +972,128 @@ function updateUnmatchedIndicators() {
   const rules = state.draftConfig?.routingRules || []
   const count = countUnmatchedTargets(rules)
   const summaryPill = $('#routing-unmatched-summary')
-  if (count > 0) {
-    summaryPill.textContent = `⚠ ${count} 项未匹配`
-    summaryPill.classList.remove('hidden')
-  } else {
-    summaryPill.classList.add('hidden')
+  if (summaryPill) {
+    if (count > 0) {
+      summaryPill.innerHTML = `${iconSvg('alert-triangle')}<span>${count} 项未匹配</span>`
+      summaryPill.classList.remove('hidden')
+    } else {
+      summaryPill.classList.add('hidden')
+    }
   }
   renderTabBadges()
+}
+
+function shortModelName(modelId) {
+  let id = String(modelId ?? '').trim()
+  if (!id) return ''
+  if (id.startsWith('[')) {
+    try {
+      const tuple = JSON.parse(id)
+      if (Array.isArray(tuple) && tuple.length === 2 && typeof tuple[1] === 'string') {
+        id = tuple[1].trim()
+      }
+    } catch {}
+  }
+  const slash = id.lastIndexOf('/')
+  return slash >= 0 ? id.slice(slash + 1) : id
+}
+
+function formatRouteTargetSummary(target) {
+  const unmatched = isTargetUnmatched(target)
+  if (unmatched) {
+    return { summary: '未匹配 · 请补全', isFree: false, unmatched: true }
+  }
+  const agent = String(target.agent || '').trim()
+  const model = shortModelName(target.model)
+  const effort = String(target.effort || '').trim()
+  const summary = [agent, model, effort].filter(Boolean).join(' · ') || '未配置'
+  const isFree = /(?:free|flash)/i.test(model)
+  return { summary, isFree, unmatched: false }
+}
+
+function buildRuleIconOptionsHtml(selectedKey) {
+  const hasOption = ROUTE_ICON_OPTIONS.some(([key]) => key === selectedKey)
+  const items = hasOption ? ROUTE_ICON_OPTIONS : [[selectedKey, '自定义'], ...ROUTE_ICON_OPTIONS]
+  return items
+    .map(([key, label]) => `<option value="${esc(key)}" ${key === selectedKey ? 'selected' : ''}>${esc(key)} · ${esc(label)}</option>`)
+    .join('')
+}
+
+function updateBlockSelectsInPlace(block, target, fieldHint) {
+  if (!block || !target) return
+  const d = buildTargetSelectData(target)
+  const agentSel = block.querySelector('select[data-target-field="agent"]')
+  const modelSel = block.querySelector('select[data-target-field="model"]')
+  const effortSel = block.querySelector('select[data-target-field="effort"]')
+  const hint = block.querySelector('.model-id-hint')
+
+  block.classList.toggle('has-unmatched-target', d.agentUnmatched || d.modelUnmatched)
+  if (agentSel && (!fieldHint || fieldHint !== 'agent') && document.activeElement !== agentSel) {
+    agentSel.innerHTML = d.agentOptions
+    agentSel.classList.toggle('is-unmatched', d.agentUnmatched)
+    if (d.agentUnmatched) agentSel.value = ''
+  } else if (agentSel) {
+    agentSel.classList.toggle('is-unmatched', d.agentUnmatched)
+  }
+  if (modelSel && (!fieldHint || fieldHint !== 'model') && document.activeElement !== modelSel) {
+    modelSel.innerHTML = d.modelOptions
+    modelSel.classList.toggle('is-unmatched', d.modelUnmatched)
+    if (d.modelUnmatched) modelSel.value = ''
+  } else if (modelSel) {
+    modelSel.classList.toggle('is-unmatched', d.modelUnmatched)
+  }
+  if (effortSel && (!fieldHint || fieldHint !== 'effort') && document.activeElement !== effortSel) {
+    effortSel.innerHTML = d.effortOptions
+    effortSel.disabled = d.effortDisabled
+  }
+  if (hint) {
+    hint.innerHTML = `${d.modelUnmatched ? iconSvg('alert-triangle') : ''}<span>${esc(d.modelHintText)}</span>`
+    hint.title = d.modelHintText
+    hint.classList.toggle('unmatched', d.modelUnmatched)
+  }
+}
+
+function updateRuleCardSummaryInPlace(card, rule) {
+  if (!card || !rule) return
+  const disabled = rule.enabled === false
+  const unmatched = isRuleUnmatched(rule)
+  card.classList.toggle('is-disabled', disabled)
+  card.classList.toggle('disabled', disabled)
+  card.classList.toggle('has-unmatched', unmatched)
+
+  const iconKey = legacyIconKey(rule.icon, rule.id, rule.taskName)
+  const summaryIcon = card.querySelector('.rule-summary-icon')
+  if (summaryIcon && summaryIcon.outerHTML) {
+    summaryIcon.outerHTML = iconSvg(iconKey, 'rule-summary-icon')
+  }
+  const preview = card.querySelector('.rule-icon-preview')
+  if (preview) preview.innerHTML = iconSvg(iconKey)
+
+  const nameEl = card.querySelector('.rule-summary-name')
+  if (nameEl) nameEl.textContent = stripEmojiText(rule.taskName) || '未命名任务'
+
+  const primaryMeta = formatRouteTargetSummary(rule.primary)
+  const tagEl = card.querySelector('.rule-summary-tag')
+  if (tagEl) {
+    tagEl.classList.toggle('is-unmatched', primaryMeta.unmatched)
+    tagEl.innerHTML = `${primaryMeta.isFree && !primaryMeta.unmatched ? '<span class="status-dot ok"></span>' : ''}${esc(primaryMeta.summary)}`
+  }
+
+  const fbCount = Array.isArray(rule.fallbacks) ? rule.fallbacks.length : 0
+  const badgeEl = card.querySelector('.rule-fallback-badge')
+  if (fbCount > 0) {
+    if (badgeEl) {
+      badgeEl.textContent = `+${fbCount}`
+      badgeEl.classList.remove('hidden')
+    } else if (tagEl && typeof tagEl.insertAdjacentHTML === 'function') {
+      tagEl.insertAdjacentHTML('afterend', `<span class="rule-fallback-badge mono">+${fbCount}</span>`)
+    }
+  } else if (badgeEl) {
+    badgeEl.classList.add('hidden')
+  }
+
+  const unmatchedPill = card.querySelector('[data-rule-unmatched-pill]')
+  if (unmatchedPill) unmatchedPill.classList.toggle('hidden', !unmatched)
 }
 
 function refreshRoutingSelectsInPlace() {
@@ -820,40 +1114,21 @@ function refreshRoutingSelectsInPlace() {
       const slot = block.dataset.targetSlot
       const fIdx = Number(block.dataset.fallbackIdx)
       const target = slot === 'fallback' ? rule.fallbacks?.[fIdx] : rule.primary
-      if (!target) return
-      const d = buildTargetSelectData(target)
-      const agentSel = block.querySelector('select[data-target-field="agent"]')
-      const modelSel = block.querySelector('select[data-target-field="model"]')
-      const effortSel = block.querySelector('select[data-target-field="effort"]')
-      const hint = block.querySelector('.model-id-hint')
-
-      if (agentSel && document.activeElement !== agentSel) {
-        agentSel.innerHTML = d.agentOptions
-        agentSel.classList.toggle('is-unmatched', d.agentUnmatched)
-        if (d.agentUnmatched) agentSel.value = ''
-      }
-      if (modelSel && document.activeElement !== modelSel) {
-        modelSel.innerHTML = d.modelOptions
-        modelSel.classList.toggle('is-unmatched', d.modelUnmatched)
-        if (d.modelUnmatched) modelSel.value = ''
-      }
-      if (effortSel && document.activeElement !== effortSel) {
-        effortSel.innerHTML = d.effortOptions
-        effortSel.disabled = d.effortDisabled
-      }
-      if (hint) {
-        hint.textContent = d.modelHintText
-        hint.title = d.modelHintText
-        hint.classList.toggle('unmatched', d.modelUnmatched)
-      }
+      updateBlockSelectsInPlace(block, target)
     })
+    updateRuleCardSummaryInPlace(card, rule)
   })
 }
 
 function renderDrawers() {
-  $('#export-drawer').classList.toggle('hidden', state.activeDrawer !== 'export')
-  $('#import-drawer').classList.toggle('hidden', state.activeDrawer !== 'import')
-  $('#analysis-drawer').classList.toggle('hidden', state.activeDrawer !== 'analysis')
+  const exportDrawer = $('#export-drawer')
+  const importDrawer = $('#import-drawer')
+  const analysisDrawer = $('#analysis-drawer')
+  if (!exportDrawer || !importDrawer || !analysisDrawer) return
+
+  exportDrawer.classList.toggle('hidden', state.activeDrawer !== 'export')
+  importDrawer.classList.toggle('hidden', state.activeDrawer !== 'import')
+  analysisDrawer.classList.toggle('hidden', state.activeDrawer !== 'analysis')
 
   if (state.activeDrawer === 'export') {
     const pre = $('#export-json-preview')
@@ -885,9 +1160,9 @@ function renderDrawers() {
     } else if (state.analysisResult) {
       const r = state.analysisResult
       statusBox.className = r.copied ? 'analysis-status-box' : 'analysis-status-box warn'
-      statusBox.textContent = r.copied
-        ? `✓ 提示词已生成并复制到剪贴板（基于 ${r.sessionCount} 场会话），直接粘贴给任意 Agent 运行即可`
-        : `⚠ 提示词已生成（基于 ${r.sessionCount} 场会话），请点击下方按钮手动复制`
+      statusBox.innerHTML = r.copied
+        ? `${iconSvg('check')}<span>提示词已生成并复制到剪贴板（基于 ${r.sessionCount} 场会话），直接粘贴给任意 Agent 运行即可</span>`
+        : `${iconSvg('alert-triangle')}<span>提示词已生成（基于 ${r.sessionCount} 场会话），请点击下方按钮手动复制</span>`
       digestEl.textContent = r.digestPath || '~/.orca/omcz-session-digest.json'
       digestEl.title = digestEl.textContent
       targetEl.textContent = r.routesTargetPath || '~/.orca/omcz-agent-routes.json'
@@ -911,21 +1186,28 @@ function renderInjections() {
     const enabled = document.getElementById('cfg-' + name + '-enabled')
     const text = document.getElementById('cfg-' + name + '-text')
     const save = document.getElementById('btn-save-' + name)
+    if (!enabled || !text || !save) continue
     enabled.checked = edit.pending?.enabled ?? value?.enabled ?? false
     enabled.disabled = !value || Boolean(edit.pending)
     if (name === 'bot') {
       const routing = $('#cfg-bot-routing')
-      routing.checked = edit.pending?.includeRouting ?? value?.includeRouting ?? false
-      routing.disabled = !value || Boolean(edit.pending)
+      if (routing) {
+        routing.checked = edit.pending?.includeRouting ?? value?.includeRouting ?? false
+        routing.disabled = !value || Boolean(edit.pending)
+      }
     }
     const nextText = edit.draft ?? value?.text ?? ''
     if (text.value !== nextText) text.value = nextText
     text.disabled = !value
     save.disabled = !value || Boolean(edit.pending) || edit.draft === null || edit.draft === value.text
-    document.getElementById(name + '-save-status').textContent = edit.pending ? '正在保存…' :
-      edit.feedback || (edit.draft !== null && edit.draft !== value?.text ? '有未保存修改' : '')
+    const statusEl = document.getElementById(name + '-save-status')
+    if (statusEl) {
+      statusEl.textContent = edit.pending ? '正在保存…' :
+        edit.feedback || (edit.draft !== null && edit.draft !== value?.text ? '有未保存修改' : '')
+    }
   }
   const badge = $('#bot-sync-badge')
+  if (!badge) return
   const status = state.botSync
   const enabled = state.config.botInjection?.enabled === true
   const synced = Boolean(enabled && status?.watching && !status.syncing && !status.lastError && status.syncedBots === status.totalBots)
@@ -975,47 +1257,135 @@ function bindInjections() {
   })
 }
 
+function captureRoutingFocus(list) {
+  const active = document.activeElement
+  if (!active || !list) return null
+  const inside = typeof list.contains === 'function' ? list.contains(active) : active.closest?.('#routing-list') === list
+  if (!inside) return null
+  const card = active.closest?.('[data-rule-idx]')
+  if (!card) return null
+  const block = active.closest?.('[data-target-slot]')
+  return {
+    ruleId: card.dataset?.ruleId || '',
+    ruleIdx: card.dataset?.ruleIdx || '',
+    ruleField: active.dataset?.ruleField || '',
+    targetField: active.dataset?.targetField || '',
+    targetSlot: block?.dataset?.targetSlot || '',
+    fallbackIdx: block?.dataset?.fallbackIdx || '',
+    selStart: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+    selEnd: typeof active.selectionEnd === 'number' ? active.selectionEnd : null
+  }
+}
+
+function restoreRoutingFocus(list, snap) {
+  if (!list || !snap) return
+  const cards = Array.from(list.querySelectorAll?.('.rule-card[data-rule-idx]') || [])
+  const card = (snap.ruleId && cards.find(c => c.dataset?.ruleId === snap.ruleId)) ||
+    cards.find(c => c.dataset?.ruleIdx === snap.ruleIdx)
+  if (!card) return
+  let targetEl = null
+  if (snap.ruleField) {
+    const candidates = Array.from(card.querySelectorAll?.('[data-rule-field]') || [])
+    targetEl = candidates.find(el => el.dataset?.ruleField === snap.ruleField) || null
+  } else if (snap.targetField) {
+    const blocks = Array.from(card.querySelectorAll?.('[data-target-slot]') || [])
+    const block = blocks.find(b => b.dataset?.targetSlot === snap.targetSlot &&
+      (snap.targetSlot !== 'fallback' || b.dataset?.fallbackIdx === snap.fallbackIdx))
+    if (block) {
+      const fields = Array.from(block.querySelectorAll?.('[data-target-field]') || [])
+      targetEl = fields.find(el => el.dataset?.targetField === snap.targetField) || null
+    }
+  }
+  if (!targetEl || typeof targetEl.focus !== 'function') return
+  try { targetEl.focus({ preventScroll: true }) } catch { targetEl.focus() }
+  if (snap.selStart !== null && typeof targetEl.setSelectionRange === 'function') {
+    try { targetEl.setSelectionRange(snap.selStart, snap.selEnd ?? snap.selStart) } catch {}
+  }
+}
+
+function toggleRuleAccordion(summaryEl) {
+  if (!summaryEl) return
+  const ruleKey = summaryEl.dataset?.toggleRule ?? summaryEl.getAttribute?.('data-toggle-rule')
+  if (!ruleKey) return
+  const card = summaryEl.closest?.('.rule-card')
+  const body = card?.querySelector?.('.rule-body')
+  const expanded = !state.expandedRouteIds.has(ruleKey)
+  if (expanded) state.expandedRouteIds.add(ruleKey)
+  else state.expandedRouteIds.delete(ruleKey)
+  summaryEl.setAttribute('aria-expanded', String(expanded))
+  if (body) body.hidden = !expanded
+}
+
 function renderRoutingTab() {
   renderKernelStatus()
   renderDrawers()
   renderIngestModePref()
   const cfg = state.draftConfig
   if (!cfg) return
-  $('#routing-dirty-dot').classList.toggle('hidden', !state.routingDirty)
+  const dirtyDot = $('#routing-dirty-dot')
+  if (dirtyDot) dirtyDot.classList.toggle('hidden', !state.routingDirty)
   updateUnmatchedIndicators()
 
   const list = $('#routing-list')
+  if (!list) return
+  const focusSnap = captureRoutingFocus(list)
+
   if (!cfg.routingRules.length) {
-    list.innerHTML = `<div class="empty-state">暂无路由规则，点击上方「+ 新增路由」或「📥 导入路由」添加</div>`
+    list.innerHTML = `<div class="empty-state">暂无路由规则，点击上方「新增路由」或「导入路由」添加</div>`
     return
   }
 
+  for (const rule of cfg.routingRules) {
+    if (rule.id) state.knownRouteIds.add(rule.id)
+  }
+
   list.innerHTML = cfg.routingRules.map((rule, idx) => {
+    const ruleKey = rule.id || String(idx)
+    const expanded = state.expandedRouteIds.has(ruleKey)
     const ruleUnmatched = isRuleUnmatched(rule)
-    const fallbacksHtml = (rule.fallbacks || [])
+    const iconKey = legacyIconKey(rule.icon, rule.id, rule.taskName)
+    const cleanName = stripEmojiText(rule.taskName)
+    const primaryMeta = formatRouteTargetSummary(rule.primary)
+    const fallbacks = rule.fallbacks || []
+    const fallbacksHtml = fallbacks
       .map((fb, fIdx) => renderTargetRowHtml(fb, idx, 'fallback', fIdx))
       .join('')
+    const enabled = rule.enabled !== false
 
     return `
-      <div class="rule-card ${rule.enabled ? '' : 'disabled'} ${ruleUnmatched ? 'has-unmatched' : ''}" data-rule-idx="${idx}">
-        <div class="rule-top">
+      <div class="rule-card ${enabled ? '' : 'is-disabled disabled'} ${ruleUnmatched ? 'has-unmatched' : ''}" data-rule-idx="${idx}" data-rule-id="${esc(ruleKey)}">
+        <div class="rule-summary" role="button" tabindex="0" data-toggle-rule="${esc(ruleKey)}" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="rule-body-${idx}">
+          ${iconSvg(iconKey, 'rule-summary-icon')}
+          <span class="rule-summary-name">${esc(cleanName || '未命名任务')}</span>
+          <span class="rule-summary-tag mono ${primaryMeta.unmatched ? 'is-unmatched' : ''}">${primaryMeta.isFree && !primaryMeta.unmatched ? '<span class="status-dot ok"></span>' : ''}${esc(primaryMeta.summary)}</span>
+          ${fallbacks.length > 0 ? `<span class="rule-fallback-badge mono">+${fallbacks.length}</span>` : ''}
           <label class="toggle sm" title="启用/停用该路由规则">
-            <input type="checkbox" data-rule-field="enabled" ${rule.enabled ? 'checked' : ''} />
+            <input type="checkbox" data-rule-field="enabled" ${enabled ? 'checked' : ''} aria-label="启用/停用该路由规则" />
             <span class="toggle-track"></span>
           </label>
-          <input type="text" class="input rule-icon-input" data-rule-field="icon" value="${esc(rule.icon || '')}" maxlength="8" aria-label="图标" />
-          <input type="text" class="input rule-name-input" data-rule-field="taskName" value="${esc(rule.taskName)}" maxlength="48" placeholder="任务名字" />
-          ${ruleUnmatched ? `<span class="pill pill-danger" title="该规则存在未匹配的客户端或模型，请手动选择">⚠ 含未匹配模型</span>` : ''}
-          <button type="button" class="rule-del-btn" data-del-rule="${idx}" title="删除该规则">✕</button>
+          ${iconSvg('chevron-down', 'rule-chevron')}
         </div>
+        <div class="rule-body" id="rule-body-${idx}" ${expanded ? '' : 'hidden'}>
+          <div class="rule-top">
+            <div class="rule-icon-picker">
+              <span class="rule-icon-preview" aria-hidden="true">${iconSvg(iconKey)}</span>
+              <select class="select rule-icon-select" data-rule-field="icon" aria-label="图标">${buildRuleIconOptionsHtml(iconKey)}</select>
+            </div>
+            <input type="text" class="input rule-name-input" data-rule-field="taskName" value="${esc(cleanName)}" maxlength="48" placeholder="任务名字" />
+            <span class="pill pill-danger ${ruleUnmatched ? '' : 'hidden'}" data-rule-unmatched-pill title="该规则存在未匹配的客户端或模型，请手动选择">${iconSvg('alert-triangle')}<span>含未匹配模型</span></span>
+            <button type="button" class="rule-del-btn" data-del-rule="${idx}" title="删除该规则" aria-label="删除该规则">${iconSvg('x')}</button>
+          </div>
 
-        <input type="text" class="input rule-desc-input" data-rule-field="taskDesc" value="${esc(rule.taskDesc)}" maxlength="120" placeholder="任务描述（适用场景说明）" />
+          <input type="text" class="input rule-desc-input" data-rule-field="taskDesc" value="${esc(rule.taskDesc)}" maxlength="120" placeholder="任务描述（适用场景说明）" />
 
-        ${renderTargetRowHtml(rule.primary, idx, 'primary')}
-        ${fallbacksHtml}
+          ${renderTargetRowHtml(rule.primary, idx, 'primary')}
+          ${fallbacksHtml}
+        </div>
       </div>
     `
   }).join('')
+
+  restoreRoutingFocus(list, focusSnap)
 }
 
 const GUARD_AGENTS = ['antigravity', 'codex', 'claude']
@@ -1067,7 +1437,7 @@ function renderGuardEditor() {
   }
   const error = state.guardErrorsByAgent[agent]
   const dirty = Object.keys(state.guardDirtyFieldsByAgent[agent] || {}).length
-  $('#guard-rule-save-status').textContent = error ? `保存失败：${error}` : state.guardSavingByAgent[agent] ? '正在保存…' : dirty ? '待保存…' : '✓ 已保存 · 即改即存'
+  $('#guard-rule-save-status').textContent = error ? `保存失败：${error}` : state.guardSavingByAgent[agent] ? '正在保存…' : dirty ? '待保存…' : '已保存 · 即改即存'
   $('#guard-rule-retry').classList.toggle('hidden', !error)
 }
 function queueGuardPatch(agent, patch, immediate = false) {
@@ -1210,13 +1580,14 @@ function bindGuardEditor() {
 }
 
 function getGuardStatusMeta(row) {
-  if (row?.effectiveGuardEnabled === false) return { status: 'waterline_ok', label: '⏸ 已暂停 · 仅监测', pillClass: 'pill-muted', detail: row.compactStatusDetail || '' }
-  if (row?.effectiveRule?.action === 'remind') return { status: row.needsCompact ? 'manual_required' : 'waterline_ok', label: '🔔 仅提醒', pillClass: row.needsCompact ? 'pill-warning' : 'pill-muted', detail: '按该客户端规则监测，手动执行 /compact' }
+  if (row?.effectiveGuardEnabled === false) return { status: 'waterline_ok', label: '已暂停 · 仅监测', dotClass: '', pillClass: 'pill-muted', detail: row.compactStatusDetail || '' }
+  if (row?.effectiveRule?.action === 'remind') return { status: row.needsCompact ? 'manual_required' : 'waterline_ok', label: '仅提醒', dotClass: row.needsCompact ? 'warn' : '', pillClass: row.needsCompact ? 'pill-warning' : 'pill-muted', detail: '按该客户端规则监测，手动执行 /compact' }
   const status = row?.compactStatus || (row?.needsCompact ? 'pending_turn_end' : 'waterline_ok')
   if (status === 'dispatched') {
     return {
       status,
-      label: '✅ 已自动下发 /compact',
+      label: '已自动下发 /compact',
+      dotClass: 'ok',
       pillClass: 'pill-ok',
       detail: row?.compactStatusDetail || ''
     }
@@ -1224,7 +1595,8 @@ function getGuardStatusMeta(row) {
   if (row?.compactCapability === 'engine_native_auto') {
     return {
       status: 'waterline_ok',
-      label: '⚡ Codex 引擎原生自动压缩已托管',
+      label: 'Codex 引擎原生自动压缩已托管',
+      dotClass: 'ok',
       pillClass: 'pill-ok',
       detail: row?.compactStatusDetail || 'config.toml 已同步阈值，超限由 Codex 引擎自动压缩'
     }
@@ -1232,7 +1604,8 @@ function getGuardStatusMeta(row) {
   if (status === 'manual_required') {
     return {
       status,
-      label: '🔔 超限需手动 · 复制 /compact 并跳转',
+      label: '超限需手动 · 复制 /compact 并跳转',
+      dotClass: 'warn',
       pillClass: 'pill-warning',
       detail: row?.compactStatusDetail || '请在原生 Chat 输入框粘贴 /compact 并回车执行压缩'
     }
@@ -1240,14 +1613,16 @@ function getGuardStatusMeta(row) {
   if (status === 'pending_turn_end') {
     return {
       status,
-      label: '⏳ 运行中超限 · 待本轮结束自动下发',
+      label: '运行中超限 · 待本轮结束自动下发',
+      dotClass: 'warn',
       pillClass: 'pill-warning',
       detail: row?.compactStatusDetail || '等待本轮结束后在安全点下发 /compact'
     }
   }
   return {
     status: 'waterline_ok',
-    label: '🟢 水位正常',
+    label: '水位正常',
+    dotClass: 'ok',
     pillClass: 'pill-ok',
     detail: row?.compactStatusDetail || ''
   }
@@ -1256,13 +1631,13 @@ function getGuardStatusMeta(row) {
 function renderCapabilityBadgeHtml(row) {
   const cap = row?.compactCapability
   if (cap === 'engine_native_auto') {
-    return `<span class="pill pill-compact pill-cap-engine" title="Codex 引擎按 config.toml 原生自动压缩">⚡ 引擎原生自动压缩</span>`
+    return `<span class="pill pill-compact pill-cap-engine" title="Codex 引擎按 config.toml 原生自动压缩">${iconSvg('zap')}<span>引擎原生自动压缩</span></span>`
   }
   if (cap === 'manual_slash_only') {
     return `<span class="pill pill-compact pill-cap-manual" title="当前未启用自动压缩通道（Codex 可开启 config.toml 同步），需在原生 Chat 输入框粘贴 /compact">需原生框粘贴 /compact</span>`
   }
   if (cap === 'auto_supported' && row?.agent === 'antigravity') {
-    return `<span class="pill pill-compact pill-cap-auto" title="Antigravity 原生 /compact 通道，实测直接触发系统 CHECKPOINT">⚡ 原生 /compact 通道</span>`
+    return `<span class="pill pill-compact pill-cap-auto" title="Antigravity 原生 /compact 通道，实测直接触发系统 CHECKPOINT">${iconSvg('zap')}<span>原生 /compact 通道</span></span>`
   }
   return `<span class="pill pill-compact pill-cap-auto" title="支持由 omtc 在空闲安全点自动下发 /compact（CLI 终端 / Claude Chat 排队通道）">支持后台自动 /compact</span>`
 }
@@ -1296,17 +1671,12 @@ function renderGuardTab() {
       syncBadge.className = 'pill pill-danger'
       syncBadge.textContent = '同步异常'
       syncLabel.textContent = 'Codex 原生配置未完成'
-      syncMeta.textContent = `${cs.error} ? ${cs.configPath || ''}`
+      syncMeta.textContent = `${cs.error} · ${cs.configPath || ''}`
     } else if (!cs.enabled) {
       syncBadge.className = 'pill pill-muted'
       syncBadge.textContent = '已关闭'
       syncLabel.textContent = '未启用 Codex config.toml 自动同步'
       syncMeta.textContent = cs.configPath || '~/.codex/config.toml'
-    } else if (cs.error) {
-      syncBadge.className = 'pill pill-danger'
-      syncBadge.textContent = '写入失败'
-      syncLabel.textContent = '⚠ Codex config.toml 同步失败'
-      syncMeta.textContent = `${cs.error} · ${cs.configPath || ''}`
     } else if (!enabled) {
       syncBadge.className = 'pill pill-muted'
       syncBadge.textContent = '守卫已关闭'
@@ -1316,7 +1686,7 @@ function renderGuardTab() {
       const limit = Number(cs.configuredLimit ?? state.guardDraftByAgent.codex?.maxContextTokens ?? 200000)
       syncBadge.className = 'pill pill-ok'
       syncBadge.textContent = '已同步'
-      syncLabel.textContent = `⚡ Codex config.toml 已同步 ${limit.toLocaleString()}`
+      syncLabel.innerHTML = `${iconSvg('zap')}<span>Codex config.toml 已同步 ${limit.toLocaleString()}</span>`
       syncMeta.textContent = `model_auto_compact_token_limit = ${cs.configuredLimit} · ${cs.configPath}`
     } else {
       syncBadge.className = 'pill pill-muted'
@@ -1352,7 +1722,7 @@ function renderGuardTab() {
     waterList.innerHTML = `
       <div class="empty-state guard-empty-state">
         <div class="guard-empty-title">当前无运行中会话</div>
-        <div class="muted-text">已隐藏 ${hiddenIdleCount} 个闲置/历史会话${waitingExtra}；历史会话账单可在「📊 内容占用剖析」查看</div>
+        <div class="muted-text">已隐藏 ${hiddenIdleCount} 个闲置/历史会话${waitingExtra}；历史会话账单可在「总览」页签查看</div>
       </div>
     `
   } else {
@@ -1385,7 +1755,7 @@ function renderGuardTab() {
             </div>
           </div>
           <div class="waterline-status-bar">
-            <span class="pill ${statusMeta.pillClass}" title="${esc(statusMeta.detail || statusMeta.label)}">${esc(statusMeta.label)}</span>
+            <span class="pill ${statusMeta.pillClass}" title="${esc(statusMeta.detail || statusMeta.label)}"><span class="status-dot ${statusMeta.dotClass}"></span><span>${esc(statusMeta.label)}</span></span>
             ${renderCapabilityBadgeHtml(row)}
           </div>
           ${detailHtml}
@@ -1405,7 +1775,7 @@ function renderGuardTab() {
           <div class="waterline-foot">
             <span class="mono muted-text">${esc(row.workspace)} · ${esc(row.agent)}</span>
             <div class="waterline-actions">
-              <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${openLabel}</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${iconSvg('arrow-up-right')}<span>${esc(openLabel)}</span></button>
               ${compactBtn}
             </div>
           </div>
@@ -1428,8 +1798,8 @@ function renderGuardTab() {
 
   const kpiHtml = `
     <div class="guard-kpi-strip" role="region" aria-label="守卫生效自检摘要">
-      <span class="guard-kpi-pill ok" title="统计日期：${esc(dailyStat?.day || '今日')}（CLI 终端与 Antigravity / Claude Chat 渠道已接收的自动 /compact 下发次数；Codex 同步后由引擎原生处理）">✅ 今日自动下发: <strong>${autoOk}</strong> 次（CLI / Antigravity / Claude 渠道）</span>
-      <span class="guard-kpi-pill warn" title="今日累计去重提醒 ${dailyManualRemind} 次 · 当前列表去重 ${dedupManualLogCount} 个会话">🔔 待手动压缩提醒: <strong>${manualCount}</strong> 个会话（冷却去重，零刷屏）</span>
+      <span class="guard-kpi-pill ok" title="统计日期：${esc(dailyStat?.day || '今日')}（CLI 终端与 Antigravity / Claude Chat 渠道已接收的自动 /compact 下发次数；Codex 同步后由引擎原生处理）">${iconSvg('check')}<span>今日自动下发: <strong>${autoOk}</strong> 次（CLI / Antigravity / Claude 渠道）</span></span>
+      <span class="guard-kpi-pill warn" title="今日累计去重提醒 ${dailyManualRemind} 次 · 当前列表去重 ${dedupManualLogCount} 个会话">${iconSvg('bell')}<span>待手动压缩提醒: <strong>${manualCount}</strong> 个会话（冷却去重，零刷屏）</span></span>
     </div>
   `
 
@@ -1440,22 +1810,26 @@ function renderGuardTab() {
     const rowsHtml = logs.map(item => {
       const isRemind = !item.ok && item.action === 'copy_and_paste'
       const statusCls = item.ok ? 'pill-ok' : isRemind ? 'pill-remind' : 'pill-danger'
+      const statusIcon = item.ok ? 'check' : isRemind ? 'bell' : 'x'
       const statusLabel = item.ok
-        ? '✅ 已自动下发'
+        ? '已自动下发'
         : isRemind
-          ? '🔔 待手动 /compact（已去重）'
-          : '✗ 下发失败'
+          ? '待手动 /compact（已去重）'
+          : '下发失败'
       const copyCmd = item.copyText || '/compact'
       const quickCopyHtml = isRemind
-        ? `<div class="log-quick-actions"><button type="button" class="btn btn-warn-soft btn-xs" data-copy-compact="${esc(copyCmd)}" title="复制 ${esc(copyCmd)}，随后点击左侧会话跳转粘贴执行">📋 复制 /compact</button></div>`
+        ? `<div class="log-quick-actions"><button type="button" class="btn btn-warn-soft btn-xs" data-copy-compact="${esc(copyCmd)}" title="复制 ${esc(copyCmd)}，随后点击左侧会话跳转粘贴执行">${iconSvg('copy')}<span>复制 /compact</span></button></div>`
         : ''
+      const channelHtml = item.channel === 'chat'
+        ? `${iconSvg('message-square')}<span>Chat</span>`
+        : `${iconSvg('terminal')}<span>CLI</span>`
       return `
         <div class="log-row ${isRemind ? 'is-remind' : ''}">
           <div class="log-head">
             <div class="log-badges">
               <span class="pill ${item.trigger === 'auto' ? 'pill-accent' : 'pill-info'}">${item.trigger === 'auto' ? '自动' : '手动'}</span>
-              <span class="pill pill-muted">${item.channel === 'chat' ? '💬 Chat' : '⌨️ CLI'}</span>
-              <span class="pill ${statusCls}">${statusLabel}</span>
+              <span class="pill pill-muted">${channelHtml}</span>
+              <span class="pill ${statusCls}">${iconSvg(statusIcon)}<span>${statusLabel}</span></span>
             </div>
             <span class="muted-text mono">${fmtClock(item.timestamp)}</span>
           </div>
@@ -1534,8 +1908,6 @@ async function handleOpenSession(key) {
   }
 }
 
-
-
 async function handleSendCompact(key) {
   if (!key || state.sendingCompactKey) return
   state.sendingCompactKey = key
@@ -1548,15 +1920,15 @@ async function handleSendCompact(key) {
       const copied = await copyTextToClipboard(copyText)
       const hint = res.hint || res.detail || `已复制 ${copyText} 并打开窗口，请在输入框粘贴回车执行原生压缩`
       showToast(
-        copied.ok ? `📋 ${hint}` : `剪贴板复制失败，请在会话输入框手动输入 ${copyText} 并回车`,
+        copied.ok ? hint : `剪贴板复制失败，请在会话输入框手动输入 ${copyText} 并回车`,
         copied.ok ? 'info' : 'warn'
       )
     } else if (res?.ok) {
       const detail = res.hint || res.detail || res.entry?.detail || '已自动下发 /compact 指令（渠道已接收）'
-      showToast(`✓ ${detail}`, 'ok')
+      showToast(detail, 'ok')
     } else {
       const detail = res?.hint || res?.detail || res?.entry?.detail || '压缩提交失败'
-      showToast(`✗ ${detail}`, 'err')
+      showToast(detail, 'err')
     }
     await fetchGuard()
   } catch (err) {
@@ -1616,9 +1988,9 @@ function applyRoutesImportResult(result, prefix = '已载入路由') {
   state.lastRoutesNoticeAt = now
 
   if (result.unmatchedTargets > 0) {
-    showToast(`${prefix}（${result.rules.length} 条）：匹配 ${result.matchedTargets} 项，⚠ ${result.unmatchedTargets} 项未匹配已标红`, 'warn')
+    showToast(`${prefix}（${result.rules.length} 条）：匹配 ${result.matchedTargets} 项，${result.unmatchedTargets} 项未匹配已标红`, 'warn')
   } else {
-    showToast(`✓ ${prefix}（${result.rules.length} 条，${result.matchedTargets} 项全部匹配）`, 'ok')
+    showToast(`${prefix}（${result.rules.length} 条，${result.matchedTargets} 项全部匹配）`, 'ok')
   }
 }
 
@@ -1657,7 +2029,7 @@ function handleSyncSaveExportJson() {
       mimeType: 'application/json',
       data
     }).then(res => {
-      if (res?.status === 'saved') showToast('✓ 已保存 omcz-routes.json', 'ok')
+      if (res?.status === 'saved') showToast('已保存 omcz-routes.json', 'ok')
       else if (res?.status === 'cancelled') showToast('已取消保存', 'info')
     }).catch(err => {
       showToast(`保存失败: ${err?.message || err}`, 'err')
@@ -1672,7 +2044,7 @@ function handleSyncSaveExportJson() {
     link.download = 'omcz-routes.json'
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
-    showToast('✓ 已触发浏览器下载 omcz-routes.json', 'ok')
+    showToast('已触发浏览器下载 omcz-routes.json', 'ok')
   } catch (err) {
     showToast(`保存失败: ${err?.message || err}`, 'err')
   }
@@ -1711,7 +2083,7 @@ async function handlePrepareAgentAnalysis() {
     const copyRes = await copyTextToClipboard(res.prompt)
     state.analysisResult = { ...res, copied: copyRes.ok }
     if (copyRes.ok) {
-      showToast(`✓ 已生成并复制分析提示词（基于 ${res.sessionCount} 场会话）`, 'ok')
+      showToast(`已生成并复制分析提示词（基于 ${res.sessionCount} 场会话）`, 'ok')
     } else {
       showToast('提示词已生成，剪贴板受限时请点击抽屉内复制按钮', 'warn')
     }
@@ -1790,7 +2162,7 @@ function bindEvents() {
       const copyText = copyCompactBtn.dataset.copyCompact || '/compact'
       void copyTextToClipboard(copyText).then(res => {
         showToast(
-          res.ok ? `📋 已复制 ${copyText}，点击会话标题跳转后粘贴回车即可执行压缩` : `剪贴板复制失败，请手动输入 ${copyText}`,
+          res.ok ? `已复制 ${copyText}，点击会话标题跳转后粘贴回车即可执行压缩` : `剪贴板复制失败，请手动输入 ${copyText}`,
           res.ok ? 'info' : 'warn'
         )
       })
@@ -1809,7 +2181,7 @@ function bindEvents() {
       const mode = btn.dataset.ingestMode
       if (!mode) return
       const label = mode === 'confirm' ? '顶部提示条确认后载入' : '监听到文件更新自动载入'
-      void saveConfig({ agentRoutesIngestMode: mode }, `✓ Agent 路由写回监听已切换为「${label}」`, { preserveRoutingDraft: true })
+      void saveConfig({ agentRoutesIngestMode: mode }, `Agent 路由写回监听已切换为「${label}」`, { preserveRoutingDraft: true })
     })
   })
 
@@ -1887,8 +2259,6 @@ function bindEvents() {
     }
   })
 
-
-
   $('#btn-sync-kernel').addEventListener('click', async () => {
     if (state.syncingKernel) return
     state.syncingKernel = true
@@ -1902,7 +2272,7 @@ function bindEvents() {
       if (nextCat.error) {
         showToast(`部分同步完成（${nextCat.agents.length} 客户端 · ${modelCount} 模型）：${nextCat.error}`, 'warn')
       } else {
-        showToast(`✓ 已实时校准 ${nextCat.agents.length} 个客户端 · ${modelCount} 个模型`, 'ok')
+        showToast(`已实时校准 ${nextCat.agents.length} 个客户端 · ${modelCount} 个模型`, 'ok')
       }
     } catch (err) {
       showToast(`内核模型同步失败: ${err?.message || err}`, 'err')
@@ -1916,9 +2286,10 @@ function bindEvents() {
     if (!state.draftConfig) return
     const firstAgent = getCatalogAgents()[0]
     const defaultModel = firstAgent?.models?.find(m => m.isDefault) || firstAgent?.models?.[0]
+    const newId = `custom-${Date.now().toString(36)}`
     state.draftConfig.routingRules.push({
-      id: `custom-${Date.now().toString(36)}`,
-      icon: '🎯',
+      id: newId,
+      icon: 'target',
       taskName: '新任务类型',
       taskDesc: '',
       primary: {
@@ -1929,8 +2300,17 @@ function bindEvents() {
       fallbacks: [],
       enabled: true
     })
+    state.expandedRouteIds.add(newId)
+    state.knownRouteIds.add(newId)
     state.routingDirty = true
     renderRoutingTab()
+    const cards = Array.from($('#routing-list')?.querySelectorAll?.('.rule-card[data-rule-idx]') || [])
+    const newCard = cards.find(c => c.dataset?.ruleId === newId) || cards.at(-1)
+    if (newCard) {
+      if (typeof newCard.scrollIntoView === 'function') newCard.scrollIntoView({ block: 'nearest' })
+      const nameInput = newCard.querySelector?.('input[data-rule-field="taskName"]')
+      if (nameInput && typeof nameInput.focus === 'function') nameInput.focus()
+    }
   })
 
   // Export / Import / Analysis toolbar buttons
@@ -1944,7 +2324,7 @@ function bindEvents() {
 
   $('#btn-export-copy').addEventListener('click', async () => {
     const res = await copyTextToClipboard(state.cachedExportJson)
-    showToast(res.ok ? '✓ 已复制路由 JSON 到剪贴板' : '复制失败，请手动选中文本框复制', res.ok ? 'ok' : 'err')
+    showToast(res.ok ? '已复制路由 JSON 到剪贴板' : '复制失败，请手动选中文本框复制', res.ok ? 'ok' : 'err')
   })
 
   $('#btn-import-routes').addEventListener('click', () => {
@@ -1982,7 +2362,7 @@ function bindEvents() {
   $('#btn-copy-analysis-prompt').addEventListener('click', async () => {
     if (!state.analysisResult?.prompt) return
     const res = await copyTextToClipboard(state.analysisResult.prompt)
-    showToast(res.ok ? '✓ 已再次复制分析提示词' : '复制失败，请展开原文手动复制', res.ok ? 'ok' : 'err')
+    showToast(res.ok ? '已再次复制分析提示词' : '复制失败，请展开原文手动复制', res.ok ? 'ok' : 'err')
   })
 
   $('#btn-load-agent-routes').addEventListener('click', () => {
@@ -2010,16 +2390,16 @@ function bindEvents() {
 
   // Delegation on routing matrix inputs (primary + fallbacks)
   const onRuleEdit = (e) => {
-    const card = e.target.closest('[data-rule-idx]')
+    const card = e.target.closest?.('[data-rule-idx]')
     if (!card || !state.draftConfig) return
     const idx = Number(card.dataset.ruleIdx)
     const rule = state.draftConfig.routingRules[idx]
     if (!rule) return
 
-    const targetField = e.target.dataset.targetField
+    const targetField = e.target.dataset?.targetField
     if (targetField) {
       if (e.type !== 'change') return
-      const block = e.target.closest('[data-target-slot]')
+      const block = e.target.closest?.('[data-target-slot]')
       if (!block) return
       const slot = block.dataset.targetSlot
       const fIdx = Number(block.dataset.fallbackIdx)
@@ -2049,12 +2429,14 @@ function bindEvents() {
             target.effort = ''
           }
         }
+        updateBlockSelectsInPlace(block, target, 'agent')
+        updateRuleCardSummaryInPlace(card, rule)
+        updateUnmatchedIndicators()
         if (wasUnmatched) {
-          renderRoutingTab()
-          void saveConfig({}, '✓ 已补全未匹配客户端并实时保存')
+          void saveConfig({}, '已补全未匹配客户端并实时保存')
         } else {
           state.routingDirty = true
-          renderRoutingTab()
+          $('#routing-dirty-dot')?.classList.remove('hidden')
         }
         return
       }
@@ -2069,12 +2451,14 @@ function bindEvents() {
         if (modelObj && (!target.effort || !modelObj.efforts.some(ef => ef.value === target.effort))) {
           target.effort = modelObj.defaultEffort || ''
         }
+        updateBlockSelectsInPlace(block, target, 'model')
+        updateRuleCardSummaryInPlace(card, rule)
+        updateUnmatchedIndicators()
         if (wasUnmatched) {
-          renderRoutingTab()
-          void saveConfig({}, '✓ 已补全未匹配模型并实时保存')
+          void saveConfig({}, '已补全未匹配模型并实时保存')
         } else {
           state.routingDirty = true
-          renderRoutingTab()
+          $('#routing-dirty-dot')?.classList.remove('hidden')
         }
         return
       }
@@ -2082,39 +2466,57 @@ function bindEvents() {
       if (targetField === 'effort') {
         target.effort = e.target.value
         state.routingDirty = true
-        $('#routing-dirty-dot').classList.remove('hidden')
+        updateRuleCardSummaryInPlace(card, rule)
+        $('#routing-dirty-dot')?.classList.remove('hidden')
         return
       }
     }
 
-    const field = e.target.dataset.ruleField
+    const field = e.target.dataset?.ruleField
     if (!field) return
     if (field === 'enabled') {
       if (e.type !== 'change') return
       rule.enabled = e.target.checked
-      card.classList.toggle('disabled', !rule.enabled)
+      updateRuleCardSummaryInPlace(card, rule)
+    } else if (field === 'icon') {
+      if (e.type !== 'change' && e.type !== 'input') return
+      rule.icon = e.target.value
+      updateRuleCardSummaryInPlace(card, rule)
     } else {
       if (e.type !== 'input') return
       rule[field] = e.target.value
+      if (field === 'taskName') updateRuleCardSummaryInPlace(card, rule)
     }
 
     state.routingDirty = true
-    $('#routing-dirty-dot').classList.remove('hidden')
+    $('#routing-dirty-dot')?.classList.remove('hidden')
   }
 
-  $('#routing-list').addEventListener('input', onRuleEdit)
-  $('#routing-list').addEventListener('change', onRuleEdit)
-  $('#routing-list').addEventListener('click', (e) => {
+  const routingList = $('#routing-list')
+  routingList.addEventListener('input', onRuleEdit)
+  routingList.addEventListener('change', onRuleEdit)
+  routingList.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    const toggleSummary = e.target.closest?.('[data-toggle-rule]')
+    if (!toggleSummary || e.target !== toggleSummary) return
+    e.preventDefault()
+    toggleRuleAccordion(toggleSummary)
+  })
+  routingList.addEventListener('click', (e) => {
     if (!state.draftConfig) return
-    const delRuleBtn = e.target.closest('[data-del-rule]')
+    const delRuleBtn = e.target.closest?.('[data-del-rule]')
     if (delRuleBtn) {
       const idx = Number(delRuleBtn.dataset.delRule)
-      state.draftConfig.routingRules.splice(idx, 1)
+      const removed = state.draftConfig.routingRules.splice(idx, 1)[0]
+      if (removed?.id) {
+        state.expandedRouteIds.delete(removed.id)
+        state.knownRouteIds.delete(removed.id)
+      }
       state.routingDirty = true
       renderRoutingTab()
       return
     }
-    const addFbBtn = e.target.closest('[data-add-fallback]')
+    const addFbBtn = e.target.closest?.('[data-add-fallback]')
     if (addFbBtn) {
       const idx = Number(addFbBtn.dataset.addFallback)
       const rule = state.draftConfig.routingRules[idx]
@@ -2132,7 +2534,7 @@ function bindEvents() {
       renderRoutingTab()
       return
     }
-    const delFbBtn = e.target.closest('[data-del-fallback]')
+    const delFbBtn = e.target.closest?.('[data-del-fallback]')
     if (delFbBtn) {
       const [rIdxStr, fIdxStr] = delFbBtn.dataset.delFallback.split(':')
       const rule = state.draftConfig.routingRules[Number(rIdxStr)]
@@ -2140,6 +2542,11 @@ function bindEvents() {
       rule.fallbacks.splice(Number(fIdxStr), 1)
       state.routingDirty = true
       renderRoutingTab()
+      return
+    }
+    const toggleSummary = e.target.closest?.('[data-toggle-rule]')
+    if (toggleSummary && !e.target.closest?.('.toggle, input, select, button')) {
+      toggleRuleAccordion(toggleSummary)
     }
   })
 
@@ -2210,7 +2617,7 @@ function subscribeWorker() {
     showToast('已触发增量扫描刷新', 'ok')
   })
   orca.plugin.on('dispatch.routes.updated', (result) => {
-    applyRoutesImportResult(result, '🤖 已更新编排路由')
+    applyRoutesImportResult(result, '已更新编排路由')
   })
   orca.plugin.on('dispatch.agentRoutes.detected', (result) => {
     state.pendingAgentRoutes = result
@@ -2222,13 +2629,18 @@ function subscribeWorker() {
     refreshRoutingSelectsInPlace()
   })
 
-  orca.on('theme', ({ colorScheme }) => {
-    document.documentElement.classList.toggle('light', colorScheme === 'light')
-    document.documentElement.classList.toggle('dark', colorScheme === 'dark')
-  })
+  orca.on('theme', lockDarkTheme)
+}
+
+function lockDarkTheme() {
+  if (typeof document !== 'undefined' && document.documentElement && document.documentElement.classList) {
+    document.documentElement.classList.add('dark')
+    document.documentElement.classList.remove('light')
+  }
 }
 
 async function boot() {
+  lockDarkTheme()
   initFilterOptions()
   bindEvents()
   subscribeWorker()
@@ -2239,4 +2651,5 @@ async function boot() {
     }).catch(() => {})])
 }
 
+lockDarkTheme()
 void boot()

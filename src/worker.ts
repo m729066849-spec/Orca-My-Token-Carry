@@ -214,23 +214,23 @@ function statusLine(row: LedgerSession | undefined, config: DispatchConfig) {
   const count = compactAgents.filter(agent => config.compactRulesByAgent?.[agent].enabled).length
   const suffix = ` (${count}/3)`
   if (!config.autoCompactEnabled) {
-    return { tone: 'neutral' as const, text: '⚡ omtc · 自动压缩关闭 · 已暂停' + suffix }
+    return { tone: 'neutral' as const, text: 'omtc · 自动压缩关闭 · 已暂停' + suffix }
   }
-  if (!count) return { tone: 'neutral' as const, text: '⚡ omtc · 自动压缩已关闭 (0/3)' }
+  if (!count) return { tone: 'neutral' as const, text: 'omtc · 自动压缩已关闭 (0/3)' }
   if (!row) {
-    return { tone: 'neutral' as const, text: '⚡ omtc · 自动压缩开启' + suffix }
+    return { tone: 'neutral' as const, text: 'omtc · 自动压缩开启' + suffix }
   }
   const usage = `${row.estimatedTurns ? '约' : ''}${row.turns}轮·${tokenLabel(row.currentContext)}`
   const rule = config.compactRulesByAgent && getRuleForAgent(config.compactRulesByAgent, row.agent)
-  if (!rule?.enabled) return { tone: 'neutral' as const, text: `⚡ omtc · ${row.agent} 已关闭${suffix}` }
-  if ('action' in rule && rule.action === 'remind') return { tone: waterlineTone(row.waterlineRatio, row.needsCompact), text: `⚡ omtc · ${row.agent} 仅提醒 · ${usage}${suffix}` }
+  if (!rule?.enabled) return { tone: 'neutral' as const, text: `omtc · ${row.agent} 已关闭${suffix}` }
+  if ('action' in rule && rule.action === 'remind') return { tone: waterlineTone(row.waterlineRatio, row.needsCompact), text: `omtc · ${row.agent} 仅提醒 · ${usage}${suffix}` }
   if (row.needsCompact) {
-    return { tone: 'danger' as const, text: `⚡ omtc · 待压缩 ${usage}${suffix}` }
+    return { tone: 'danger' as const, text: `omtc · 待压缩 ${usage}${suffix}` }
   }
   if (row.waterlineRatio >= 0.75) {
-    return { tone: waterlineTone(row.waterlineRatio, row.needsCompact), text: `⚡ omtc · ${usage} · 近压缩线${suffix}` }
+    return { tone: waterlineTone(row.waterlineRatio, row.needsCompact), text: `omtc · ${usage} · 近压缩线${suffix}` }
   }
-  return { tone: 'success' as const, text: `⚡ omtc · ${usage} · 自动压缩开启${suffix}` }
+  return { tone: 'success' as const, text: `omtc · ${usage} · 自动压缩开启${suffix}` }
 }
 
 function isCompactAssist(entry: CompactLogEntry): boolean {
@@ -458,7 +458,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       highestRatio = row.waterlineRatio
     }
     const status = floatingProgressVisible
-      ? { text: '⚡ omtc · 正在唤起悬浮窗…', tone: 'neutral' as const }
+      ? { text: 'omtc · 正在唤起悬浮窗…', tone: 'neutral' as const }
       : statusLine(highest, config)
     const tooltip = compactAgents.map(agent => { const rule = rules()[agent]; return `${agent} ${rule.enabled ? tokenLabel(rule.maxContextTokens) + ' / ' + rule.maxTurnsInterval + '轮' : '已关闭'}` }).join(' · ') + ` · ${config.autoCompactEnabled ? '自动 /compact 开启' : '自动 /compact 关闭'}` + (config.botInjection.enabled ? ' · Bot 已同步 ' + botSyncStatus.syncedBots + '/' + botSyncStatus.totalBots : ' · Bot 注入已关闭') + (botSyncStatus.lastError ? ' · ' + botSyncStatus.lastError : '')
     const key = `${status.text}|${status.tone}|${tooltip}`
@@ -1323,7 +1323,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (signal.aborted) return
     const restoredWindow = await floating.restore(floatingPrefs(storedWindow))
     updateWindowState(restoredWindow)
-    if (storedWindow != null && !(Number(object(storedWindow).heightVersion) >= 2)) await persistWindow(restoredWindow)
+    if (storedWindow != null && !(Number(object(storedWindow).heightVersion) >= 3)) await persistWindow(restoredWindow)
     injectionScopeIndex = kernel.readInjectionScopeIndex()
     compactLogs = normalizeCompactLogs(storedLogs)
     cooldowns = normalizeCooldowns(storedCooldowns)

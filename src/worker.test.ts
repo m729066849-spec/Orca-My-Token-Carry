@@ -201,7 +201,7 @@ function createMockKernel(options?: {
 function fakeFloatingController() {
   let state = initialFloatingState()
   let foreground = true
-  let rect: FloatingBounds = { x: 2988, y: 740, w: 440, h: 780 }
+  let rect: FloatingBounds = { x: 2988, y: 740, w: 480, h: 820 }
   const listeners = new Set<(event: FloatingControllerEvent) => void>()
   const calls = { toggle: 0, launch: 0, dispose: 0 }
   function update(next: Partial<FloatingWindowSnapshot>) {
@@ -403,7 +403,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.4.1')
+  assert.equal(manifest.version, '0.5.0')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -587,9 +587,9 @@ if ($raw.Contains('WS_EX_APPWINDOW') -or $raw.Contains('SetWindowRgn')) { throw 
 test('floating window persists only compact coordinates and topmost; minimize restores and close relaunches', async () => {
   const fake = fakeFloatingController()
   const { worker, host } = await createFixture({ floating: fake.controller })
-  const compactBounds = { x: 2800, y: 730, w: 440, h: 780 }
+  const compactBounds = { x: 2800, y: 730, w: 480, h: 820 }
   try {
-    assert.deepEqual(floatingPrefs({ mode: 'wide', wideBounds: compactBounds, compactBounds: { ...compactBounds, w: 1020, h: 640 } }), { topmost: true, compactBounds, heightVersion: 2 })
+    assert.deepEqual(floatingPrefs({ mode: 'wide', wideBounds: compactBounds, compactBounds: { ...compactBounds, w: 1020, h: 640 } }), { topmost: true, compactBounds, heightVersion: 3 })
     await worker.command('dispatch.toggleFloating')
     await worker.request('window.getState')
     assert.equal((await worker.request('window.move', { x: 2800, y: 730 })).visible, true)
@@ -603,14 +603,14 @@ test('floating window persists only compact coordinates and topmost; minimize re
     assert.equal((await worker.request('window.getState')).visible, true)
     assert.equal(fake.calls.launch, 2)
     await worker.request('window.setTopmost', { value: false })
-    assert.deepEqual(host.data().storage.floatingWindow, { topmost: false, compactBounds, heightVersion: 2 })
+    assert.deepEqual(host.data().storage.floatingWindow, { topmost: false, compactBounds, heightVersion: 3 })
     await assert.rejects(worker.request('window.move', { x: NaN, y: 2 }), { code: 'invalid_params' })
     await assert.rejects(worker.request('window.move', { x: 1, y: 100001 }), { code: 'invalid_params' })
   } finally { await worker.deactivate() }
   const restarted = await createFixture({ storage: host.data().storage })
   try {
     assert.equal(restarted.runtime.floatingHttp.listening, false)
-    assert.deepEqual(floatingPrefs(await restarted.worker.request('window.getState')), { topmost: false, compactBounds, heightVersion: 2 })
+    assert.deepEqual(floatingPrefs(await restarted.worker.request('window.getState')), { topmost: false, compactBounds, heightVersion: 3 })
   } finally { await restarted.worker.deactivate() }
 })
 
@@ -2512,18 +2512,32 @@ test('native commands refresh the panel and persist topmost, position and resize
   const unsubscribe = bridge.events.subscribe(event => received.push(event))
   try {
     const migrated = host.data().storage.floatingWindow
-    assert.deepEqual(migrated, { topmost: true, positionedByUser: true, heightVersion: 2, compactBounds: { x: -400, y: 200, w: 440, h: 780 } })
+    assert.deepEqual(migrated, { topmost: true, positionedByUser: true, heightVersion: 3, compactBounds: { x: -400, y: 200, w: 480, h: 820 } })
     const snapshot = { ...initialFloatingState(), positionedByUser: true, resizedByUser: true,
-      compactBounds: { x: -420, y: 140, w: 440, h: 1040 } }
+      compactBounds: { x: -420, y: 140, w: 480, h: 1040 } }
     fake.native({ type: 'command', cmd: 'refresh' })
     assert.ok(received.includes('dispatch.refresh.requested'))
     fake.native({ type: 'placement', snapshot })
     fake.native({ type: 'command', cmd: 'topmost', topmost: false, snapshot })
     await worker.request('window.getState')
     assert.deepEqual(host.data().storage.floatingWindow, floatingPrefs({ ...snapshot, topmost: false }))
-    assert.equal(floatingPrefs({ resizedByUser: true, compactBounds: { ...snapshot.compactBounds, h: 600 } }).compactBounds?.h, 600)
-    assert.equal(floatingPrefs({ heightVersion: 2, compactBounds: { ...snapshot.compactBounds, h: 600 } }).compactBounds?.h, 600)
+    assert.equal(floatingPrefs({ resizedByUser: true, compactBounds: { ...snapshot.compactBounds, w: 440, h: 600 } }).compactBounds?.h, 600)
+    assert.equal(floatingPrefs({ resizedByUser: true, compactBounds: { ...snapshot.compactBounds, w: 440, h: 600 } }).compactBounds?.w, 480)
+    assert.equal(floatingPrefs({ resizedByUser: true, compactBounds: { ...snapshot.compactBounds, h: 420 } }).compactBounds?.h, 520)
+    assert.equal(floatingPrefs({ heightVersion: 3, compactBounds: { ...snapshot.compactBounds, h: 600 } }).compactBounds?.h, 600)
+    assert.deepEqual(
+      floatingPrefs({ topmost: true, heightVersion: 2, compactBounds: { x: -400, y: 200, w: 440, h: 780 } }),
+      { topmost: true, heightVersion: 3, compactBounds: { x: -400, y: 200, w: 480, h: 820 } }
+    )
   } finally { unsubscribe(); await worker.deactivate() }
+  const v2Restarted = await createFixture({ floating: fakeFloatingController().controller, storage: {
+    floatingWindow: { topmost: true, positionedByUser: true, heightVersion: 2, compactBounds: { x: -300, y: 120, w: 440, h: 780 } }
+  } })
+  try {
+    assert.deepEqual(v2Restarted.host.data().storage.floatingWindow, {
+      topmost: true, positionedByUser: true, heightVersion: 3, compactBounds: { x: -300, y: 120, w: 480, h: 820 }
+    })
+  } finally { await v2Restarted.worker.deactivate() }
 })
 
 if (process.platform === 'win32') test('native placement and Edge clipping use four DPI levels and clamp the on-screen height', () => {
@@ -2536,8 +2550,8 @@ if (process.platform === 'win32') test('native placement and Edge clipping use f
     '$anchor = New-Object OmtcWindow+RECT',
     '$anchor.Right=-10; $anchor.Top=1750',
     'foreach ($dpi in @(96,120,144,192)) {',
-    '  $width=[OmtcWindow]::Scale(440,$dpi); $height=[OmtcWindow]::Scale(780,$dpi)',
-    '  $r=[OmtcWindow]::CalculatePlacement($work,$anchor,$dpi,$false,0,0,780,$false)',
+    '  $width=[OmtcWindow]::Scale(480,$dpi); $height=[OmtcWindow]::Scale(820,$dpi)',
+    '  $r=[OmtcWindow]::CalculatePlacement($work,$anchor,$dpi,$false,0,0,820,$false)',
     '  if ($r.Left -ne (-10-$width) -or $r.Bottom -ne (1750-[OmtcWindow]::Scale(4,$dpi)) -or ($r.Bottom-$r.Top) -ne $height) { throw "DPI anchor failed" }',
     '  $insets=New-Object OmtcWindow+RECT',
     '  $insets.Left=[OmtcWindow]::Scale(7,$dpi); $insets.Right=$insets.Left; $insets.Bottom=$insets.Left; $insets.Top=[OmtcWindow]::Scale(30,$dpi)',
@@ -2546,17 +2560,17 @@ if (process.platform === 'win32') test('native placement and Edge clipping use f
     '  if (($v.Left+$insets.Left) -ne 0 -or ($v.Top+$insets.Top) -ne 0 -or ($v.Right-$insets.Right) -ne $width -or ($v.Bottom-$insets.Bottom) -ne $viewHeight) { throw "DPI clipping failed" }',
     '}',
     '$work.Bottom=780',
-    '$r=[OmtcWindow]::CalculatePlacement($work,$anchor,144,$true,-9000,9999,780,$false)',
+    '$r=[OmtcWindow]::CalculatePlacement($work,$anchor,144,$true,-9000,9999,820,$false)',
     'if ($r.Left -ne -2400 -or $r.Bottom -ne 780 -or $r.Top -ne -84) { throw "legacy growth clamp failed" }',
     '$r=[OmtcWindow]::CalculatePlacement($work,$anchor,144,$true,-9000,9999,1200,$true)',
     'if ($r.Bottom -ne 780 -or $r.Top -ne -120) { throw "resized height clamp failed" }',
     '$r=[OmtcWindow]::CalculatePlacement($work,$anchor,96,$true,-9000,0,30,$true)',
-    'if (($r.Bottom-$r.Top) -ne 500) { throw "minimum tracking height failed" }',
+    'if (($r.Bottom-$r.Top) -ne 520) { throw "minimum tracking height failed" }',
     '$start = [OmtcWindow]::CalculatePlacement($work,$anchor,96,$true,-450,20,600,$true)',
     '$top = [OmtcWindow]::CalculateVerticalResize($work,$start,96,-9999,$true)',
     '$bottom = [OmtcWindow]::CalculateVerticalResize($work,$start,96,9999,$false)',
     'if ($top.Top -ne $work.Top -or $top.Bottom -ne $start.Bottom -or $bottom.Bottom -ne $work.Bottom -or $bottom.Top -ne $start.Top) { throw "vertical edges clamp failed" }',
-    'if (($top.Right-$top.Left) -ne 440 -or ($bottom.Right-$bottom.Left) -ne 440) { throw "resize changed the width" }'
+    'if (($top.Right-$top.Left) -ne 480 -or ($bottom.Right-$bottom.Left) -ne 480) { throw "resize changed the width" }'
   ].join('\n')
   const result = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
     input: csharp, encoding: 'utf8', windowsHide: true, timeout: 10_000
@@ -2919,7 +2933,7 @@ test('v0.4 manifest changes only version and ships only the selected single-card
   assert.equal((html.match(/id="guard-rule-editor"/g) || []).length, 1)
   assert.equal(html.includes('guard-rules-accordion'), false)
   assert.equal(html.includes('cfg-max-context'), false)
-  for (const label of ['🔥 省流激进', '✨ 均衡推荐', '🌊 宽松长程', '客户端压缩规则', '冷却与全局高级设置', '包含等待输入会话']) assert.ok(html.includes(label), label)
+  for (const label of ['省流激进', '均衡推荐', '宽松长程', '客户端压缩规则', '冷却与全局高级设置', '包含等待输入会话']) assert.ok(html.includes(label), label)
   assert.equal(/\?{3}/.test(html), false)
   assert.ok(js.includes('row.effectiveRule?.maxContextTokens'))
   assert.ok(js.includes('row.waterlineTone'))
@@ -2945,4 +2959,223 @@ test('writes Codex thresholds only to the configured sandbox target', async () =
       assert.deepEqual(await readFile(unrelated), original)
     } finally { await worker.deactivate() }
   } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test('v0.5.0 ships zero literal Emoji across UI sources, native chrome, and runtime status bar', async () => {
+  const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
+  for (const rel of ['src/panel.html', 'src/panel-ui.js', 'src/panel.css']) {
+    const content = readFileSync(join(process.cwd(), rel), 'utf8')
+    assert.equal(emojiRegex.test(content), false, `Found literal Emoji in ${rel}`)
+  }
+  assert.equal(emojiRegex.test(CONTROLLER_SCRIPT), false, 'Found literal Emoji in CONTROLLER_SCRIPT')
+
+  const fixture = await createFixture({ raw: [measured('status-emoji-check', { agent: 'claude', currentContext: 180_000 })] })
+  try {
+    const statuses = fixture.host.callsOf('statusBar.update') as { text: string }[]
+    assert.ok(statuses.length > 0)
+    for (const status of statuses) {
+      assert.equal(emojiRegex.test(status.text), false, `Found Emoji in runtime status bar: ${status.text}`)
+      assert.ok(status.text.startsWith('omtc · '), `Unexpected status bar prefix: ${status.text}`)
+    }
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('v0.5.0 enforces Orca dark design tokens and paired GDI resource cleanup', () => {
+  const panelHtml = readFileSync(join(process.cwd(), 'src/panel.html'), 'utf8')
+  assert.ok(panelHtml.includes('<html lang="zh-CN" class="dark">'), 'Missing dark root class on src/panel.html')
+
+  const css = readFileSync(join(process.cwd(), 'src/panel.css'), 'utf8')
+  for (const token of [
+    '#0a0a0a', '#101010', '#171717', 'rgba(255, 255, 255, 0.071)',
+    '--radius-md: 8px', '--radius-sm: 6px', '--radius-xs: 2px', '@media (max-width: 439px)'
+  ]) {
+    assert.ok(css.includes(token), `Missing Orca token or breakpoint: ${token}`)
+  }
+  assert.equal(css.includes('html.light'), false, 'Found forbidden html.light override in src/panel.css')
+
+  for (const required of ['0x101010', '0x262626', 'CreateRoundRectRgn', 'FillRgn', 'FrameRgn', 'DeleteObject']) {
+    assert.ok(CONTROLLER_SCRIPT.includes(required), `Missing native chrome contract: ${required}`)
+  }
+  assert.equal(CONTROLLER_SCRIPT.includes('0x202229'), false, 'Found legacy header color 0x202229')
+  assert.equal(/\\u26a1/i.test(CONTROLLER_SCRIPT), false, 'Found legacy lightning escape in CONTROLLER_SCRIPT')
+  assert.equal(CONTROLLER_SCRIPT.includes('SetWindowRgn'), false, 'Found forbidden SetWindowRgn')
+})
+
+test('v0.5.0 cleans legacy Emoji routing rules into vector icons and preserves accordion state across SSE', () => {
+  const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
+  const js = readFileSync(join(process.cwd(), 'src/panel-ui.js'), 'utf8')
+  const source = js.replace(/\bvoid boot\(\)\s*$/, '')
+
+  const makeClassList = () => {
+    const set = new Set<string>()
+    return {
+      add: (...items: string[]) => items.forEach(item => set.add(item)),
+      remove: (...items: string[]) => items.forEach(item => set.delete(item)),
+      toggle: (item: string, force?: boolean) => {
+        const next = force === undefined ? !set.has(item) : Boolean(force)
+        if (next) set.add(item)
+        else set.delete(item)
+        return next
+      },
+      contains: (item: string) => set.has(item)
+    }
+  }
+
+  const makeStubEl = (id = '') => {
+    const listeners = new Map<string, ((event: any) => void)[]>()
+    const attrs = new Map<string, string>()
+    return {
+      id,
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      hidden: false,
+      checked: false,
+      disabled: false,
+      tabIndex: 0,
+      scrollTop: 0,
+      style: {} as Record<string, string>,
+      dataset: {} as Record<string, string>,
+      classList: makeClassList(),
+      addEventListener(type: string, fn: (event: any) => void) {
+        const list = listeners.get(type) ?? []
+        list.push(fn)
+        listeners.set(type, list)
+      },
+      dispatch(type: string, event: any) {
+        for (const fn of listeners.get(type) ?? []) fn(event)
+      },
+      setAttribute(name: string, val: string) { attrs.set(name, String(val)) },
+      getAttribute(name: string) { return attrs.get(name) ?? null },
+      querySelector() { return null },
+      querySelectorAll() { return [] },
+      closest() { return null },
+      contains() { return false },
+      focus() {},
+      remove() {}
+    }
+  }
+
+  const elements = new Map<string, ReturnType<typeof makeStubEl>>()
+  const getEl = (selector: string) => {
+    const key = selector.startsWith('#') ? selector.slice(1) : selector
+    let el = elements.get(key)
+    if (!el) {
+      el = makeStubEl(key)
+      elements.set(key, el)
+    }
+    return el
+  }
+
+  const pluginListeners = new Map<string, ((payload: any) => void)[]>()
+  const documentStub = {
+    documentElement: makeStubEl('html'),
+    activeElement: null,
+    querySelector: (sel: string) => getEl(sel),
+    querySelectorAll: () => [],
+    getElementById: (id: string) => getEl(id),
+    createElement: (tag: string) => makeStubEl(tag),
+    body: { appendChild() {} }
+  }
+
+  const sandbox: any = {
+    document: documentStub,
+    navigator: {},
+    structuredClone,
+    setTimeout,
+    clearTimeout,
+    Date,
+    JSON,
+    Array,
+    Object,
+    Set,
+    Map,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Math,
+    Promise,
+    orca: {
+      plugin: {
+        async request() { return {} },
+        on(name: string, fn: (payload: any) => void) {
+          const list = pluginListeners.get(name) ?? []
+          list.push(fn)
+          pluginListeners.set(name, list)
+          return { dispose() {} }
+        }
+      },
+      on() { return { dispose() {} } }
+    }
+  }
+  sandbox.window = sandbox
+
+  const api = runInNewContext(
+    `${source}\n;({ state, bindEvents, subscribeWorker, renderRoutingTab, legacyIconKey, stripEmojiText })`,
+    sandbox
+  )
+  assert.equal(documentStub.documentElement.classList.contains('dark'), true)
+  assert.equal(documentStub.documentElement.classList.contains('light'), false)
+  api.bindEvents()
+  api.subscribeWorker()
+
+  const legacyRule = {
+    id: 'legacy-probe',
+    icon: '\u{1F50D}',
+    taskName: '\u{1F50D} 只读探路与调研',
+    taskDesc: '仅做只读搜索定位',
+    primary: { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017', effort: '' },
+    fallbacks: [{ agent: 'codex', model: 'gpt-6.2-sol', effort: 'medium' }],
+    enabled: true
+  }
+  api.state.config = { ...api.state.config, routingRules: [legacyRule] }
+  api.state.draftConfig = structuredClone(api.state.config)
+  api.state.catalog = {
+    agents: [
+      { id: 'claude', name: 'Claude', default: false, models: [{ id: 'kk-gpt/deepseek-v4.1-flash-1017', label: 'DeepSeek Flash', isDefault: true, efforts: [] }] },
+      { id: 'codex', name: 'Codex', default: true, models: [{ id: 'gpt-6.2-sol', label: 'GPT 6.2', isDefault: true, efforts: [{ value: 'medium', label: 'Medium' }] }] }
+    ],
+    syncedAt: 1,
+    source: 'live'
+  }
+
+  api.renderRoutingTab()
+  const routingList = getEl('routing-list')
+  assert.ok(routingList.innerHTML.includes('<svg '), 'Expected inline SVG icon in rendered routing card')
+  assert.ok(routingList.innerHTML.includes('只读探路与调研'))
+  assert.equal(emojiRegex.test(routingList.innerHTML), false, 'Rendered routing HTML must contain zero Emoji')
+  assert.ok(routingList.innerHTML.includes('aria-expanded="false"'))
+
+  const bodyEl = makeStubEl('rule-body-0')
+  bodyEl.hidden = true
+  const cardEl = { querySelector: (sel: string) => sel === '.rule-body' ? bodyEl : null }
+  const summaryEl: any = {
+    dataset: { toggleRule: 'legacy-probe' },
+    attrs: new Map([['aria-expanded', 'false']]),
+    setAttribute(name: string, val: string) { this.attrs.set(name, String(val)) },
+    getAttribute(name: string) { return this.attrs.get(name) ?? null },
+    closest(sel: string) { return sel === '.rule-card' ? cardEl : null }
+  }
+  routingList.dispatch('click', {
+    target: {
+      closest: (sel: string) => sel === '[data-toggle-rule]' ? summaryEl : null
+    }
+  })
+
+  assert.equal(api.state.expandedRouteIds.has('legacy-probe'), true)
+  assert.equal(summaryEl.getAttribute('aria-expanded'), 'true')
+  assert.equal(bodyEl.hidden, false)
+
+  const sseConfigChanged = pluginListeners.get('dispatch.config.changed') ?? []
+  assert.equal(sseConfigChanged.length, 1)
+  sseConfigChanged[0]({
+    ...api.state.config,
+    routingRules: [{ ...legacyRule, taskName: '\u{1F50D} 只读探路与调研 · 已刷新' }]
+  })
+
+  assert.equal(api.state.expandedRouteIds.has('legacy-probe'), true)
+  assert.ok(routingList.innerHTML.includes('aria-expanded="true"'))
+  assert.ok(routingList.innerHTML.includes('只读探路与调研 · 已刷新'))
+  assert.equal(emojiRegex.test(routingList.innerHTML), false)
 })

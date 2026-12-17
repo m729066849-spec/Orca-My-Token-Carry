@@ -48,6 +48,11 @@
               <select id="filter-task" class="select" aria-label="按任务场景筛选"></select>
               <select id="filter-occupancy" class="select" aria-label="按头号占用元凶筛选"></select>
             </div>
+            <div class="session-sort-bar" role="group" aria-label="会话排序">
+              <button type="button" data-session-sort="recent" aria-pressed="true">最近活跃</button>
+              <button type="button" data-session-sort="total_tokens" aria-pressed="false">总用量最高</button>
+              <button type="button" data-session-sort="current_context" aria-pressed="false">当前水位</button>
+            </div>
           </div>
 
           <div id="session-list" class="session-list"></div>

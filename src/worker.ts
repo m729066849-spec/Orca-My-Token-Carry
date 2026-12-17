@@ -821,7 +821,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   function toSessionRow(row: LedgerSession): SessionRow {
     const { workspaceId: _ws, workspacePath: _path, paneKey: _pk, durationMs: _duration, toolCalls: _calls,
-      safePoint: _safe, pendingToolCalls: _pending, awaitingAgentReply: _awaiting, fileMtimeMs: _mtime, ...rest } = row
+      safePoint: _safe, pendingToolCalls: _pending, awaitingAgentReply: _awaiting, fileMtimeMs: _mtime,
+      claudeMessageUsage: _usage, ...rest } = row
     const rule = getRuleForAgent(rules(), row.agent)
     const idleMs = computeIdleMs(row)
     const idleGateEnabled = rule?.idleGateEnabled ?? false
@@ -1557,6 +1558,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         if (!hay.includes(q)) return false
       }
       return true
+    })
+
+    filtered.sort((left, right) => {
+      const byRecent = right.updatedAt - left.updatedAt
+      const byTotal = right.totalTokens - left.totalTokens
+      if (input.sortBy === 'current_context') {
+        return (right.currentContext ?? 0) - (left.currentContext ?? 0) || byTotal || byRecent
+      }
+      return input.sortBy === 'total_tokens' ? byTotal || byRecent : byRecent
     })
 
     const pageSize = Math.min(100, Math.max(5, Number.isSafeInteger(input.pageSize) ? input.pageSize! : PAGE_SIZE))

@@ -28,15 +28,27 @@ function guard() {
   const managesCodex = config.autoCompactEnabled && codex.enabled && requested
   const yielded = managesCodex && codex.idleGateEnabled
   const nativeEnabled = managesCodex && !codex.idleGateEnabled
-  const onlineSessions = Object.entries(config.compactRulesByAgent).map(([agent, effectiveRule]) => ({
-    key: agent + ':fixture', sessionId: 'fixture', orcaSessionId: agent, agent, title: '真实归属规则水位示例 · ' + agent,
-    workspace: '隔离UI夹具', liveKind: 'chat', liveState: 'working', isActivelyRunning: true, running: true,
-    currentContext: 120000, totalInputTokens: 50000000, turns: 10, toolSteps: 2, effectiveRule, ruleAgent: agent,
-    effectiveGuardEnabled: config.autoCompactEnabled && effectiveRule.enabled, waterlineRatio: 120000 / effectiveRule.maxContextTokens,
-    waterlineTone: 120000 / effectiveRule.maxContextTokens >= 0.75 ? 'warning' : 'success', needsCompact: false,
-    idleMs: 0, idleRequiredMs: effectiveRule.idleGateMinutes * 60_000, idleGateEnabled: effectiveRule.idleGateEnabled,
-    compactStatus: 'waterline_ok', compactCapability: agent === 'codex' && nativeEnabled ? 'engine_native_auto' : 'auto_supported'
-  }))
+  const onlineSessions = Object.entries(config.compactRulesByAgent).map(([agent, effectiveRule], index) => {
+    const currentContext = 120_000 + index * 10_000
+    const cachedInputTokens = 36_000_000 - index * 8_000_000
+    const freshInputTokens = 14_000_000 + index * 2_000_000
+    const totalOutputTokens = 2_000_000 + index * 500_000
+    const totalInputTokens = cachedInputTokens + freshInputTokens
+    const waterlineRatio = currentContext / effectiveRule.maxContextTokens
+    return {
+      key: agent + ':fixture', sessionId: 'fixture', orcaSessionId: agent, agent, title: '真实归属规则水位示例 · ' + agent,
+      workspace: '隔离UI夹具', liveKind: 'chat', liveState: 'working', isActivelyRunning: true, running: true,
+      currentContext, peakContext: 170_000, updatedAt: lastAgentReplyAt + (index === 1 ? 3 : index),
+      totalInputTokens, totalTokens: totalInputTokens + totalOutputTokens,
+      cachedInputTokens, freshInputTokens, totalOutputTokens, hasTokenBreakdown: true,
+      turns: 10, toolSteps: 2, effectiveRule, ruleAgent: agent, depthTier: 'deep_long', taskCategory: 'code_research',
+      dominantOccupancy: 'prompt_system', occupancyBreakdown: [], topConsumers: [], refetchMultiplier: Math.round(totalInputTokens / 170_000),
+      effectiveGuardEnabled: config.autoCompactEnabled && effectiveRule.enabled, waterlineRatio,
+      waterlineTone: waterlineRatio >= 0.75 ? 'warning' : 'success', needsCompact: false,
+      idleMs: 0, idleRequiredMs: effectiveRule.idleGateMinutes * 60_000, idleGateEnabled: effectiveRule.idleGateEnabled,
+      compactStatus: 'waterline_ok', compactCapability: agent === 'codex' && nativeEnabled ? 'engine_native_auto' : 'auto_supported'
+    }
+  })
   const agy = onlineSessions[0]
   const idleMs = Date.now() - lastAgentReplyAt
   if (agy.effectiveGuardEnabled && agy.idleGateEnabled && idleMs < agy.idleRequiredMs) {
@@ -53,7 +65,25 @@ function request(name, input) {
   calls.push({ name, input })
   if (name === 'dispatch.config.get') return config
   if (name === 'guard.getState') return guard()
-  if (name === 'dispatch.get') return { sessions: [], totalMatches: 0, page: 0, pageSize: 24, scanning: false, summary: { sessionCount: 3, onlineCount: 3, overThresholdCount: 0, totalTokens: 0, globalOccupancy: [], depthCounts: {} } }
+  if (name === 'dispatch.get') {
+    const rows = guard().onlineSessions.filter(row => row.sessionId === 'fixture' && row.key !== 'antigravity:idle')
+    const search = (input?.search ?? '').trim().toLowerCase()
+    const sessions = rows.filter(row =>
+      (!input?.depthTier || row.depthTier === input.depthTier) &&
+      (!input?.taskCategory || row.taskCategory === input.taskCategory) &&
+      (!input?.dominantOccupancy || row.dominantOccupancy === input.dominantOccupancy) &&
+      (!search || [row.title, row.workspace, row.agent].some(value => value.toLowerCase().includes(search))))
+    sessions.sort((left, right) => {
+      const byRecent = right.updatedAt - left.updatedAt
+      const byTotal = right.totalTokens - left.totalTokens
+      if (input?.sortBy === 'current_context') return right.currentContext - left.currentContext || byTotal || byRecent
+      return input?.sortBy === 'total_tokens' ? byTotal || byRecent : byRecent
+    })
+    const pageSize = 24
+    const summary = { sessionCount: rows.length, onlineCount: rows.length, overThresholdCount: 0,
+      totalTokens: rows.reduce((total, row) => total + row.totalTokens, 0), globalOccupancy: [], depthCounts: { deep_long: rows.length } }
+    return { sessions, totalMatches: sessions.length, page: 0, pageSize, scanning: false, summary }
+  }
   if (name === 'kernel.getModels') return { agents: [], syncedAt: Date.now(), source: 'fixture', syncing: false }
   if (name === 'dispatch.botSync.get') return botSyncStatus()
   if (name === 'dispatch.injections.patch') {

@@ -15,6 +15,8 @@ import {
   classifyDepthTier,
   classifyTaskCategory,
   extractRealUserPrompt,
+  readUsageIndex,
+  summarize,
   transcriptParser,
   type HistorySession,
   type LiveAgentInfo,
@@ -51,7 +53,8 @@ import {
   stripModelRouteGroupPrefix,
   type CallerIdentityKind,
   type KernelCatalog,
-  type OccupancyCategory
+  type OccupancyCategory,
+  type SessionSortBy
 } from './protocol'
 import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { planCompact } from './compact-channel'
@@ -412,7 +415,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.5.2')
+  assert.equal(manifest.version, '0.5.3')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -3288,7 +3291,177 @@ test('v0.5.1 Codex yields by default, retracts owned limits, and preserves exter
   } finally { await worker.deactivate() }
 })
 
-test('v0.5.1 compression tab preserves DOM IDs and renders presets, countdown, and Smart-Yield without literal Emoji', async () => {
+function assertTokenBreakdown(usage: Pick<Measurement, 'totalTokens' | 'totalInputTokens' | 'cachedInputTokens' | 'freshInputTokens' | 'totalOutputTokens'>,
+  cached: number, fresh: number, output: number): void {
+  assert.deepEqual([usage.cachedInputTokens, usage.freshInputTokens, usage.totalOutputTokens], [cached, fresh, output])
+  assert.equal(usage.totalInputTokens, cached + fresh)
+  assert.equal(usage.totalTokens, cached + fresh + output)
+}
+
+test('v0.5.3 Claude ignores synthetic and zero usage waterlines and skips sidechains', () => {
+  const parser = transcriptParser('claude', 'claude-usage')
+  const add = (row: Record<string, unknown>) => parser.add(JSON.stringify(row))
+  add({ type: 'user', uuid: 'main-turn', message: { content: 'Implement the change' } })
+  add({ type: 'assistant', message: { id: 'msg_main_usage', model: 'claude-opus', stop_reason: 'end_turn',
+    usage: { input_tokens: 10, cache_read_input_tokens: 60, cache_creation_input_tokens: 20, output_tokens: 10 } } })
+  add({ type: 'user', uuid: 'sidechain-turn', isSidechain: true, message: { content: 'Sidechain prompt' } })
+  add({ type: 'assistant', isSidechain: true, message: { id: 'msg_side_usage', usage: { input_tokens: 1000 },
+    content: [{ type: 'tool_use', id: 'sidechain-tool', name: 'Read' }] } })
+  add({ type: 'assistant', message: { id: 'msg_main_usage', model: '<synthetic>', usage: { input_tokens: 999, output_tokens: 1 } } })
+  add({ type: 'assistant', message: { id: 'msg_main_usage', usage: { input_tokens: 0, output_tokens: 0 } } })
+  const before = parser.finish()!
+  assert.equal(before.turns, 1)
+  assert.equal(before.safePoint, true)
+  assert.equal(before.currentContext, 90)
+  assert.equal(before.peakContext, 90)
+  assert.equal(before.hasTokenBreakdown, true)
+  assertTokenBreakdown(before, 60, 30, 10)
+
+  add({ type: 'system', subtype: 'compact_boundary', compactMetadata: { postTokens: 12 } })
+  const boundary = parser.finish()!
+  assert.equal(boundary.currentContext, 12)
+  assertTokenBreakdown(boundary, 60, 30, 10)
+  add({ type: 'assistant', message: { id: 'msg_after_compact', usage: { input_tokens: 20, cache_creation_input_tokens: 5, output_tokens: 5 } } })
+  assertTokenBreakdown(parser.finish()!, 60, 55, 15)
+})
+
+test('v0.5.3 Codex retains its waterline for duplicate totals and banks reset segments', () => {
+  const parser = transcriptParser('codex', 'codex-usage')
+  const addTokens = (lastInput: number, total: Record<string, number>) => parser.add(JSON.stringify({
+    type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: lastInput }, total_token_usage: total } }
+  }))
+  const firstTotal = { input_tokens: 100, cached_input_tokens: 80, output_tokens: 30, reasoning_output_tokens: 8 }
+  addTokens(80, firstTotal)
+  addTokens(0, firstTotal)
+  const before = parser.finish()!
+  assert.equal(before.currentContext, 80)
+  assert.equal(before.hasTokenBreakdown, true)
+  assertTokenBreakdown(before, 80, 20, 30)
+
+  addTokens(0, { input_tokens: 10, cached_input_tokens: 50, output_tokens: 4 })
+  const reset = parser.finish()!
+  assert.equal(reset.currentContext, 80)
+  assertTokenBreakdown(reset, 90, 20, 34)
+  addTokens(24, { input_tokens: 30, cached_input_tokens: 22, output_tokens: 8 })
+  const continued = parser.finish()!
+  assert.equal(continued.currentContext, 24)
+  assert.equal(continued.peakContext, 80)
+  assertTokenBreakdown(continued, 102, 28, 38)
+})
+
+test('v0.5.3 Codex merges distinct rollouts once and uses the latest rollout waterline and state', () => {
+  const rollout = (name: string, at: number, input: number, cache: number, close: boolean) => {
+    const parser = transcriptParser('codex', name)
+    parser.add(JSON.stringify({ type: 'session_meta', timestamp: at, payload: { id: 'one-thread', cwd: 'F:/project' } }))
+    parser.add(JSON.stringify({ type: 'event_msg', timestamp: at + 1, payload: { type: 'token_count', info: {
+      last_token_usage: { input_tokens: input }, total_token_usage: { input_tokens: input, cached_input_tokens: cache, output_tokens: 10 }
+    } } }))
+    parser.add(JSON.stringify({ type: 'event_msg', timestamp: at + 2, payload: { type: close ? 'task_complete' : 'task_started' } }))
+    return parser.finish()!
+  }
+  const first = rollout('old-rollout', 100, 100, 60, true)
+  const copy = { ...rollout('old-rollout-copy', 100, 100, 60, true), updatedAt: 250 }
+  const latest = rollout('new-rollout', 200, 40, 25, false)
+  const rows = assembleLedger([], workspaces, [latest, copy, first], [], [], configDefaults)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].currentContext, 40)
+  assert.equal(rows[0].peakContext, 100)
+  assert.equal(rows[0].updatedAt, 202)
+  assert.equal(rows[0].safePoint, false)
+  assertTokenBreakdown(rows[0], 85, 55, 20)
+})
+
+test('v0.5.3 Antigravity keeps cache, fresh input and output through CHECKPOINT and deduplicates steps', () => {
+  const parser = transcriptParser('antigravity', 'agy-usage')
+  const add = (row: Record<string, unknown>) => parser.add(JSON.stringify(row))
+  add({ type: 'PLANNER_RESPONSE', step_index: 1, input_tokens: 20, cache_read_tokens: 50, output_tokens: 10 })
+  add({ type: 'PLANNER_RESPONSE', step_index: 1, input_tokens: 20, cache_read_tokens: 50, output_tokens: 10 })
+  const before = parser.finish()!
+  assert.equal(before.currentContext, 70)
+  assert.equal(before.hasTokenBreakdown, true)
+  assertTokenBreakdown(before, 50, 20, 10)
+  add({ type: 'CHECKPOINT', step_index: 2, cache_read_tokens: 9 })
+  const boundary = parser.finish()!
+  assert.equal(boundary.currentContext, 0)
+  assertTokenBreakdown(boundary, 59, 20, 10)
+  add({ type: 'PLANNER_RESPONSE', step_index: 3, input_tokens: 30, output_tokens: 5 })
+  assertTokenBreakdown(parser.finish()!, 59, 50, 15)
+})
+
+test('v0.5.3 usage indexes provide actual token splits and history-only totals never estimate input', () => {
+  const claude = readUsageIndex('claude', { sessions: [{ sessionId: 'claude-index', totalInputTokens: 10,
+    totalCacheReadTokens: 60, totalCacheWriteTokens: 20, totalOutputTokens: 10 }] })
+  const codex = readUsageIndex('codex', { sessions: [{ sessionId: 'codex-index', totalInputTokens: 80,
+    totalCachedInputTokens: 100, totalOutputTokens: 10 }] })
+  const withoutUsage = transcriptParser('codex', 'codex-index')
+  withoutUsage.add(JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.2-sol' } }))
+  const emptyMeasurement = withoutUsage.finish()!
+  assertTokenBreakdown(emptyMeasurement, 0, 0, 0)
+  const exact = { ...history('history-with-details'), totalTokens: 150, totalInputTokens: 120, cachedInputTokens: 90 }
+  const rows = assembleLedger([history('total-only'), history('zero', { totalTokens: 0 }), exact], workspaces,
+    [emptyMeasurement], [...claude, ...codex], [], configDefaults)
+  const findRow = (id: string) => rows.find(row => row.sessionId === id)!
+  assert.equal(findRow('claude-index').hasTokenBreakdown, true)
+  assertTokenBreakdown(findRow('claude-index'), 60, 30, 10)
+  assertTokenBreakdown(findRow('codex-index'), 80, 0, 10)
+  assertTokenBreakdown(findRow('history-with-details'), 90, 30, 30)
+  const unknown = findRow('total-only')
+  assert.equal(unknown.hasTokenBreakdown, false)
+  assert.equal(unknown.totalTokens, 99_999)
+  assert.deepEqual([unknown.totalInputTokens, unknown.cachedInputTokens, unknown.freshInputTokens, unknown.totalOutputTokens, unknown.refetchMultiplier],
+    [0, 0, 0, 0, 0])
+  assert.equal(findRow('zero').hasTokenBreakdown, true)
+  assertTokenBreakdown(findRow('zero'), 0, 0, 0)
+})
+
+test('v0.5.3 Claude continuation deduplicates shared message IDs only for global usage in the same cwd', () => {
+  const continuation = (id: string, cwd: string, fresh?: number) => {
+    const parser = transcriptParser('claude', id)
+    const addUsage = (messageId: string, usage: Record<string, number>) => parser.add(JSON.stringify({
+      type: 'assistant', sessionId: id, cwd, message: { id: messageId, usage }
+    }))
+    addUsage('msg_shared_prefix', { input_tokens: 5, cache_creation_input_tokens: 5, cache_read_input_tokens: 80, output_tokens: 10 })
+    if (fresh !== undefined) {
+      addUsage('m1', { input_tokens: 10, output_tokens: 5 })
+      addUsage(id + '-distinct-tail', { input_tokens: fresh, output_tokens: 5 })
+    }
+    return parser.finish()!
+  }
+  const rows = assembleLedger([], workspaces, [
+    continuation('original', 'F:/project/', 20), continuation('clone', 'f:/PROJECT', 15), continuation('elsewhere', 'F:/other')
+  ], [], [], configDefaults)
+  assertTokenBreakdown(rows.find(row => row.sessionId === 'original')!, 80, 40, 20)
+  assertTokenBreakdown(rows.find(row => row.sessionId === 'clone')!, 80, 35, 20)
+  assertTokenBreakdown(rows.find(row => row.sessionId === 'elsewhere')!, 80, 10, 10)
+  assertTokenBreakdown(summarize(rows), 160, 75, 40)
+})
+
+test('v0.5.3 dispatch.get sorts the whole filtered ledger before slicing pages', async () => {
+  const fixtures: [string, number, number, number | undefined][] = [
+    ['sort-a', 8000, 100, 100], ['sort-b', 7000, 600, 400], ['sort-c', 6000, 600, 450], ['sort-d', 5000, 550, 450],
+    ['sort-e', 4000, 500, undefined], ['sort-f', 3000, 800, 80], ['sort-g', 2000, 700, 450], ['excluded', 9000, 900, 900]
+  ]
+  const { worker } = await createFixture({ raw: fixtures.map(([id, updatedAt, totalTokens, currentContext]) =>
+    measured(id, { updatedAt, totalTokens, totalInputTokens: totalTokens, currentContext })) })
+  try {
+    const readPage = async (sortBy?: SessionSortBy, page = 0) => {
+      const result = await worker.request('dispatch.get', { search: 'sort-', sortBy, page, pageSize: 5 })
+      assert.equal(result.totalMatches, 7)
+      return result.sessions.map((row: { sessionId: string }) => row.sessionId.replace('sort-', ''))
+    }
+    assert.deepEqual(await readPage(), ['a', 'b', 'c', 'd', 'e'])
+    assert.deepEqual(await readPage('total_tokens'), ['f', 'g', 'b', 'c', 'd'])
+    assert.deepEqual(await readPage('total_tokens', 1), ['e', 'a'])
+    assert.deepEqual(await readPage('current_context'), ['g', 'c', 'd', 'b', 'a'])
+    assert.deepEqual(await readPage('current_context', 1), ['f', 'e'])
+    assert.deepEqual(await readPage('recent', 1), ['f', 'g'])
+    assert.deepEqual(await readPage('invalid' as SessionSortBy), ['a', 'b', 'c', 'd', 'e'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('v0.5.3 compression tab preserves DOM IDs and renders presets, countdown, and Smart-Yield without literal Emoji', async () => {
   const baseline = spawnSync('git', ['show', '2d6eb7b7d0363bea573ae58b2caea2a76b901ac4:src/panel.html'], { encoding: 'utf8' })
   assert.equal(baseline.status, 0)
   const ids = (html: string) => Array.from(html.matchAll(/\bid="([^"]+)"/g), match => match[1])
@@ -3297,6 +3470,10 @@ test('v0.5.1 compression tab preserves DOM IDs and renders presets, countdown, a
   assert.equal(legacyIds.size, 96)
   assert.deepEqual(ids(html).filter(id => legacyIds.has(id)), [...legacyIds])
   for (const id of ['guard-idle-card', 'guard-rule-idle-enabled', 'guard-rule-idle-minutes-range', 'guard-rule-idle-minutes']) assert.ok(ids(html).includes(id))
+  const previous = spawnSync('git', ['show', '2a32356:src/panel.html'], { encoding: 'utf8' })
+  assert.equal(previous.status, 0)
+  assert.equal(ids(previous.stdout).length, 100)
+  assert.deepEqual(ids(html), ids(previous.stdout))
   assert.match(html, /id="nav-guard"[^>]+>压缩</)
   assert.deepEqual(Array.from(html.matchAll(/data-idle-preset="(\d+)"/g), match => match[1]), ['2', '3', '5', '10'])
   const tracked = spawnSync('git', ['ls-files', '-z'], { encoding: 'utf8' })
@@ -3355,6 +3532,104 @@ test('v0.5.1 compression tab preserves DOM IDs and renders presets, countdown, a
   assert.deepEqual(structuredClone(requests), [{ idleGateMinutes: 10 }])
   api.setActiveTab('anatomy')
   assert.equal(tick, undefined)
+})
+
+test('v0.5.3 panel renders all three token views and switches sorting without replacing the overview pool', async () => {
+  const source = readFileSync('src/panel-ui.js', 'utf8').replace(/void boot\(\)\s*$/, '')
+  const makeElement = () => {
+    const listeners = new Map<string, () => void>()
+    const attributes = new Map<string, string>()
+    return {
+      innerHTML: '', textContent: '', dataset: {} as Record<string, string>,
+      classList: { add() {}, remove() {}, toggle() {} },
+      querySelectorAll() { return [] },
+      addEventListener(type: string, callback: () => void) { listeners.set(type, callback) },
+      click() { listeners.get('click')?.() },
+      setAttribute(name: string, value: string) { attributes.set(name, value) },
+      getAttribute(name: string) { return attributes.get(name) }
+    }
+  }
+  const elements = new Map<string, ReturnType<typeof makeElement>>()
+  const element = (selector: string) => {
+    if (!elements.has(selector)) elements.set(selector, makeElement())
+    return elements.get(selector)!
+  }
+  const html = readFileSync('src/panel.html', 'utf8')
+  const sortButtons = Array.from(html.matchAll(/data-session-sort="([^"]+)" aria-pressed="([^"]+)"/g), match => {
+    const button = makeElement()
+    button.dataset.sessionSort = match[1]
+    button.setAttribute('aria-pressed', match[2])
+    return button
+  })
+  assert.deepEqual(sortButtons.map(button => button.dataset.sessionSort), ['recent', 'total_tokens', 'current_context'])
+  const requests: { query: unknown; resolve: (value: unknown) => void }[] = []
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  const row = {
+    key: 'codex:case', title: 'Known usage', agent: 'codex', workspace: 'Test', running: true, turns: 3,
+    compactStatus: 'waiting_idle', needsCompact: true, isActivelyRunning: true, idleGateEnabled: true,
+    idleMs: 12_000, idleRequiredMs: 300_000, effectiveRule: rules.codex, waterlineTone: 'danger',
+    currentContext: 40, peakContext: 50, totalTokens: 100, totalInputTokens: 90, hasTokenBreakdown: true,
+    cachedInputTokens: 60, freshInputTokens: 30, totalOutputTokens: 10, occupancyBreakdown: [], topConsumers: []
+  }
+  const unknown = { ...row, key: 'codex:history', title: 'History only', totalTokens: 200, totalInputTokens: 0,
+    cachedInputTokens: 0, freshInputTokens: 0, totalOutputTokens: 0, hasTokenBreakdown: false }
+  const page = (sessions: typeof row[]) => ({ sessions, totalMatches: sessions.length, page: 0, pageSize: 24,
+    summary: { sessionCount: 2, onlineCount: 2, overThresholdCount: 1, totalTokens: 300, depthCounts: {} } })
+  const api = runInNewContext(source + '\n;({ state, bindEvents, fetchLedger, getSessionTokenBreakdown, renderSessionDrawer, renderGuardTab })', {
+    document: {
+      querySelector: element, getElementById: (id: string) => element('#' + id),
+      querySelectorAll: (selector: string) => selector === '[data-session-sort]' ? sortButtons : []
+    },
+    structuredClone, setTimeout, clearTimeout, setInterval() { return 1 }, clearInterval() {},
+    orca: { plugin: { request(name: string, query: unknown) {
+      assert.equal(name, 'dispatch.get')
+      return new Promise(resolve => requests.push({ query, resolve }))
+    } } }
+  })
+  assert.deepEqual(structuredClone(api.getSessionTokenBreakdown({ totalTokens: 100, totalInputTokens: 75 })), {
+    total: 100, cached: 0, fresh: 75, output: 25, cachePct: 0, freshPct: 75, outputPct: 25, breakdownKnown: true
+  })
+  api.bindEvents()
+  const initial = api.fetchLedger()
+  requests[0].resolve(page([row, unknown]))
+  await initial
+  const cards = element('#session-list').innerHTML
+  assert.match(cards, /累计总用量/)
+  assert.match(cards, /缓存 60 \(60%\).*新输入 30.*输出 10/)
+  assert.match(cards, /历史记录未含输入\/缓存\/输出明细/)
+
+  const drawer = api.renderSessionDrawer(row)
+  assert.match(drawer, /全生命周期 Token 构成/)
+  assert.match(drawer, /class="token-part cached" style="width:60%"/)
+  assert.match(drawer, /class="token-part fresh" style="width:30%"/)
+  assert.match(drawer, /class="token-part output" style="width:10%"/)
+  assert.match(drawer, /\/compact 仅回落当前单次窗口/)
+  assert.match(api.renderSessionDrawer(unknown), /历史记录未含输入\/缓存\/输出明细/)
+
+  api.state.guard = { compactRulesByAgent: rules, onlineSessions: [row, unknown] }
+  api.renderGuardTab()
+  const waterline = element('#online-waterline-list').innerHTML
+  assert.match(waterline, /当前单次窗口/)
+  assert.match(waterline, /累计总用量/)
+  assert.match(waterline, /缓存 60 \(60%\).*新输入 30.*输出 10.*仅计累计审计/)
+  assert.match(waterline, /历史记录未含输入\/缓存\/输出明细/)
+  assert.match(waterline, /超限 · 等静默/)
+  assert.match(waterline, /data-guard-idle-elapsed="codex:case"/)
+
+  const staleRecent = api.fetchLedger()
+  api.state.query.page = 2
+  sortButtons[1].click()
+  assert.equal(api.state.query.page, 0)
+  assert.equal(api.state.query.sortBy, 'total_tokens')
+  assert.equal(sortButtons[0].getAttribute('aria-pressed'), 'false')
+  assert.equal(sortButtons[1].getAttribute('aria-pressed'), 'true')
+  assert.deepEqual(structuredClone(requests[2].query), { page: 0, sortBy: 'total_tokens', search: '', depthTier: '', taskCategory: '', dominantOccupancy: '' })
+  requests[2].resolve(page([unknown]))
+  await waitForFixture(() => api.state.ledger.sessions[0].key === unknown.key, 'The sort did not update the rendered page')
+  requests[1].resolve(page([{ ...row, key: 'codex:stale' }]))
+  await staleRecent
+  assert.equal(api.state.ledger.sessions[0].key, unknown.key)
+  assert.deepEqual(structuredClone(api.state.overviewPool.map((session: typeof row) => session.key)), [row.key, unknown.key])
 })
 
 test('v0.5.0 ships zero literal Emoji across UI sources, native chrome, and runtime status bar', async () => {

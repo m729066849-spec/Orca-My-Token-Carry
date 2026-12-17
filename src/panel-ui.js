@@ -218,7 +218,7 @@ const DEFAULT_RULES = [
 
 const state = {
   activeTab: 'anatomy',
-  query: { search: '', depthTier: '', taskCategory: '', dominantOccupancy: '', page: 0 },
+  query: { search: '', depthTier: '', taskCategory: '', dominantOccupancy: '', page: 0, sortBy: 'recent' },
   ledger: null,
   overviewPool: [],
   config: createDefaultConfig(),
@@ -274,6 +274,26 @@ function fmtTokens(n) {
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`
   if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`
   return String(Math.round(num))
+}
+
+function getSessionTokenBreakdown(row) {
+  const tokenCount = value => Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
+  const total = tokenCount(row.totalTokens)
+  if (row.hasTokenBreakdown === false && total > 0) return { total, breakdownKnown: false }
+  const input = Math.min(total, tokenCount(row.totalInputTokens))
+  const cached = Math.min(input, tokenCount(row.cachedInputTokens))
+  const fresh = row.freshInputTokens ?? input - cached
+  const output = row.totalOutputTokens ?? total - input
+  const percent = value => total > 0 ? value / total * 100 : 0
+  return { total, cached, fresh, output, cachePct: percent(cached), freshPct: percent(fresh), outputPct: percent(output), breakdownKnown: true }
+}
+
+const UNKNOWN_TOKEN_BREAKDOWN = '历史记录未含输入/缓存/输出明细'
+
+function renderTokenSummary(breakdown) {
+  if (!breakdown.breakdownKnown) return UNKNOWN_TOKEN_BREAKDOWN
+  const { cached, fresh, output, cachePct } = breakdown
+  return `<span>缓存 ${fmtTokens(cached)} (${Number(cachePct.toFixed(1))}%)</span><span>· 新输入 ${fmtTokens(fresh)}</span><span>· 输出 ${fmtTokens(output)}</span>`
 }
 
 function fmtRelTime(ts) {
@@ -560,8 +580,7 @@ function renderOccBarHtml(items, small = false) {
 }
 
 function getOverviewFocusSessions() {
-  const source = state.overviewPool.length ? state.overviewPool : (state.ledger?.sessions || [])
-  return [...source]
+  return [...state.overviewPool]
     .filter(r => r.refetchMultiplier > 0 || r.totalTokens > 0 || r.needsCompact)
     .sort((a, b) =>
       (b.needsCompact ? 1 : 0) - (a.needsCompact ? 1 : 0) ||
@@ -658,8 +677,23 @@ function renderOverview() {
 }
 
 function renderSessionDrawer(row) {
-  const breakdownHtml = (row.occupancyBreakdown || []).map(item => {
-    const meta = OCC_META[item.category]
+  const tokens = getSessionTokenBreakdown(row)
+  const sessionId = String(row.sessionId ?? '')
+  const tokenParts = [
+    { label: '缓存命中', count: tokens.cached, percent: tokens.cachePct, kind: 'cached' },
+    { label: '新输入', count: tokens.fresh, percent: tokens.freshPct, kind: 'fresh' },
+    { label: '输出', count: tokens.output, percent: tokens.outputPct, kind: 'output' }
+  ]
+  const tokenChart = tokens.breakdownKnown ? `
+    <div class="token-breakdown-track" aria-hidden="true">
+      ${tokenParts.map(part => `<span class="token-part ${part.kind}" style="width:${part.percent}%"></span>`).join('')}
+    </div>
+    <div class="token-breakdown-legend">
+      ${tokenParts.map(part => `<div><span class="token-part ${part.kind}" aria-hidden="true"></span>${part.label}<strong class="mono">${fmtTokens(part.count)}</strong></div>`).join('')}
+    </div>` : `<div class="token-summary">${UNKNOWN_TOKEN_BREAKDOWN}</div>`
+  const occupancy = Array.isArray(row.occupancyBreakdown) ? row.occupancyBreakdown : []
+  const breakdownHtml = occupancy.map(item => {
+    const meta = OCC_META[item.category] || OCC_META.prompt_system
     return `
       <div class="breakdown-cell">
         <div class="breakdown-top">
@@ -680,7 +714,7 @@ function renderSessionDrawer(row) {
     `
   }).join('')
 
-  const consumersHtml = row.topConsumers && row.topConsumers.length
+  const consumersHtml = Array.isArray(row.topConsumers) && row.topConsumers.length
     ? row.topConsumers.map((item, idx) => {
         const meta = OCC_META[item.category] || OCC_META.prompt_system
         return `
@@ -719,6 +753,12 @@ function renderSessionDrawer(row) {
         </div>
         ${quickOpenBtns}
       </div>
+      <div class="drawer-token-breakdown">
+        <div class="drawer-section-title">全生命周期 Token 构成</div>
+        <div class="drawer-token-total"><span>累计总用量</span><strong class="mono">${fmtTokens(tokens.total)}</strong></div>
+        ${tokenChart}
+        <div class="token-summary">/compact 仅回落当前单次窗口，累计总耗持续保留</div>
+      </div>
       <div>
         <div class="drawer-section-title">7 类内容占用精确剖析</div>
         <div class="breakdown-grid">${breakdownHtml}</div>
@@ -728,7 +768,7 @@ function renderSessionDrawer(row) {
         <div class="consumer-list">${consumersHtml}</div>
       </div>
       <div class="drawer-footer">
-        <span class="muted-text mono" title="${esc(row.sessionId)}">ID: ${esc(row.sessionId.slice(0, 14))}</span>
+        <span class="muted-text mono" title="${esc(sessionId)}">ID: ${esc(sessionId.slice(0, 14) || '—')}</span>
         ${compactBtn}
       </div>
     </div>
@@ -765,6 +805,7 @@ function renderSessions() {
     const multText = row.refetchMultiplier > 0 ? `×${row.refetchMultiplier.toFixed(1)}` : '—'
     const multCls = row.refetchMultiplier >= 12 ? 'hot' : row.refetchMultiplier >= 6 ? 'warm' : ''
     const ctxCls = row.needsCompact ? 'hot' : row.waterlineRatio >= 0.75 ? 'warm' : ''
+    const tokenBreakdown = getSessionTokenBreakdown(row)
 
     return `
       <article class="session-card ${expanded ? 'expanded' : ''} ${row.needsCompact ? 'needs-compact' : ''}">
@@ -787,12 +828,16 @@ function renderSessions() {
 
           <div class="session-metrics">
             <div class="metric-cell">
-              <span class="metric-k">轮次</span>
-              <span class="metric-v">${row.estimatedTurns ? '约 ' : ''}${row.turns} 轮</span>
+              <span class="metric-k">累计总用量</span>
+              <span class="metric-v">${fmtTokens(tokenBreakdown.total)}</span>
             </div>
             <div class="metric-cell">
               <span class="metric-k">当前 / 峰值上下文</span>
               <span class="metric-v ${ctxCls}">${ctxText}</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-k">轮次</span>
+              <span class="metric-v">${row.estimatedTurns ? '约 ' : ''}${row.turns} 轮</span>
             </div>
             <div class="metric-cell">
               <span class="metric-k">重刷倍率</span>
@@ -800,6 +845,7 @@ function renderSessions() {
             </div>
           </div>
 
+          <div class="token-summary">${renderTokenSummary(tokenBreakdown)}</div>
           ${renderOccBarHtml(row.occupancyBreakdown, true)}
 
           <div class="dominant-hint">
@@ -1796,6 +1842,7 @@ function renderGuardTab() {
     `
   } else {
     waterList.innerHTML = online.map(row => {
+      const tokenBreakdown = getSessionTokenBreakdown(row)
       const pct = Math.min(100, Math.round((row.waterlineRatio || 0) * 100))
       const tone = row.waterlineTone === 'danger' ? 'over' : row.waterlineTone === 'warning' ? 'warn' : 'ok'
       const maxCtx = row.effectiveRule?.maxContextTokens ?? 0
@@ -1837,8 +1884,9 @@ function renderGuardTab() {
               <span class="waterline-metric-v mono ${tone === 'over' ? 'hot' : tone === 'warn' ? 'warm' : ''}">${fmtTokens(row.currentContext)} / ${fmtTokens(maxCtx)} · ${row.turns} / ${maxTurns} 轮${toolStepsSuffix}</span>
             </div>
             <div class="waterline-metric-line">
-              <span class="waterline-metric-k">累计工作量</span>
-              <span class="waterline-metric-v mono">${fmtTokens(row.totalInputTokens)}<span class="waterline-metric-note">仅计账单/审计，不参与单轮水位超限</span></span>
+              <span class="waterline-metric-k">累计总用量</span>
+              <span class="waterline-metric-v mono">${fmtTokens(tokenBreakdown.total)}</span>
+              <span class="waterline-metric-note token-summary">${renderTokenSummary(tokenBreakdown)}<span>（仅计累计审计，不触发单轮超限）</span></span>
             </div>
             ${row.idleGateEnabled ? `<div class="waterline-metric-line"><span class="waterline-metric-k">空闲静默</span><span class="waterline-metric-v mono" data-guard-idle-elapsed="${esc(row.key)}">${guardIdleMetric(row)}</span></div>` : ''}
           </div>
@@ -1917,20 +1965,23 @@ function renderGuardTab() {
   }
 }
 
+let ledgerFetchSequence = 0
 async function fetchLedger() {
+  const sequence = ++ledgerFetchSequence
+  const query = { ...state.query }
   try {
-    state.ledger = await orca.plugin.request('dispatch.get', { ...state.query })
-    const unfiltered = !state.query.search && !state.query.depthTier && !state.query.taskCategory &&
-      !state.query.dominantOccupancy && state.query.page === 0
-    if (unfiltered) {
-      state.overviewPool = state.ledger.sessions || []
-    }
+    const ledger = await orca.plugin.request('dispatch.get', query)
+    const defaultOverview = query.sortBy === 'recent' && !query.search && !query.depthTier &&
+      !query.taskCategory && !query.dominantOccupancy && query.page === 0
+    if (sequence !== ledgerFetchSequence) return
+    state.ledger = ledger
+    if (defaultOverview) state.overviewPool = ledger.sessions || []
     renderTabBadges()
     renderOverview()
     renderSessions()
     if (state.activeTab === 'guard') renderGuardTab()
   } catch (err) {
-    showToast(`加载会话失败: ${err?.message || err}`, 'err')
+    if (sequence === ledgerFetchSequence) showToast(`加载会话失败: ${err?.message || err}`, 'err')
   }
 }
 
@@ -2286,6 +2337,16 @@ function bindEvents() {
     state.query.page = 0
     void fetchLedger()
   })
+
+  const sortButtons = document.querySelectorAll('[data-session-sort]')
+  for (const button of sortButtons) {
+    button.addEventListener('click', () => {
+      state.query.sortBy = button.dataset.sessionSort
+      state.query.page = 0
+      for (const option of sortButtons) option.setAttribute('aria-pressed', String(option === button))
+      void fetchLedger()
+    })
+  }
 
   // Overview clicks (KPI quick filter + legend filter)
   $('#global-overview').addEventListener('click', (e) => {

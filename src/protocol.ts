@@ -325,6 +325,10 @@ export type SessionRow = {
   peakContext: number | null
   totalInputTokens: number
   totalTokens: number
+  cachedInputTokens?: number
+  freshInputTokens?: number
+  totalOutputTokens?: number
+  hasTokenBreakdown?: boolean
   refetchMultiplier: number
   toolOutputBytes: number
   depthTier: DepthTier
@@ -353,15 +357,22 @@ export type Summary = {
   megaSnowballCount: number
   burstHeavyCount: number
   totalTokens: number
+  totalInputTokens?: number
+  cachedInputTokens?: number
+  freshInputTokens?: number
+  totalOutputTokens?: number
   globalOccupancy: OccupancyItem[]
   depthCounts: Record<DepthTier, number>
 }
+
+export type SessionSortBy = 'recent' | 'total_tokens' | 'current_context'
 
 export type LedgerQuery = {
   search?: string
   depthTier?: DepthTier | ''
   taskCategory?: TaskCategory | ''
   dominantOccupancy?: OccupancyCategory | ''
+  sortBy?: SessionSortBy
   page?: number
   pageSize?: number
 }

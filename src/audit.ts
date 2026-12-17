@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import type { HostResult } from 'orca/host'
 import type { BotChatInfo } from './kernel'
 import type { SessionLink } from './session-links'
@@ -64,6 +65,13 @@ export type Measurement = {
   toolSteps?: number
   totalInputTokens?: number
   totalTokens?: number
+  cachedInputTokens?: number
+  freshInputTokens?: number
+  totalOutputTokens?: number
+  hasTokenBreakdown?: boolean
+  hasRecordedTokenUsage?: boolean
+  rolloutStart?: string
+  claudeMessageUsage?: ReadonlyMap<string, TokenSample>
   currentContext?: number
   peakContext?: number
   toolOutputBytes: number
@@ -89,6 +97,7 @@ export type LedgerSession = Omit<SessionRow, 'compactCapability' | 'compactStatu
   awaitingAgentReply: boolean
   safePoint: boolean
   fileMtimeMs?: number
+  claudeMessageUsage?: { cwd: string; samples: ReadonlyMap<string, TokenSample> }
 }
 
 type Entry = Record<string, unknown>
@@ -528,7 +537,31 @@ function emptyMeasurement(agent: SourceAgent, id: string): Measurement {
   }
 }
 
-type TokenSample = { input: number; total: number }
+type TokenSample = { input: number; total: number; cached: number; fresh: number; output: number }
+
+function tokenSample(input: number, total: number, cacheRead: number): TokenSample {
+  const cached = Math.min(input, cacheRead)
+  return { input, total, cached, fresh: input - cached, output: total - input }
+}
+
+function writeSample(target: Measurement, sample: TokenSample): void {
+  target.totalInputTokens = sample.input
+  target.totalTokens = sample.total
+  target.cachedInputTokens = sample.cached
+  target.freshInputTokens = sample.fresh
+  target.totalOutputTokens = sample.output
+  target.hasTokenBreakdown = true
+}
+
+function addSamples(left: TokenSample, right: TokenSample): TokenSample {
+  return tokenSample(left.input + right.input, left.total + right.total, left.cached + right.cached)
+}
+
+function measurementSample(source: Measurement): TokenSample {
+  const input = count(source.totalInputTokens)
+  const total = Math.max(count(source.totalTokens), input + count(source.totalOutputTokens))
+  return tokenSample(input, total, count(source.cachedInputTokens))
+}
 
 export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   const result = emptyMeasurement(agent, fallbackId)
@@ -542,12 +575,12 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   const consumers = new Map<string, ConsumerRecord>()
   const steps = new Set<number>()
   const turns = new Set<string>()
-  const claudeUsage = new Map<string, TokenSample>()
+  const claudeUsage = new Map<string, TokenSample & { messageId?: string }>()
   const touchedPathSet = new Set<string>()
   let lastRequestTokens: number | undefined
   let peakRequestTokens = 0
-  let codexTotal: number | undefined
-  let codexTotalInput: number | undefined
+  let codexBanked = tokenSample(0, 0, 0)
+  let codexSegment: TokenSample | undefined
   let codexTotalsKey = ''
   let userTurns = 0
   let codexResponseUserTurns = 0
@@ -648,8 +681,7 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
   }
 
   function applySample(target: Measurement, sample: TokenSample): void {
-    target.totalInputTokens = (target.totalInputTokens ?? 0) + sample.input
-    target.totalTokens = (target.totalTokens ?? 0) + sample.total
+    writeSample(target, addSamples(measurementSample(target), sample))
   }
 
   function recordRequestWaterline(input: number): void {
@@ -716,12 +748,15 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     lastAgentReplyAt = Math.max(lastAgentReplyAt, at)
     const model = modelName(message.model)
     if (model && !model.startsWith('synthetic')) result.model = model
-    const id = str(message.id) || rowId
+    const messageId = str(message.id)
+    const id = messageId || rowId
     const tokens = object(message.usage)
-    if (Object.keys(tokens).length) {
-      const input = count(tokens.input_tokens) + count(tokens.cache_read_input_tokens) + count(tokens.cache_creation_input_tokens)
+    const cacheRead = count(tokens.cache_read_input_tokens)
+    const input = count(tokens.input_tokens) + cacheRead + count(tokens.cache_creation_input_tokens)
+    const output = count(tokens.output_tokens)
+    if (String(message.model || '') !== '<synthetic>' && (input > 0 || output > 0)) {
       lastRequestTokens = input
-      claudeUsage.set(id, { input, total: input + count(tokens.output_tokens) })
+      claudeUsage.set(id, { ...tokenSample(input, input + output, cacheRead), messageId })
     }
 
     let replyBytes = 0
@@ -786,18 +821,19 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       const info = object(payload.info)
       const total = object(info.total_token_usage)
       const last = object(info.last_token_usage)
-      const hasTotal = Object.keys(total).length > 0
+      const hasTotal = [total.input_tokens, total.output_tokens, total.total_tokens].some(value => typeof value === 'number')
       const totalKey = JSON.stringify(total)
-      if (Object.keys(last).length) {
+      const isNewTotal = !hasTotal || totalKey !== codexTotalsKey
+      if (Object.keys(last).length && isNewTotal) {
         const input = count(last.input_tokens)
-        if (!hasTotal || totalKey !== codexTotalsKey) {
-          applySample(result, { input, total: input + count(last.output_tokens) })
-        }
-        recordRequestWaterline(input)
+        if (!hasTotal) applySample(result, tokenSample(input, input + count(last.output_tokens), count(last.cached_input_tokens)))
+        if (input > 0) recordRequestWaterline(input)
       }
-      if (hasTotal) {
-        codexTotalInput = count(total.input_tokens)
-        codexTotal = count(total.input_tokens) + count(total.output_tokens) || count(total.total_tokens)
+      if (hasTotal && isNewTotal) {
+        const input = count(total.input_tokens)
+        const sample = tokenSample(input, input + count(total.output_tokens) || count(total.total_tokens), count(total.cached_input_tokens))
+        if (codexSegment && sample.total < codexSegment.total) codexBanked = addSamples(codexBanked, codexSegment)
+        codexSegment = sample
         codexTotalsKey = totalKey
       }
     } else if (row.type === 'response_item') {
@@ -870,9 +906,10 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
 
     const model = modelName(row.model)
     if (model) result.model = model
-    if (typeof row.input_tokens === 'number' || typeof row.output_tokens === 'number') {
-      const input = count(row.input_tokens) + count(row.cache_read_tokens)
-      applySample(result, { input, total: input + count(row.output_tokens) })
+    if (typeof row.input_tokens === 'number' || typeof row.output_tokens === 'number' || typeof row.cache_read_tokens === 'number') {
+      const cacheRead = count(row.cache_read_tokens)
+      const input = count(row.input_tokens) + cacheRead
+      applySample(result, tokenSample(input, input + count(row.output_tokens), cacheRead))
       if (!compactBoundary) recordRequestWaterline(input)
     }
 
@@ -920,6 +957,8 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
     add(line: string) {
       let row: Entry
       try { row = object(JSON.parse(line)) } catch { return }
+      if (agent === 'claude' && Boolean(row.isSidechain)) return
+      if (agent === 'codex' && !result.rolloutStart) result.rolloutStart = createHash('sha256').update(line.trim()).digest('hex')
       event++
       const at = timestamp(row.timestamp ?? row.created_at)
       missingLatestTimestamp = !at
@@ -973,16 +1012,20 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
           }))
       }
       if (agent === 'claude') {
+        const messageUsage = new Map<string, TokenSample>()
         for (const sample of claudeUsage.values()) {
           applySample(snapshot, sample)
           snapshot.peakContext = Math.max(snapshot.peakContext ?? 0, sample.input)
+          if (sample.messageId && sample.messageId.length >= 12) messageUsage.set(sample.messageId, sample)
         }
+        if (messageUsage.size) snapshot.claudeMessageUsage = messageUsage
       }
       snapshot.currentContext = lastRequestTokens
       if (lastRequestTokens !== undefined) snapshot.peakContext = Math.max(peakRequestTokens, snapshot.peakContext ?? 0)
-      if (agent === 'codex' && codexTotal !== undefined) {
-        snapshot.totalTokens = codexTotal
-        if (codexTotalInput !== undefined) snapshot.totalInputTokens = codexTotalInput
+      if (agent === 'codex' && codexSegment) writeSample(snapshot, addSamples(codexBanked, codexSegment))
+      if (snapshot.totalTokens === undefined) {
+        writeSample(snapshot, tokenSample(0, 0, 0))
+        snapshot.hasRecordedTokenUsage = false
       }
       return snapshot
     }
@@ -1004,10 +1047,10 @@ export function readUsageIndex(agent: 'claude' | 'codex', json: unknown): Measur
     result.model = modelName(row.model ?? row.primaryModel)
     result.cwd = str(row.lastCwd) || undefined
     if (typeof row.turnCount === 'number') result.turns = count(row.turnCount)
-    const input = count(row.totalInputTokens) + (agent === 'claude' ? count(row.totalCacheReadTokens) + count(row.totalCacheWriteTokens) : 0)
-    const output = count(row.totalOutputTokens)
-    result.totalInputTokens = input
-    result.totalTokens = input + output || count(row.totalTokens)
+    const cached = count(agent === 'claude' ? row.totalCacheReadTokens : row.totalCachedInputTokens)
+    const input = count(row.totalInputTokens) + (agent === 'claude' ? cached + count(row.totalCacheWriteTokens) : 0)
+    const total = input + count(row.totalOutputTokens) || count(row.totalTokens)
+    writeSample(result, tokenSample(input, total, cached))
     return [result]
   })
 }
@@ -1060,6 +1103,31 @@ export function extractOrcaSessionIdFromPaneKey(paneKey?: string | null): string
   return match?.[1] ?? null
 }
 
+function mergeCodexRollouts(rollouts: Measurement[]): Measurement {
+  const unique = new Map<string, Measurement>()
+  for (const row of rollouts) {
+    const key = JSON.stringify([row.createdAt, row.rolloutStart])
+    if ((unique.get(key)?.updatedAt ?? -1) <= row.updatedAt) unique.set(key, row)
+  }
+  const segments = [...unique.values()].sort((left, right) =>
+    (left.createdAt ?? left.updatedAt) - (right.createdAt ?? right.updatedAt) || left.updatedAt - right.updatedAt)
+  const latest = segments.at(-1)!
+  if (segments.length === 1) return latest
+  const merged = { ...latest, createdAt: segments[0].createdAt ?? latest.createdAt }
+  let sample: TokenSample | undefined
+  for (const segment of segments) {
+    if (segment.peakContext !== undefined) merged.peakContext = Math.max(merged.peakContext ?? 0, segment.peakContext)
+    if (segment.totalTokens === undefined || segment.hasRecordedTokenUsage === false) continue
+    const usage = measurementSample(segment)
+    sample = sample ? addSamples(sample, usage) : usage
+  }
+  if (sample) {
+    writeSample(merged, sample)
+    merged.hasRecordedTokenUsage = true
+  }
+  return merged
+}
+
 export function assembleLedger(
   history: HistorySession[],
   workspaces: Workspace[],
@@ -1087,14 +1155,24 @@ export function assembleLedger(
   for (const row of history) {
     sessions.set(sessionKey(row.agent, row.sessionId), { history: row })
   }
+  const codexRollouts = new Map<string, Measurement[]>()
   for (const [field, rows] of [['raw', measured], ['index', indexes]] as const) {
     for (const row of rows) {
       const key = sessionKey(row.agent, row.id)
+      if (field === 'raw' && row.agent === 'codex') {
+        const rollouts = codexRollouts.get(key)
+        if (rollouts) rollouts.push(row)
+        else codexRollouts.set(key, [row])
+        continue
+      }
       const match = sessions.get(key) ?? {}
       if ((match[field]?.updatedAt ?? -1) > row.updatedAt) continue
       match[field] = row
       sessions.set(key, match)
     }
+  }
+  for (const [key, rollouts] of codexRollouts) {
+    sessions.set(key, { ...sessions.get(key), raw: mergeCodexRollouts(rollouts) })
   }
 
   // Prefer the most recent measured native key when more than one handle refers to a conversation.
@@ -1160,8 +1238,8 @@ export function assembleLedger(
     const aggregate = nativeHistory ? index : undefined
     const cwd = measurement?.cwd ?? aggregate?.cwd
     const workspaceIds = [link?.workspaceId, hist?.workspaceId, live?.worktreeId, measurement?.workspaceId, aggregate?.workspaceId]
-    const workspacePath = bot?.chat.workspacePath ?? cwd ?? live?.workspace ?? null
-    const workspaceObj = findWorkspace([link?.workspaceId], bot?.chat.workspacePath) ?? findWorkspace(workspaceIds, workspacePath)
+    const sessionWorkspacePath = bot?.chat.workspacePath ?? cwd ?? live?.workspace ?? null
+    const workspaceObj = findWorkspace([link?.workspaceId], bot?.chat.workspacePath) ?? findWorkspace(workspaceIds, sessionWorkspacePath)
     const workspaceId = workspaceObj?.id ?? workspaceIds.find(Boolean) ?? null
     const workspace = (workspaceObj?.name ?? live?.workspace ?? aggregate?.workspaceLabel ?? cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? '未关联工作区').slice(0, 120)
 
@@ -1171,8 +1249,18 @@ export function assembleLedger(
     const estimatedTurns = knownTurns === undefined
     const currentContext = measurement?.currentContext ?? null
     const peakContext = measurement?.peakContext ?? currentContext
-    const totalTokens = measurement?.totalTokens ?? aggregate?.totalTokens ?? hist?.totalTokens ?? 0
-    const totalInputTokens = measurement?.totalInputTokens ?? aggregate?.totalInputTokens ?? Math.round(totalTokens * 0.85)
+    const measuredUsage = measurement?.totalTokens !== undefined && measurement.hasRecordedTokenUsage !== false
+    const usage = measuredUsage ? measurement : aggregate?.totalTokens !== undefined ? aggregate : undefined
+    const histUsage = object(hist)
+    const historyTotal = count(hist?.totalTokens)
+    const hasTokenBreakdown = Boolean(usage) || historyTotal === 0 || typeof histUsage.totalInputTokens === 'number'
+    const sample = usage ? measurementSample(usage) : tokenSample(
+      Math.min(historyTotal, count(histUsage.totalInputTokens)),
+      hasTokenBreakdown ? historyTotal : 0,
+      count(histUsage.cachedInputTokens)
+    )
+    const totalTokens = usage ? sample.total : historyTotal
+    const totalInputTokens = sample.input
     const peakBase = Math.max(1, peakContext ?? currentContext ?? 0)
     const refetchMultiplier = totalInputTokens > 0 && peakContext && peakContext > 0
       ? Math.max(1, Number((totalInputTokens / peakBase).toFixed(1)))
@@ -1235,7 +1323,7 @@ export function assembleLedger(
       fileMtimeMs: measurement?.fileMtimeMs,
       running,
       workspaceId,
-      workspacePath,
+      workspacePath: sessionWorkspacePath,
       paneKey: live?.paneKey ?? null,
       durationMs: startedAt && finishedAt >= startedAt ? finishedAt - startedAt : null,
       toolCalls: measurement?.toolCalls ?? null,
@@ -1250,6 +1338,13 @@ export function assembleLedger(
       peakContext,
       totalInputTokens,
       totalTokens,
+      cachedInputTokens: sample.cached,
+      freshInputTokens: sample.fresh,
+      totalOutputTokens: sample.output,
+      hasTokenBreakdown,
+      ...(measurement?.cwd && measurement.claudeMessageUsage
+        ? { claudeMessageUsage: { cwd: workspacePath(measurement.cwd), samples: measurement.claudeMessageUsage } }
+        : {}),
       refetchMultiplier,
       toolOutputBytes,
       depthTier,
@@ -1284,10 +1379,38 @@ export function summarize(sessions: LedgerSession[]): Summary {
   let megaSnowballCount = 0
   let burstHeavyCount = 0
   let totalTokens = 0
+  let totalInputTokens = 0
+  let cachedInputTokens = 0
+  let freshInputTokens = 0
+  let totalOutputTokens = 0
+  let duplicates = tokenSample(0, 0, 0)
+  const claudeUsageByCwd = new Map<string, Map<string, TokenSample>>()
 
   for (const row of sessions) {
     depthCounts[row.depthTier]++
     totalTokens += row.totalTokens
+    const cached = row.cachedInputTokens ?? 0
+    totalInputTokens += row.totalInputTokens
+    cachedInputTokens += cached
+    freshInputTokens += row.freshInputTokens ?? row.totalInputTokens - cached
+    totalOutputTokens += row.totalOutputTokens ?? (row.hasTokenBreakdown === false ? 0 : row.totalTokens - row.totalInputTokens)
+    const usage = row.claudeMessageUsage
+    if (usage) {
+      let seen = claudeUsageByCwd.get(usage.cwd)
+      if (!seen) {
+        seen = new Map()
+        claudeUsageByCwd.set(usage.cwd, seen)
+      }
+      for (const [messageId, sample] of usage.samples) {
+        const prior = seen.get(messageId)
+        if (!prior || sample.total > prior.total) {
+          seen.set(messageId, sample)
+          if (prior) duplicates = addSamples(duplicates, prior)
+        } else {
+          duplicates = addSamples(duplicates, sample)
+        }
+      }
+    }
     if (row.running) onlineCount++
     if (row.needsCompact) overThresholdCount++
     if (row.depthTier === 'mega_snowball') megaSnowballCount++
@@ -1310,7 +1433,11 @@ export function summarize(sessions: LedgerSession[]): Summary {
     overThresholdCount,
     megaSnowballCount,
     burstHeavyCount,
-    totalTokens,
+    totalTokens: totalTokens - duplicates.total,
+    totalInputTokens: totalInputTokens - duplicates.input,
+    cachedInputTokens: cachedInputTokens - duplicates.cached,
+    freshInputTokens: freshInputTokens - duplicates.fresh,
+    totalOutputTokens: totalOutputTokens - duplicates.output,
     globalOccupancy,
     depthCounts
   }

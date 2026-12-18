@@ -1,13 +1,19 @@
-# omtc v0.8.0
+# omtc v0.8.1
 
-omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` 插件 ID 与既有配置），点击右下角状态栏 `omtc` 胶囊即可单实例 Toggle 独立悬浮窗。页面通过本机 `127.0.0.1` 回环 HTTP + SSE 驱动，采用柔和灰黑石板暗色视觉体系且零外部网络依赖。
+omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` 插件 ID 与既有配置），点击右下角状态栏 `omtc` 胶囊即可单实例 Toggle 独立悬浮窗。页面通过本机 `127.0.0.1` 回环 HTTP + SSE 驱动，采用 Orca 原生无色偏黑配纯中性灰暗色视觉体系且零外部网络依赖。
 
-## v0.8.0 三端 MCP 实时共享中枢、单行 7 页签导航与灰黑圆角皮肤
+## v0.8.1 Orca 纯中性黑配灰 Token、Lucide 图标对齐与路由页零回归修复
+
+- **清零蓝紫偏色，回归 Orca 纯中性黑配灰 Token（`R === G === B`）**：Web UI `:root` 全量切换为 Orca 原生中性黑配灰层级（`#141414` 深炭黑底板、`#1e1e1e` 卡片、`#242424` 浮层、`#272727` 轨道、`#373737` 激活胶囊、`#f0f0f0` 主文字、`#acacac` 辅文字、`rgba(255, 255, 255, 0.08)` 细边框），同步净化仪表盘底衬与原生 `OmtcHostWindow` 36-DIP 顶栏（`#222222` 顶栏、`#141414` 窗底、`#303030` 分割线、`#2d2d2d / #373737 / #404040` 按钮态），保留 Win11 硬件圆角与 `"omtc"` 标题。
+- **单行 7 页签 1:1 对齐 Orca 分节胶囊轨道**：`.tabbar` 使用 `#272727` 中性轨道与 `#373737` 选中胶囊，移除 `[data-mcp-tab-badge]` 蓝色角标并统一非告警页签角标为克制中性灰阶胶囊（`#404040` / `#e5e5e5`），仅保留 `#guard-alert-count` 告警状态红提示。
+- **Lucide 图标对齐与原生齿轮重绘**：`src/panel-ui.js` `iconSvg()` 升级为 `stroke-width="2"` 并对齐 Orca 原生 Lucide 几何路径（`plug`、`settings`、`search`、`cpu` 等）；原生顶栏第 5 颗设置按钮重写为闭合 6 齿 Lucide 齿轮外轮廓与圆润中心孔；完整核验并保护 `#tab-routing` 10 类路由规则手风琴与全部既有页签布局零回归。
+
+## v0.8.0 三端 MCP 实时共享中枢、单行 7 页签导航与原生圆角窗口
 
 - **单行 7 页签紧致顶栏（零改 `panel.html`）**：保持 `src/panel.html` 100 个静态 DOM ID 与 4 个静态 `data-tab` 零改动，取消第二行工具栏，动态拼装单行 7 等宽网格页签 `总览 | 压缩 | 内存 | MCP | 路由 | 编排 | 设置`；既有 `#btn-guard-toggle` 实节点平滑迁入「压缩」页顶部独立总控行，原生顶栏齿轮按钮与第 7 页签「设置」双向同步并记忆返回前一页签，`480×820` 与 `375×820` 双视口零横向溢出。
 - **三端 MCP 实时共享中枢与 Stdio 进程复用**：通过独立本机回环守护进程（`mcp/omtc-mcp-hub.mjs`，默认端口 `18971`，拒绝 `Origin` / `Sec-Fetch-Site` / `OPTIONS` / 非法 `Host`）对 Claude（`~/.claude.json` 含 `projects[*]`）、Codex（`~/.codex/config.toml` 完整保留 BOM / CRLF / 注释）与 Antigravity（`~/.gemini/antigravity/mcp_config.json`）中可池化的全局 stdio MCP 实施单子进程共享复用，支持多会话并发同 `id` 路由重写零串包、单次 `initialize` 与 `tools/list` 缓存、崩溃指数退避透明自愈，以及「超时空闲 + 无存活三端客户端」双条件 `0 MB` 自动休眠。
 - **智能豁免隔离与防死锁 WAL 哨兵**：自动豁免 `omtc-orchestration`、`orca mcp stdio-bridge`、`node_repl`、相对路径/工作区变量命令、私有上下文环境变量及原生远程 HTTP/SSE 服务；接管前先写原子 WAL 备份账本，停用、卸载或 Orca 进程退出/崩溃时由哨兵外科手术式无损还原原始 stdio 段并保留客户端运行期间新写入的其他字段；UI 脱敏展示原生命令与共享端点对比，零凭据泄露。
-- **柔和灰黑石板皮肤与原生窗口适度圆角**：主背景升级为 `#0f1115`、顶栏与卡片升级为 `#161a22`、次级嵌块与按钮升级为 `#1f2430` / `#212633`、边框升级为 `#2b3140`；原生宿主窗口（`OmtcHostWindow`）绝对保留 `"omtc"` 品牌标题与版本号徽章，优先调用 Win11 `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND)` 硬件抗锯齿圆角并在旧系统自动回退 `8 DIP` 圆角区域；设置页增量追加「MCP 共享中枢与防死锁哨兵」第 4 组配置。
+- **原生窗口适度圆角与第 4 组配置**：原生宿主窗口（`OmtcHostWindow`）绝对保留 `"omtc"` 品牌标题与版本号徽章，优先调用 Win11 `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND)` 硬件抗锯齿圆角并在旧系统自动回退 `8 DIP` 圆角区域；设置页增量追加「MCP 共享中枢与防死锁哨兵」第 4 组配置。
 
 ## v0.7.0 Orca 窗口与驻留会话智能内存管家
 
@@ -83,7 +89,7 @@ omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` �
    - 导出抽屉预取 `omcz-routes.v1`（自动剥离模型路由组前缀），支持同步保存或一键复制；导入支持文件选择/文本粘贴与三层智能匹配并标红空选未匹配项；一键生成脱敏会话摘要 `~/.orca/omcz-session-digest.json` 与提示词并监听 `~/.orca/omcz-agent-routes.json`。
 5. **自动与手动压缩（三端独立规则）**：
    - 分别为 Antigravity、Codex、Claude 保存规则：默认为 **160k / 35轮、200k / 50轮、240k / 50轮**（轮次触发需当前上下文 ≥50k，默认冷却 180 秒 / 8 轮）。
-   - 总闸暂停全部自动动作与提醒，保留三端规则。Manifest 版本为 `0.8.0`，沿用原有 `contributes` 与 9 项权限以支持免重授权热更新。
+   - 总闸暂停全部自动动作与提醒，保留三端规则。Manifest 版本为 `0.8.1`，沿用原有 `contributes` 与 9 项权限以支持免重授权热更新。
 
 ## 隔离夹具与开发校验
 

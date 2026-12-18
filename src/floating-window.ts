@@ -1229,7 +1229,7 @@ public sealed class OmtcHostWindow : IDisposable {
     if (message == 0x000F) {
       PaintInfo paint;
       IntPtr dc = BeginPaint(hwnd, out paint);
-      try { Fill(dc, paint.Paint, 0x0f1115); }
+      try { Fill(dc, paint.Paint, 0x141414); }
       finally { EndPaint(hwnd, ref paint); }
       return IntPtr.Zero;
     }
@@ -1406,11 +1406,11 @@ public sealed class OmtcHostWindow : IDisposable {
     try {
       OmtcWindow.RECT area;
       OmtcWindow.GetClientRect(hwnd, out area);
-      Fill(dc, Box(0, 0, area.Right, area.Bottom), 0x0f1115);
-      Fill(dc, Box(0, 0, area.Right, Px(36)), 0x161a22);
-      Fill(dc, Box(0, Px(35), area.Right, Px(1)), 0x2b3140);
+      Fill(dc, Box(0, 0, area.Right, area.Bottom), 0x141414);
+      Fill(dc, Box(0, 0, area.Right, Px(36)), 0x222222);
+      Fill(dc, Box(0, Px(35), area.Right, Px(1)), 0x303030);
       SetBkMode(dc, 1);
-      var brandPen = CreatePen(0, Math.Max(1, Px(1)), Color(0xf3f4f6u));
+      var brandPen = CreatePen(0, Math.Max(1, Px(1)), Color(0xf0f0f0u));
       if (brandPen != IntPtr.Zero) {
         var oldBrand = SelectObject(dc, brandPen);
         try {
@@ -1420,38 +1420,30 @@ public sealed class OmtcHostWindow : IDisposable {
           Stroke(dc, bx, by, 8,10, 11,10);
         } finally { SelectObject(dc, oldBrand); DeleteObject(brandPen); }
       }
-      Text(dc, Box(Px(31), 0, Px(38), Px(36)), "omtc", 14, 0xf3f4f6);
+      Text(dc, Box(Px(31), 0, Px(38), Px(36)), "omtc", 14, 0xf0f0f0);
       var badge = Box(Px(68), Px(9), Px(52), Px(18));
-      FillRoundedBox(dc, badge, 6, 0x1f2430u, 0x2b3140u);
-      Text(dc, badge, version, 11, 0x9ca3af, 0x825);
+      FillRoundedBox(dc, badge, 6, 0x2d2d2du, 0x3d3d3du);
+      Text(dc, badge, version, 11, 0xacacac, 0x825);
       for (int button = 0; button < ButtonCount; button++) {
         int left = area.Right - (ButtonCount - button) * Px(36), x = left + Px(10), y = Px(10);
         bool active = button == hover || button == pressed || (button == 0 && settingsOpen) || (button == 2 && topmost);
         if (active) {
-          uint bg = pressed == button ? (button == 4 ? 0x3a4152u : 0x2b3140u) :
-            ((button == 0 && settingsOpen) || (button == 2 && topmost) ? (hover == button ? 0x252b38u : 0x1f2430u) : 0x252b38u);
+          uint bg = pressed == button ? (button == 4 ? 0x404040u : 0x373737u) :
+            ((button == 0 && settingsOpen) || (button == 2 && topmost) ? (hover == button ? 0x373737u : 0x2d2d2du) : 0x2d2d2du);
           if (button == 0) {
-            uint border = settingsOpen ? 0x3b4354u : bg;
+            uint border = settingsOpen ? 0x404040u : bg;
             FillRoundedBox(dc, Box(left + Px(4), Px(4), Px(28), Px(28)), 6, bg, border);
           } else {
             Fill(dc, Box(left, 0, Px(36), Px(35)), bg);
           }
         }
-        var pen = CreatePen(0, Math.Max(1, Px(1)), Color(active ? 0xf3f4f6u : 0x9ca3afu));
+        var pen = CreatePen(0, Math.Max(1, Px(1)), Color(active ? 0xf0f0f0u : 0xacacacu));
         if (pen != IntPtr.Zero) {
           var old = SelectObject(dc, pen);
           try {
             if (button == 0) {
-              Stroke(dc, x, y, 6,4, 10,4, 12,6, 12,10, 10,12, 6,12, 4,10, 4,6, 6,4);
-              Stroke(dc, x, y, 7,6, 9,6, 10,7, 10,9, 9,10, 7,10, 6,9, 6,7, 7,6);
-              Stroke(dc, x, y, 8,1, 8,4);
-              Stroke(dc, x, y, 8,12, 8,15);
-              Stroke(dc, x, y, 1,8, 4,8);
-              Stroke(dc, x, y, 12,8, 15,8);
-              Stroke(dc, x, y, 3,3, 5,5);
-              Stroke(dc, x, y, 13,3, 11,5);
-              Stroke(dc, x, y, 3,13, 5,11);
-              Stroke(dc, x, y, 13,13, 11,11);
+              Stroke(dc, x, y, 7,4, 7,2, 9,2, 9,4, 11,5, 13,4, 14,6, 12,7, 12,9, 14,10, 13,12, 11,11, 9,12, 9,14, 7,14, 7,12, 5,11, 3,12, 2,10, 4,9, 4,7, 2,6, 3,4, 5,5, 7,4);
+              Stroke(dc, x, y, 11,8, 10,9, 9,10, 8,11, 7,10, 6,9, 5,8, 6,7, 7,6, 8,5, 9,6, 10,7, 11,8);
             }
             if (button == 1) { Stroke(dc, x, y, 13,6, 11,3, 7,2, 3,4, 2,8, 4,12, 8,14, 12,12, 14,9); Stroke(dc, x, y, 14,2, 14,7, 9,7); }
             if (button == 2) { Stroke(dc, x, y, 4,3, 12,3, 10,5, 10,8, 13,10, 3,10, 6,8, 6,5, 4,3); Stroke(dc, x, y, 8,10, 8,15); }

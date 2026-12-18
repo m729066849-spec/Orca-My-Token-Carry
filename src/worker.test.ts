@@ -482,7 +482,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.8.0')
+  assert.equal(manifest.version, '0.8.1')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -4023,14 +4023,14 @@ test('v0.5.0 enforces Orca dark design tokens and paired GDI resource cleanup', 
 
   const css = readFileSync(join(process.cwd(), 'src/panel.css'), 'utf8')
   for (const token of [
-    '#0f1115', '#161a22', '#1f2430', '#2b3140',
+    '#141414', '#1e1e1e', '#272727', '#373737',
     '--radius-md: 8px', '--radius-sm: 6px', '--radius-xs: 2px', '@media (max-width: 439px)'
   ]) {
-    assert.ok(css.includes(token), `Missing Orca slate-dark token or breakpoint: ${token}`)
+    assert.ok(css.includes(token), `Missing Orca neutral-dark token or breakpoint: ${token}`)
   }
   assert.equal(css.includes('html.light'), false, 'Found forbidden html.light override in src/panel.css')
 
-  for (const required of ['0x161a22', '0x0f1115', '0x1f2430', '0x2b3140', '0x252b38', '"omtc"', 'DwmSetWindowAttribute', 'CreateRoundRectRgn', 'FillRgn', 'FrameRgn', 'DeleteObject']) {
+  for (const required of ['0x222222', '0x141414', '0x303030', '0x2d2d2du', '0x373737u', '0x404040u', '"omtc"', 'DwmSetWindowAttribute', 'CreateRoundRectRgn', 'FillRgn', 'FrameRgn', 'DeleteObject']) {
     assert.ok(CONTROLLER_SCRIPT.includes(required), `Missing native chrome contract: ${required}`)
   }
   assert.equal(CONTROLLER_SCRIPT.includes('0x202229'), false, 'Found legacy header color 0x202229')
@@ -7651,21 +7651,23 @@ test('v0.8.0 UI vm sandbox: single-row 7 tabs, guard toggle inside #tab-guard, M
   assert.equal(new Set(staticIds).size, 100)
   assert.deepEqual([...panelHtml.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]), ['anatomy', 'guard', 'routing', 'orchestration'])
 
-  // Slate-dark palette (no pure black regression), single-row 7-tab grid, narrow viewport breakpoint
-  assert.match(panelCss, /--background:\s*#0f1115/)
-  assert.match(panelCss, /--card:\s*#161a22/)
-  assert.match(panelCss, /--muted:\s*#1f2430/)
-  assert.match(panelCss, /--border:\s*#2b3140/)
-  assert.equal(/--background:\s*#0a0a0a/.test(panelCss), false)
+  // Orca pure neutral black-gray palette (R === G === B), single-row 7-tab grid, narrow viewport breakpoint
+  assert.match(panelCss, /--background:\s*#141414/)
+  assert.match(panelCss, /--card:\s*#1e1e1e/)
+  assert.match(panelCss, /--muted:\s*#272727/)
+  assert.match(panelCss, /--accent:\s*#373737/)
+  assert.match(panelCss, /--border:\s*rgba\(255,\s*255,\s*255,\s*0\.08\)/)
   assert.match(panelCss, /\.panel-nav\s*\{[^}]*display:\s*block;/)
   assert.match(panelCss, /\.tabbar,\s*\.panel-nav\s+\.tabbar\s*\{[^}]*grid-template-columns:\s*repeat\(7,\s*minmax\(0,\s*1fr\)\)/)
   assert.match(panelCss, /@media\s*\(max-width:\s*439px\)[\s\S]*?\.tab-btn[\s\S]*?font-size:\s*10\.5px/)
 
-  // Floating window preserves "omtc" title, slate-dark chrome, DWM rounded corners & FROZEN_SSE_EVENTS mcpHub.changed
+  // Floating window preserves "omtc" title, pure neutral chrome, DWM rounded corners & FROZEN_SSE_EVENTS mcpHub.changed
   assert.ok(floatingTs.includes("'mcpHub.changed'"))
   assert.ok(floatingTs.includes('DwmSetWindowAttribute'))
-  assert.ok(floatingTs.includes('0x161a22'))
-  assert.ok(floatingTs.includes('0x0f1115'))
+  assert.ok(floatingTs.includes('0x222222'))
+  assert.ok(floatingTs.includes('0x141414'))
+  assert.ok(floatingTs.includes('0x2d2d2du'))
+  assert.ok(floatingTs.includes('0x373737u'))
   assert.ok(floatingTs.includes('"omtc"'))
   assert.equal(floatingTs.includes('Token Dispatch Console'), false)
 
@@ -8111,4 +8113,604 @@ test('v0.8.0 UI vm sandbox: single-row 7 tabs, guard toggle inside #tab-guard, M
   assert.equal(mcpView.classList.contains('hidden'), false)
   assert.equal(tabbar.children[3].classList.contains('active'), true)
   assert.equal(tabbar.children[6].classList.contains('active'), false)
+})
+
+test('v0.8.1 enforces zero-color-cast Orca neutral tokens (R===G===B), Lucide 6-tooth gear, neutral tab badges, and #tab-routing zero-regression layout', () => {
+  const root = process.cwd()
+  const panelCss = readFileSync(join(root, 'src/panel.css'), 'utf8')
+  const panelJs = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
+  const floatingTs = readFileSync(join(root, 'src/floating-window.ts'), 'utf8')
+
+  const assertNeutralHex = (hex: string, label: string) => {
+    const clean = hex.replace(/^#|^0x/i, '').replace(/u$/i, '')
+    assert.equal(clean.length, 6, `Expected 6-digit hex for ${label}, got ${hex}`)
+    const r = parseInt(clean.slice(0, 2), 16)
+    const g = parseInt(clean.slice(2, 4), 16)
+    const b = parseInt(clean.slice(4, 6), 16)
+    assert.ok(r === g && g === b, `Non-neutral color cast in ${label}: ${hex} (RGB=${r},${g},${b})`)
+  }
+
+  // 1. Parse :root neutral tokens in src/panel.css and enforce R === G === B
+  const rootBlockMatch = panelCss.match(/:root\s*\{([\s\S]*?)\n\}/)
+  assert.ok(rootBlockMatch, 'Missing :root block in src/panel.css')
+  const rootBlock = rootBlockMatch[1]
+  for (const tokenName of [
+    '--background', '--app-canvas', '--card', '--popover', '--panel-surface',
+    '--secondary', '--muted', '--accent', '--primary', '--foreground',
+    '--muted-foreground', '--ring'
+  ]) {
+    const m = rootBlock.match(new RegExp(`${tokenName}:\\s*(#[0-9a-fA-F]{6})\\s*;`))
+    assert.ok(m, `Missing hex value for ${tokenName} in :root`)
+    assertNeutralHex(m[1], `panel.css :root ${tokenName}`)
+  }
+
+  // 2. Parse GDI chrome/background hex constants in src/floating-window.ts ProcessGripMessage & Draw
+  const gripMatch = floatingTs.match(/IntPtr ProcessGripMessage[\s\S]*?return DefWindowProc\(hwnd, message, wparam, lparam\);\s*\}/)
+  const drawMatch = floatingTs.match(/void Draw\(IntPtr hwnd\)[\s\S]*?finally \{ EndPaint\(hwnd, ref paint\); \}\s*\}/)
+  assert.ok(gripMatch && drawMatch, 'Missing ProcessGripMessage or Draw in src/floating-window.ts')
+  const chromeColorHexes = [
+    ...gripMatch[0].matchAll(/0x([0-9a-fA-F]{6})u?\b/g),
+    ...drawMatch[0].matchAll(/0x([0-9a-fA-F]{6})u?\b/g)
+  ].map(m => `0x${m[1]}`)
+  assert.ok(chromeColorHexes.length >= 10, 'Expected GDI hex constants in native chrome')
+  for (const hex of chromeColorHexes) {
+    assertNeutralHex(hex, 'floating-window.ts GDI chrome')
+  }
+
+  // 3. Zero residual slate/blue-purple colors in src/panel.css & src/floating-window.ts + zero blue nav badge
+  for (const forbiddenHex of [
+    '#0f1115', '#161a22', '#1f2430', '#212633', '#252b38', '#2b3140', '#313849', '#363e52',
+    '0x0f1115', '0x161a22', '0x1f2430', '0x2b3140', '0x252b38', '0x3a4152', '0x3b4354'
+  ]) {
+    assert.equal(panelCss.toLowerCase().includes(forbiddenHex), false, `Found residual slate hex ${forbiddenHex} in src/panel.css`)
+    assert.equal(floatingTs.toLowerCase().includes(forbiddenHex), false, `Found residual slate hex ${forbiddenHex} in src/floating-window.ts`)
+  }
+  assert.equal(panelCss.includes('[data-mcp-tab-badge]'), false, 'Blue [data-mcp-tab-badge] rule must be removed from src/panel.css')
+  const tabBadgeBlock = panelCss.match(/\.tabbar\s+\.tab-badge\s*\{([^}]*)\}/)
+  assert.ok(tabBadgeBlock, 'Missing .tabbar .tab-badge rule')
+  assert.equal(tabBadgeBlock[1].toLowerCase().includes('#54a2ff'), false, 'Nav .tab-badge must not use blue #54a2ff')
+  assert.equal(tabBadgeBlock[1].includes('--tone-info'), false, 'Nav .tab-badge must not use --tone-info')
+  assert.match(tabBadgeBlock[1], /background:\s*#404040/)
+
+  // 4. Native 6-tooth Lucide gear (no 8-ray sun spikes) & Orca Lucide icon stroke-width="2"
+  assert.equal(/8,\s*1,\s*8,\s*4/.test(floatingTs), false, 'Found legacy sun-ray gear spike (8,1, 8,4) in src/floating-window.ts')
+  assert.ok(floatingTs.includes('7,4, 7,2, 9,2, 9,4, 11,5, 13,4, 14,6'), 'Missing 6-tooth closed gear contour in src/floating-window.ts')
+  assert.ok(panelJs.includes('stroke-width="2"'), 'iconSvg must align with Orca Lucide stroke-width="2"')
+  assert.ok(panelJs.includes('M17 8a1 1 0 0 1 1 1v4a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1z'), 'plug icon must match Orca Lucide path')
+  assert.ok(panelJs.includes('M9.671 4.136a2.34 2.34 0 0 1 4.659 0'), 'settings icon must match Orca Lucide path')
+
+  // 5. UI VM sandbox #tab-routing zero-regression layout & 10-rule accordion + category SVG icons
+  type RouteStubNode = {
+    tagName: string
+    id: string
+    innerHTML: string
+    textContent: string
+    className: string
+    scrollTop: number
+    style: Record<string, string>
+    dataset: Record<string, string>
+    parentNode: RouteStubNode | null
+    children: RouteStubNode[]
+    firstChild: RouteStubNode | null
+    classList: {
+      add: (...names: string[]) => void
+      remove: (...names: string[]) => void
+      toggle: (name: string, force?: boolean) => void
+      contains: (name: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    getAttribute: (k: string) => string | null
+    addEventListener: () => void
+    appendChild: (child: RouteStubNode) => RouteStubNode
+    insertBefore: (child: RouteStubNode, ref: RouteStubNode | null) => RouteStubNode
+    querySelector: (sel: string) => RouteStubNode | null
+    querySelectorAll: (sel: string) => RouteStubNode[]
+    closest: () => RouteStubNode | null
+    contains: () => boolean
+  }
+
+  const matchesSimple = (el: RouteStubNode, raw: string): boolean => {
+    const sel = raw.trim()
+    if (!sel) return false
+    if (sel.startsWith('#')) return el.id === sel.slice(1)
+    if (sel.startsWith('.')) return el.classList.contains(sel.slice(1))
+    const attrEq = sel.match(/^\[([a-z0-9-]+)="([^"]+)"\]$/i)
+    if (attrEq) {
+      const camel = attrEq[1].replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      return el.dataset[camel] === attrEq[2] || el.getAttribute(attrEq[1]) === attrEq[2]
+    }
+    const attrOnly = sel.match(/^\[([a-z0-9-]+)\]$/i)
+    if (attrOnly) {
+      const camel = attrOnly[1].replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      return camel in el.dataset || el.getAttribute(attrOnly[1]) !== null
+    }
+    return el.tagName === sel.toUpperCase()
+  }
+
+  const makeNode = (tagName = 'div', id = '', initClasses: string[] = []): RouteStubNode => {
+    const classes = new Set<string>(initClasses)
+    const attrs = new Map<string, string>()
+    const el: RouteStubNode = {
+      tagName: tagName.toUpperCase(),
+      id,
+      innerHTML: '',
+      textContent: '',
+      get className() { return [...classes].join(' ') },
+      set className(v: string) {
+        classes.clear()
+        for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c)
+      },
+      scrollTop: 0,
+      style: {},
+      dataset: {},
+      parentNode: null,
+      children: [],
+      get firstChild() { return el.children[0] ?? null },
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        toggle: (name, force) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name)
+            else classes.add(name)
+          } else if (force) classes.add(name)
+          else classes.delete(name)
+        },
+        contains: (name) => classes.has(name)
+      },
+      setAttribute: (k, v) => { attrs.set(k, v) },
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener: () => {},
+      appendChild: (child) => {
+        child.parentNode = el
+        el.children.push(child)
+        return child
+      },
+      insertBefore: (child, ref) => {
+        child.parentNode = el
+        const idx = ref ? el.children.indexOf(ref) : -1
+        if (idx >= 0) el.children.splice(idx, 0, child)
+        else el.children.push(child)
+        return child
+      },
+      querySelector: (sel) => {
+        const visit = (node: RouteStubNode): RouteStubNode | null => {
+          for (const c of node.children) {
+            if (sel.split(',').some(part => matchesSimple(c, part))) return c
+            const hit = visit(c)
+            if (hit) return hit
+          }
+          return null
+        }
+        return visit(el)
+      },
+      querySelectorAll: (sel) => {
+        const out: RouteStubNode[] = []
+        const visit = (node: RouteStubNode) => {
+          for (const c of node.children) {
+            if (sel.split(',').some(part => matchesSimple(c, part))) out.push(c)
+            visit(c)
+          }
+        }
+        visit(el)
+        return out
+      },
+      closest: () => null,
+      contains: () => false
+    }
+    return el
+  }
+
+  const body = makeNode('body')
+  const app = body.appendChild(makeNode('div', 'app'))
+  const panelNav = app.appendChild(makeNode('div', '', ['panel-nav']))
+  const tabbar = panelNav.appendChild(makeNode('nav', '', ['tabbar']))
+  for (const [id, tab] of [['nav-anatomy', 'anatomy'], ['nav-guard', 'guard'], ['nav-routing', 'routing'], ['nav-orchestration', 'orchestration']]) {
+    const b = tabbar.appendChild(makeNode('button', id, ['tab-btn']))
+    b.dataset.tab = tab
+  }
+  const mainScroll = app.appendChild(makeNode('main', '', ['main-scroll']))
+  const tabAnatomy = mainScroll.appendChild(makeNode('section', 'tab-anatomy', ['tab-panel', 'active']))
+  const tabGuard = mainScroll.appendChild(makeNode('section', 'tab-guard', ['tab-panel']))
+  const tabRouting = mainScroll.appendChild(makeNode('section', 'tab-routing', ['tab-panel']))
+  const routingList = tabRouting.appendChild(makeNode('div', 'routing-list', ['routing-list']))
+  const tabOrchestration = mainScroll.appendChild(makeNode('section', 'tab-orchestration', ['tab-panel']))
+
+  const fallbacks = new Map<string, RouteStubNode>()
+  const qSel = (sel: string): RouteStubNode | null => {
+    const found = body.querySelector(sel)
+    if (found) return found
+    if (sel.startsWith('[data-')) return null
+    if (!fallbacks.has(sel)) fallbacks.set(sel, makeNode('div', sel.startsWith('#') ? sel.slice(1) : ''))
+    return fallbacks.get(sel)!
+  }
+
+  const tenRules = [
+    ...defaultRoutingRules.map(rule => structuredClone(rule)),
+    {
+      id: 'qa-testing',
+      icon: 'flask',
+      taskName: '测试验证',
+      taskDesc: '单元测试与回归校验',
+      enabled: true,
+      primary: { agent: 'codex', model: 'gpt-5.4-mini', effort: 'high' },
+      fallbacks: []
+    },
+    {
+      id: 'release-ops',
+      icon: 'rocket',
+      taskName: '构建发布',
+      taskDesc: '打包与灰度核验',
+      enabled: true,
+      primary: { agent: 'claude', model: 'claude-sonnet-4-6', effort: 'medium' },
+      fallbacks: []
+    }
+  ]
+  assert.equal(tenRules.length, 10)
+
+  const source = panelJs.replace(/void boot\(\)\s*$/, '')
+  const api = runInNewContext(
+    source + '\n;({ state, bindEvents, setActiveTab })',
+    {
+      document: {
+        documentElement: makeNode('html'),
+        activeElement: null,
+        body,
+        visibilityState: 'visible',
+        createElement: (tag: string) => makeNode(tag),
+        getElementById: (id: string) => qSel('#' + id),
+        querySelector: qSel,
+        querySelectorAll: (sel: string) => body.querySelectorAll(sel),
+        addEventListener: () => {}
+      },
+      window: { addEventListener: () => {}, orca: true },
+      structuredClone,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      orca: {
+        plugin: {
+          request: async () => ({ ok: true }),
+          on: () => ({ dispose: () => {} })
+        },
+        on: () => ({ dispose: () => {} })
+      }
+    }
+  )
+
+  api.state.catalog = fallbackKernelCatalog()
+  api.state.config = { ...configDefaults, routingRules: tenRules }
+  api.state.draftConfig = structuredClone(api.state.config)
+  api.bindEvents()
+  api.setActiveTab('routing')
+
+  assert.equal(tabRouting.classList.contains('active'), true)
+  assert.equal(tabAnatomy.classList.contains('active'), false)
+  for (const panel of [tabAnatomy, tabGuard, tabRouting, tabOrchestration]) {
+    assert.notEqual(panel.style.display, 'block', `#${panel.id} must not override CSS flex layout with inline style.display='block'`)
+  }
+
+  const ruleCardMatches = [...routingList.innerHTML.matchAll(/class="rule-card\b/g)]
+  const summaryIconMatches = [...routingList.innerHTML.matchAll(/<svg class="ui-icon rule-summary-icon"[^>]*stroke-width="2"/g)]
+  assert.equal(ruleCardMatches.length, 10, 'Expected all 10 routing rule accordions rendered inside #routing-list')
+  assert.equal(summaryIconMatches.length, 10, 'Expected all 10 routing category Lucide SVG icons rendered with stroke-width="2"')
+})
+
+test('v0.8.1 prevents #tab-routing expanded header wrapping, replaces truncated icon select with compact Chinese picker, and guards site-wide horizontal flex inputs', () => {
+  const panelCss = readFileSync('src/panel.css', 'utf8')
+  const panelJs = readFileSync('src/panel-ui.js', 'utf8')
+
+  const getCssBlock = (selectorPattern: RegExp, label: string): string => {
+    const match = panelCss.match(selectorPattern)
+    assert.ok(match, `Missing CSS block for ${label}`)
+    return match[1]
+  }
+
+  // 1. Expanded routing header single-row nowrap + flex:1/width:auto title input + aligned delete button
+  const ruleTopBlock = getCssBlock(/\.rule-top\s*\{([^}]*)\}/, '.rule-top')
+  assert.match(ruleTopBlock, /display:\s*flex\s*;/)
+  assert.match(ruleTopBlock, /flex-wrap:\s*nowrap\s*;/)
+  assert.match(ruleTopBlock, /align-items:\s*center\s*;/)
+  assert.match(ruleTopBlock, /width:\s*100%\s*;/)
+  assert.match(ruleTopBlock, /min-width:\s*0\s*;/)
+
+  const ruleNameBlock = getCssBlock(/\.rule-name-input\s*\{([^}]*)\}/, '.rule-name-input')
+  assert.match(ruleNameBlock, /flex:\s*1\s+1\s+0%\s*;/)
+  assert.match(ruleNameBlock, /min-width:\s*0\s*;/)
+  assert.match(ruleNameBlock, /width:\s*auto\s*;/)
+  assert.match(ruleNameBlock, /height:\s*30px\s*;/)
+
+  const ruleTopDelBlock = getCssBlock(/\.rule-top\s*>\s*\.rule-del-btn\s*\{([^}]*)\}/, '.rule-top > .rule-del-btn')
+  assert.match(ruleTopDelBlock, /flex:\s*0\s+0\s+auto\s*;/)
+  assert.match(ruleTopDelBlock, /width:\s*30px\s*;/)
+  assert.match(ruleTopDelBlock, /height:\s*30px\s*;/)
+
+  // 2. Compact Orca neutral icon picker with transparent full-cover <select>
+  const iconPickerBlock = getCssBlock(/\.rule-icon-picker\s*\{([^}]*)\}/, '.rule-icon-picker')
+  assert.match(iconPickerBlock, /position:\s*relative\s*;/)
+  assert.match(iconPickerBlock, /width:\s*46px\s*;/)
+  assert.match(iconPickerBlock, /height:\s*30px\s*;/)
+  assert.match(iconPickerBlock, /flex:\s*0\s+0\s+auto\s*;/)
+  assert.match(iconPickerBlock, /background:\s*#272727\s*;/)
+  assert.match(iconPickerBlock, /border:\s*1px\s+solid\s+rgba\(255,\s*255,\s*255,\s*0\.12\)\s*;/)
+
+  const iconPickerHoverBlock = getCssBlock(/\.rule-icon-picker:hover\s*\{([^}]*)\}/, '.rule-icon-picker:hover')
+  assert.match(iconPickerHoverBlock, /background:\s*#373737\s*;/)
+
+  const iconSelectBlock = getCssBlock(/\.rule-icon-select\s*\{([^}]*)\}/, '.rule-icon-select')
+  assert.match(iconSelectBlock, /position:\s*absolute\s*;/)
+  assert.match(iconSelectBlock, /inset:\s*0\s*;/)
+  assert.match(iconSelectBlock, /width:\s*100%\s*;/)
+  assert.match(iconSelectBlock, /height:\s*100%\s*;/)
+  assert.match(iconSelectBlock, /opacity:\s*0\s*;/)
+  assert.match(iconSelectBlock, /cursor:\s*pointer\s*;/)
+
+  // 3. Site-wide horizontal flex form rows guarded against .input/.select width: 100% wrap
+  const searchWrapBlock = getCssBlock(/\.search-wrap\s*\{([^}]*)\}/, '.search-wrap')
+  assert.match(searchWrapBlock, /flex-wrap:\s*nowrap\s*;/)
+  const searchInputBlock = getCssBlock(/\.search-input\s*\{([^}]*)\}/, '.search-input')
+  assert.match(searchInputBlock, /flex:\s*1\s+1\s+0%\s*;/)
+  assert.match(searchInputBlock, /min-width:\s*0\s*;/)
+  assert.match(searchInputBlock, /width:\s*auto\s*;/)
+
+  const guardActionRowBlock = getCssBlock(/\.guard-action-row\s*\{\s*justify-content:([^}]*)\}/, '.guard-action-row')
+  assert.match(guardActionRowBlock, /flex-wrap:\s*nowrap\s*;/)
+  const guardActionSelectBlock = getCssBlock(/\.guard-action-row\s+select,\s*\.guard-action-row\s+\.input,\s*\.guard-action-row\s+\.select\s*\{([^}]*)\}/, '.guard-action-row .input')
+  assert.match(guardActionSelectBlock, /flex:\s*1\s+1\s+0%\s*;/)
+  assert.match(guardActionSelectBlock, /min-width:\s*0\s*;/)
+  assert.match(guardActionSelectBlock, /width:\s*auto\s*;/)
+
+  const settingsWrapBlock = getCssBlock(/\.settings-num-input-wrap\s*\{([^}]*)\}/, '.settings-num-input-wrap')
+  assert.match(settingsWrapBlock, /flex-wrap:\s*nowrap\s*;/)
+  const settingsInputBlock = getCssBlock(/\.settings-num-input\s*\{([^}]*)\}/, '.settings-num-input')
+  assert.match(settingsInputBlock, /flex:\s*1\s+1\s+0%\s*;/)
+  assert.match(settingsInputBlock, /min-width:\s*0\s*;/)
+  assert.match(settingsInputBlock, /width:\s*auto\s*;/)
+
+  // 4. VM sandbox: verify compact picker markup, Chinese options, and change-event SVG sync
+  type PickerNode = {
+    tagName: string
+    id: string
+    value: string
+    innerHTML: string
+    outerHTML: string
+    textContent: string
+    className: string
+    scrollTop: number
+    style: Record<string, string>
+    dataset: Record<string, string>
+    parentNode: PickerNode | null
+    children: PickerNode[]
+    firstChild: PickerNode | null
+    classList: {
+      add: (...names: string[]) => void
+      remove: (...names: string[]) => void
+      toggle: (name: string, force?: boolean) => void
+      contains: (name: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    getAttribute: (k: string) => string | null
+    addEventListener: (k: string, fn: (event: unknown) => void) => void
+    dispatch: (k: string, event: unknown) => void
+    appendChild: (child: PickerNode) => PickerNode
+    insertBefore: (child: PickerNode, ref: PickerNode | null) => PickerNode
+    querySelector: (sel: string) => PickerNode | null
+    querySelectorAll: (sel: string) => PickerNode[]
+    closest: (sel: string) => PickerNode | null
+    contains: (target: PickerNode) => boolean
+  }
+
+  const matchesSel = (el: PickerNode, raw: string): boolean => {
+    const sel = raw.trim()
+    if (!sel) return false
+    if (sel.startsWith('#')) return el.id === sel.slice(1)
+    if (sel.startsWith('.')) return el.classList.contains(sel.slice(1))
+    const attrEq = sel.match(/^\[([a-z0-9-]+)="([^"]+)"\]$/i)
+    if (attrEq) {
+      const camel = attrEq[1].replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      return el.dataset[camel] === attrEq[2] || el.getAttribute(attrEq[1]) === attrEq[2]
+    }
+    const attrOnly = sel.match(/^\[([a-z0-9-]+)\]$/i)
+    if (attrOnly) {
+      const camel = attrOnly[1].replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      return camel in el.dataset || el.getAttribute(attrOnly[1]) !== null
+    }
+    return el.tagName === sel.toUpperCase()
+  }
+
+  const makeNode = (tagName = 'div', id = '', initClasses: string[] = []): PickerNode => {
+    const classes = new Set<string>(initClasses)
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, ((event: unknown) => void)[]>()
+    const el: PickerNode = {
+      tagName: tagName.toUpperCase(),
+      id,
+      value: '',
+      innerHTML: '',
+      outerHTML: `<${tagName.toLowerCase()}></${tagName.toLowerCase()}>`,
+      textContent: '',
+      get className() { return [...classes].join(' ') },
+      set className(v: string) {
+        classes.clear()
+        for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c)
+      },
+      scrollTop: 0,
+      style: {},
+      dataset: {},
+      parentNode: null,
+      children: [],
+      get firstChild() { return el.children[0] ?? null },
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        toggle: (name, force) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name)
+            else classes.add(name)
+          } else if (force) classes.add(name)
+          else classes.delete(name)
+        },
+        contains: (name) => classes.has(name)
+      },
+      setAttribute: (k, v) => { attrs.set(k, v) },
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener: (k, fn) => {
+        const list = listeners.get(k) ?? []
+        list.push(fn)
+        listeners.set(k, list)
+      },
+      dispatch: (k, event) => {
+        for (const fn of listeners.get(k) ?? []) fn(event)
+      },
+      appendChild: (child) => {
+        child.parentNode = el
+        el.children.push(child)
+        return child
+      },
+      insertBefore: (child, ref) => {
+        child.parentNode = el
+        const idx = ref ? el.children.indexOf(ref) : -1
+        if (idx >= 0) el.children.splice(idx, 0, child)
+        else el.children.push(child)
+        return child
+      },
+      querySelector: (sel) => {
+        const visit = (node: PickerNode): PickerNode | null => {
+          for (const c of node.children) {
+            if (sel.split(',').some(part => matchesSel(c, part))) return c
+            const hit = visit(c)
+            if (hit) return hit
+          }
+          return null
+        }
+        return visit(el)
+      },
+      querySelectorAll: (sel) => {
+        const out: PickerNode[] = []
+        const visit = (node: PickerNode) => {
+          for (const c of node.children) {
+            if (sel.split(',').some(part => matchesSel(c, part))) out.push(c)
+            visit(c)
+          }
+        }
+        visit(el)
+        return out
+      },
+      closest: (sel) => {
+        let cur: PickerNode | null = el
+        while (cur) {
+          if (matchesSel(cur, sel)) return cur
+          cur = cur.parentNode
+        }
+        return null
+      },
+      contains: (target) => {
+        let cur: PickerNode | null = target
+        while (cur) {
+          if (cur === el) return true
+          cur = cur.parentNode
+        }
+        return false
+      }
+    }
+    return el
+  }
+
+  const body = makeNode('body')
+  const app = body.appendChild(makeNode('div', 'app'))
+  const panelNav = app.appendChild(makeNode('div', '', ['panel-nav']))
+  const tabbar = panelNav.appendChild(makeNode('nav', '', ['tabbar']))
+  for (const [id, tab] of [['nav-anatomy', 'anatomy'], ['nav-guard', 'guard'], ['nav-routing', 'routing'], ['nav-orchestration', 'orchestration']]) {
+    const b = tabbar.appendChild(makeNode('button', id, ['tab-btn']))
+    b.dataset.tab = tab
+  }
+  const mainScroll = app.appendChild(makeNode('main', '', ['main-scroll']))
+  mainScroll.appendChild(makeNode('section', 'tab-anatomy', ['tab-panel', 'active']))
+  mainScroll.appendChild(makeNode('section', 'tab-guard', ['tab-panel']))
+  const tabRouting = mainScroll.appendChild(makeNode('section', 'tab-routing', ['tab-panel']))
+  const routingList = tabRouting.appendChild(makeNode('div', 'routing-list', ['routing-list']))
+  mainScroll.appendChild(makeNode('section', 'tab-orchestration', ['tab-panel']))
+
+  const fallbacks = new Map<string, PickerNode>()
+  const qSel = (sel: string): PickerNode | null => {
+    const found = body.querySelector(sel)
+    if (found) return found
+    if (sel.startsWith('[data-')) return null
+    if (!fallbacks.has(sel)) fallbacks.set(sel, makeNode('div', sel.startsWith('#') ? sel.slice(1) : ''))
+    return fallbacks.get(sel)!
+  }
+
+  const source = panelJs.replace(/void boot\(\)\s*$/, '')
+  const api = runInNewContext(
+    source + '\n;({ state, bindEvents, renderRoutingTab, ICONS })',
+    {
+      document: {
+        documentElement: makeNode('html'),
+        activeElement: null,
+        body,
+        visibilityState: 'visible',
+        createElement: (tag: string) => makeNode(tag),
+        getElementById: (id: string) => qSel('#' + id),
+        querySelector: qSel,
+        querySelectorAll: (sel: string) => body.querySelectorAll(sel),
+        addEventListener: () => {}
+      },
+      window: { addEventListener: () => {}, orca: true },
+      structuredClone,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      orca: {
+        plugin: {
+          request: async () => ({ ok: true }),
+          on: () => ({ dispose: () => {} })
+        },
+        on: () => ({ dispose: () => {} })
+      }
+    }
+  )
+
+  const sampleRule = {
+    id: 'backend-core',
+    icon: 'settings',
+    taskName: '后端业务编码攻坚',
+    taskDesc: '核心服务接口与业务逻辑实现',
+    enabled: true,
+    primary: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
+    fallbacks: []
+  }
+  api.state.catalog = fallbackKernelCatalog()
+  api.state.config = { ...configDefaults, routingRules: [structuredClone(sampleRule)] }
+  api.state.draftConfig = structuredClone(api.state.config)
+  api.state.expandedRouteIds.add('backend-core')
+  api.bindEvents()
+  api.renderRoutingTab()
+
+  // Markup checks: compact picker with preview + caret + overlay select, clean Chinese options without English key prefix
+  assert.match(routingList.innerHTML, /<div class="rule-icon-picker"[^>]*>[\s\S]*?<span class="rule-icon-preview"[^>]*>[\s\S]*?M9\.671 4\.136a2\.34 2\.34 0 0 1 4\.659 0[\s\S]*?<\/span>[\s\S]*?rule-icon-caret[\s\S]*?<select class="select rule-icon-select" data-rule-field="icon"/)
+  assert.match(routingList.innerHTML, /<option value="settings" selected>齿轮 · 系统与通用<\/option>/)
+  assert.match(routingList.innerHTML, /<option value="palette"\s*>画板 · 前端界面<\/option>/)
+  assert.match(routingList.innerHTML, /<option value="search"\s*>搜索 · 探路调研<\/option>/)
+  assert.match(routingList.innerHTML, /<option value="terminal"\s*>终端 · 脚本与运维<\/option>/)
+  assert.equal(/>settings\s*·/.test(routingList.innerHTML), false, 'Dropdown option text must not expose raw English key prefix')
+
+  // Simulate <select data-rule-field="icon"> change event: 'settings' -> 'palette'
+  const cardEl = makeNode('div', '', ['rule-card'])
+  cardEl.dataset.ruleIdx = '0'
+  cardEl.dataset.ruleId = 'backend-core'
+  const summaryIconEl = cardEl.appendChild(makeNode('svg', '', ['ui-icon', 'rule-summary-icon']))
+  summaryIconEl.outerHTML = `<svg class="ui-icon rule-summary-icon">${api.ICONS.settings}</svg>`
+  const previewEl = cardEl.appendChild(makeNode('span', '', ['rule-icon-preview']))
+  previewEl.innerHTML = `<svg class="ui-icon">${api.ICONS.settings}</svg>`
+  const selectEl = cardEl.appendChild(makeNode('select', '', ['select', 'rule-icon-select']))
+  selectEl.dataset.ruleField = 'icon'
+  selectEl.value = 'palette'
+
+  routingList.dispatch('change', { type: 'change', target: selectEl })
+  assert.equal(api.state.draftConfig.routingRules[0].icon, 'palette')
+  assert.equal(api.state.routingDirty, true)
+  assert.ok(previewEl.innerHTML.includes(api.ICONS.palette), 'Expected .rule-icon-preview SVG to update synchronously on icon change')
+  assert.ok(summaryIconEl.outerHTML.includes(api.ICONS.palette), 'Expected .rule-summary-icon SVG to update synchronously on icon change')
 })

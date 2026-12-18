@@ -419,7 +419,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.5.5')
+  assert.equal(manifest.version, '0.6.0')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -3526,6 +3526,7 @@ test('v0.5.3 compression tab preserves DOM IDs and renders presets, countdown, a
   api.bindGuardEditor()
   api.renderGuardTab()
   assert.equal(element('#codex-sync-badge').textContent, '智能让位（等静默）')
+  assert.match(element('#online-waterline-list').innerHTML, /cockpit-card cockpit-mode-guard/)
   assert.match(element('#online-waterline-list').innerHTML, /超限 · 等静默 4m 48s/)
   clock += 1000
   tick!()
@@ -3598,7 +3599,9 @@ test('v0.5.3 panel renders all three token views and switches sorting without re
   requests[0].resolve(page([row, unknown]))
   await initial
   const cards = element('#session-list').innerHTML
+  assert.match(cards, /cockpit-card cockpit-mode-overview/)
   assert.match(cards, /累计总用量/)
+  assert.match(cards, /ODO 100/)
   assert.match(cards, /缓存 60 \(60%\).*新输入 30.*输出 10/)
   assert.match(cards, /历史记录未含输入\/缓存\/输出明细/)
 
@@ -3613,8 +3616,10 @@ test('v0.5.3 panel renders all three token views and switches sorting without re
   api.state.guard = { compactRulesByAgent: rules, onlineSessions: [row, unknown] }
   api.renderGuardTab()
   const waterline = element('#online-waterline-list').innerHTML
+  assert.match(waterline, /cockpit-card cockpit-mode-guard/)
   assert.match(waterline, /当前单次窗口/)
   assert.match(waterline, /累计总用量/)
+  assert.match(waterline, /ODO 100/)
   assert.match(waterline, /缓存 60 \(60%\).*新输入 30.*输出 10.*仅计累计审计/)
   assert.match(waterline, /历史记录未含输入\/缓存\/输出明细/)
   assert.match(waterline, /超限 · 等静默/)
@@ -4525,4 +4530,298 @@ test('v0.5.5 floating HTTP ignores an aborted RPC body and clears every SSE hear
     hook.disable()
     await server.close()
   }
+})
+
+test('v0.6.0 piecewise five-zone TPS classifier and dial mapping hit exact boundaries', () => {
+  const source = readFileSync('src/panel-ui.js', 'utf8').replace(/void boot\(\)\s*$/, '')
+  const api = runInNewContext(
+    source + '\n;({ classifyTpsZone, mapTpsToRatio, mapTpsToDeg })',
+    { document: { querySelector: () => null, querySelectorAll: () => [] }, structuredClone }
+  )
+
+  for (const empty of [null, undefined, -10, 0, Number.NaN]) {
+    assert.equal(api.classifyTpsZone(empty).id, 'idle')
+    assert.equal(api.mapTpsToRatio(empty), 0)
+    assert.equal(api.mapTpsToDeg(empty), -210)
+  }
+
+  const cases: [number, string, number, number][] = [
+    [39.9, 'red', (39.9 / 40) * 0.2, -210 + ((39.9 / 40) * 0.2) * 240],
+    [40, 'yellow', 0.2, -162],
+    [89.9, 'yellow', 0.2 + ((89.9 - 40) / 50) * 0.2, -210 + (0.2 + ((89.9 - 40) / 50) * 0.2) * 240],
+    [90, 'green', 0.4, -114],
+    [149.9, 'green', 0.4 + ((149.9 - 90) / 60) * 0.2, -210 + (0.4 + ((149.9 - 90) / 60) * 0.2) * 240],
+    [150, 'blue', 0.6, -66],
+    [299.9, 'blue', 0.6 + ((299.9 - 150) / 150) * 0.2, -210 + (0.6 + ((299.9 - 150) / 150) * 0.2) * 240],
+    [300, 'rainbow', 0.8, -18],
+    [420, 'rainbow', 0.8 + (120 / 180) * 0.2, 14],
+    [480, 'rainbow', 1, 30],
+    [960, 'rainbow', 1, 30]
+  ]
+  for (const [tps, zoneId, expectedRatio, expectedDeg] of cases) {
+    assert.equal(api.classifyTpsZone(tps).id, zoneId, `zone for ${tps}`)
+    assert.ok(Math.abs(api.mapTpsToRatio(tps) - expectedRatio) < 1e-6, `ratio for ${tps}`)
+    assert.ok(Math.abs(api.mapTpsToDeg(tps) - expectedDeg) < 1e-6, `deg for ${tps}`)
+  }
+})
+
+test('v0.6.0 renders isomorphic seven-layer cockpit cards across overview and guard with sandbox fallback and zero Emoji', () => {
+  const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
+  const jsSource = readFileSync('src/panel-ui.js', 'utf8')
+  const cssSource = readFileSync('src/panel.css', 'utf8')
+  const fixtureSource = readFileSync('test/guard-ui-server.mjs', 'utf8')
+  const readmeSource = readFileSync('docs/README.md', 'utf8')
+  for (const content of [jsSource, cssSource, fixtureSource, readmeSource]) {
+    assert.equal(emojiRegex.test(content), false)
+  }
+
+  const source = jsSource.replace(/void boot\(\)\s*$/, '')
+  const makeStub = () => ({
+    innerHTML: '',
+    textContent: '',
+    className: '',
+    title: '',
+    disabled: false,
+    dataset: {} as Record<string, string>,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {}
+  })
+  const map = new Map<string, ReturnType<typeof makeStub>>()
+  const getEl = (selector: string) => {
+    if (!map.has(selector)) map.set(selector, makeStub())
+    return map.get(selector)!
+  }
+
+  const now = 2_000_000
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  const api = runInNewContext(
+    source + '\n;({ state, canPatchDomList, renderCockpitCard, renderSessions, renderGuardTab })',
+    {
+      document: { querySelector: getEl, querySelectorAll: () => [] },
+      structuredClone,
+      Date: { now: () => now },
+      setInterval: () => 1,
+      clearInterval: () => {}
+    }
+  )
+
+  const sessionListStub = getEl('#session-list')
+  assert.equal(api.canPatchDomList(sessionListStub), false)
+
+  const rainbowRow = {
+    key: 'claude:rainbow/session@1', sessionId: 'rainbow-1', agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017',
+    title: 'Rainbow High TPS Session', workspace: 'omtc', running: true, isActivelyRunning: true, liveState: 'working',
+    liveKind: 'chat', updatedAt: now - 5_000, turns: 16, toolSteps: 7, effectiveRule: rules.claude,
+    currentContext: 140_000, peakContext: 540_000, waterlineRatio: 140_000 / 240_000, waterlineTone: 'success',
+    totalTokens: 2_400_000, totalInputTokens: 2_100_000, cachedInputTokens: 1_500_000, freshInputTokens: 600_000,
+    totalOutputTokens: 300_000, hasTokenBreakdown: true, refetchMultiplier: 4.4,
+    effectiveTps: 318.0, lastHopTps: 365.0, tpsPrecision: 'measured', tpsHopCount: 6,
+    activeHopStartedAt: now - 2_300, activeHopIndex: 7,
+    depthTier: 'deep_long', taskCategory: 'frontend_ui', dominantOccupancy: 'code_edit',
+    occupancyBreakdown: [{ category: 'code_edit', share: 60, tokens: 84_000, bytes: 336_000 }],
+    topConsumers: [{ category: 'code_edit', label: 'src/panel-ui.js', turn: 8, kb: 62, tokens: 15_500 }],
+    compactStatus: 'waterline_ok', compactCapability: 'auto_supported', idleGateEnabled: true,
+    idleMs: 0, idleRequiredMs: 180_000, needsCompact: false
+  }
+  const idleRow = {
+    ...rainbowRow,
+    key: 'codex:offline-idle', sessionId: 'offline-idle', agent: 'codex', model: 'gpt-6.2-sol',
+    title: 'Offline Idle Session', running: false, isActivelyRunning: false, liveState: 'done',
+    effectiveTps: null, lastHopTps: null, tpsPrecision: null, activeHopStartedAt: null, activeHopIndex: null,
+    currentContext: 45_000, peakContext: 182_000, effectiveRule: rules.codex
+  }
+
+  api.state.activeTab = 'anatomy'
+  api.state.ledger = {
+    sessions: [rainbowRow, idleRow], totalMatches: 2, page: 0, pageSize: 24,
+    summary: { sessionCount: 2, onlineCount: 1, overThresholdCount: 0, megaSnowballCount: 0, totalTokens: 4_800_000, globalOccupancy: [] }
+  }
+  api.renderSessions()
+
+  api.state.activeTab = 'guard'
+  api.state.guardFetchedAt = now
+  api.state.guard = {
+    compactRulesByAgent: rules, guardConfigRevision: 1, codexEngineSync: { yielded: true },
+    onlineSessions: [rainbowRow], hiddenIdleCount: 1, waitingCount: 0, compactLogs: []
+  }
+  api.renderGuardTab()
+
+  const overviewHtml = getEl('#session-list').innerHTML
+  const guardHtml = getEl('#online-waterline-list').innerHTML
+  assert.equal(emojiRegex.test(overviewHtml), false)
+  assert.equal(emojiRegex.test(guardHtml), false)
+
+  for (const html of [overviewHtml, guardHtml]) {
+    assert.match(html, /class="cockpit-svg cockpit-tps-svg" viewBox="0 0 148 106"/)
+    assert.match(html, /class="cockpit-svg cockpit-ctx-svg" viewBox="0 0 148 106"/)
+    assert.match(html, /data-tps-zone="rainbow"/)
+    assert.match(html, /#f43f5e/)
+    assert.match(html, /#a855f7/)
+    assert.match(html, /cockpit-avg-diamond/)
+    assert.match(html, /cockpit-peak-cursor/)
+    assert.match(html, /峰 540\.0k/)
+    assert.equal(html.includes('峰 5...'), false)
+    assert.match(html, /D · RUN/)
+    assert.match(html, /data-tps-elapsed="/)
+    assert.match(html, /ODO 2\.40M/)
+  }
+
+  assert.match(overviewHtml, /cockpit-card cockpit-mode-overview is-idle/)
+  assert.match(overviewHtml, /data-tps-zone="idle"/)
+  assert.match(overviewHtml, /P · IDLE/)
+  assert.match(overviewHtml, />--<\/text>/)
+  assert.match(overviewHtml, /data-cockpit-drawer="claude:rainbow\/session@1"/)
+
+  const extractDefIds = (html: string) => Array.from(html.matchAll(/<(?:radial|linear)Gradient id="([^"]+)"/g), m => m[1])
+  const overviewIds = extractDefIds(overviewHtml)
+  const guardIds = extractDefIds(guardHtml)
+  assert.ok(overviewIds.length > 0 && guardIds.length > 0)
+  for (const id of [...overviewIds, ...guardIds]) {
+    assert.match(id, /^[a-zA-Z0-9_-]+$/)
+  }
+  const combined = [...overviewIds, ...guardIds]
+  assert.equal(new Set(combined).size, combined.length, 'SVG defs IDs must never collide across overview and guard')
+})
+
+test('v0.6.0 waiting_idle keeps stable cockpit signature and patches countdown nodes in place without replacing DOM identity', () => {
+  const source = readFileSync('src/panel-ui.js', 'utf8').replace(/void boot\(\)\s*$/, '')
+  let clock = 2_000_000
+  class FakeElement {
+    tagName: string
+    className = ''
+    dataset: Record<string, string> = {}
+    children: FakeElement[] = []
+    parentElement: FakeElement | null = null
+    title = ''
+    textContent = ''
+    innerHtmlWrites = 0
+    private _innerHTML = ''
+    selectors = new Map<string, FakeElement>()
+    constructor(tagName: string) { this.tagName = tagName }
+    get innerHTML() { return this._innerHTML }
+    set innerHTML(val: string) { this.innerHtmlWrites += 1; this._innerHTML = val }
+    classList = {
+      contains: (name: string) => this.className.split(/\s+/).includes(name),
+      add: () => {},
+      remove: () => {},
+      toggle: () => {}
+    }
+    appendChild(child: FakeElement) {
+      child.parentElement = this
+      this.children.push(child)
+      return child
+    }
+    insertBefore(child: FakeElement, ref: FakeElement | null) {
+      const existingIdx = this.children.indexOf(child)
+      if (existingIdx >= 0) this.children.splice(existingIdx, 1)
+      child.parentElement = this
+      if (!ref) { this.children.push(child); return child }
+      const refIdx = this.children.indexOf(ref)
+      if (refIdx >= 0) this.children.splice(refIdx, 0, child)
+      else this.children.push(child)
+      return child
+    }
+    remove() {
+      if (!this.parentElement) return
+      const idx = this.parentElement.children.indexOf(this)
+      if (idx >= 0) this.parentElement.children.splice(idx, 1)
+      this.parentElement = null
+    }
+    querySelector(sel: string): FakeElement | null {
+      if (this.selectors.has(sel)) return this.selectors.get(sel)!
+      for (const child of this.children) {
+        if (sel === '[data-cockpit-body]' && child.dataset.cockpitBody) return child
+        const nested = child.querySelector(sel)
+        if (nested) return nested
+      }
+      return null
+    }
+  }
+
+  const documentStub = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (tag: string) => new FakeElement(tag)
+  }
+
+  const api = runInNewContext(
+    source + '\n;({ state, canPatchDomList, computeCockpitBodySig, patchCockpitList })',
+    {
+      Element: FakeElement,
+      document: documentStub,
+      structuredClone,
+      Date: { now: () => clock },
+      setInterval: () => 1,
+      clearInterval: () => {}
+    }
+  )
+
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  const list = new FakeElement('div')
+  assert.equal(api.canPatchDomList(list), true)
+
+  const baseWaiting = {
+    key: 'antigravity:idle', sessionId: 'waiting-1', agent: 'antigravity', model: 'gemini-4-carbon',
+    title: '超限会话静默倒计时', workspace: '隔离UI夹具', liveKind: 'chat', liveState: 'done',
+    isActivelyRunning: false, running: true, currentContext: 200_000, peakContext: 216_000,
+    waterlineRatio: 1.25, waterlineTone: 'danger', needsCompact: true,
+    totalTokens: 52_000_000, totalInputTokens: 50_000_000, cachedInputTokens: 36_000_000,
+    freshInputTokens: 14_000_000, totalOutputTokens: 2_000_000, hasTokenBreakdown: true,
+    effectiveTps: 62.5, lastHopTps: 58.0, tpsPrecision: 'estimated', tpsHopCount: 4,
+    activeHopStartedAt: null, activeHopIndex: null, turns: 10, toolSteps: 2,
+    effectiveRule: rules.antigravity, effectiveGuardEnabled: true,
+    idleGateEnabled: true, idleMs: 12_000, idleRequiredMs: 180_000,
+    compactStatus: 'waiting_idle', idleBlockedReason: 'waiting_idle',
+    compactStatusDetail: '等待静默 2m 48s 后自动下发', compactCapability: 'auto_supported'
+  }
+  const tickedWaiting = {
+    ...baseWaiting,
+    idleMs: 15_000,
+    compactStatusDetail: '等待静默 2m 45s 后自动下发'
+  }
+
+  assert.equal(
+    api.computeCockpitBodySig(baseWaiting, 'guard', 0),
+    api.computeCockpitBodySig(tickedWaiting, 'guard', 0),
+    'waiting_idle signature must stay constant as idleMs and dynamic countdown detail advance'
+  )
+  assert.notEqual(
+    api.computeCockpitBodySig(baseWaiting, 'guard', 0),
+    api.computeCockpitBodySig({ ...baseWaiting, compactStatus: 'dispatched', idleBlockedReason: null }, 'guard', 0),
+    'state transition out of waiting_idle must change signature'
+  )
+
+  api.state.guardFetchedAt = clock
+  api.patchCockpitList(list, [baseWaiting], 'guard')
+  assert.equal(list.children.length, 1)
+  const card = list.children[0]
+  const bodyEl = card.querySelector('[data-cockpit-body]')!
+  assert.equal(bodyEl.innerHtmlWrites, 1)
+
+  const pillParent = new FakeElement('span')
+  const idleLabel = new FakeElement('span')
+  pillParent.appendChild(idleLabel)
+  const idleElapsed = new FakeElement('span')
+  const idleShort = new FakeElement('span')
+  card.selectors.set('[data-guard-idle-label]', idleLabel)
+  card.selectors.set('[data-guard-idle-elapsed]', idleElapsed)
+  card.selectors.set('[data-guard-idle-short]', idleShort)
+
+  clock += 3_000
+  api.state.guardFetchedAt = clock
+  api.patchCockpitList(list, [tickedWaiting], 'guard')
+
+  assert.equal(list.children[0], card)
+  assert.equal(card.querySelector('[data-cockpit-body]'), bodyEl)
+  assert.equal(bodyEl.innerHtmlWrites, 1, 'bodySlot.innerHTML must not be rewritten during waiting_idle countdown')
+  assert.equal(card.querySelector('[data-guard-idle-label]'), idleLabel)
+  assert.equal(card.querySelector('[data-guard-idle-elapsed]'), idleElapsed)
+  assert.equal(card.querySelector('[data-guard-idle-short]'), idleShort)
+  assert.equal(idleLabel.textContent, '超限 · 等静默 2m 45s')
+  assert.equal(pillParent.title, '超限 · 等静默 2m 45s')
+  assert.equal(idleElapsed.textContent, '已静默 0m 15s / 3m')
+  assert.equal(idleShort.textContent, '2m 45s')
+
+  api.patchCockpitList(list, [{ ...tickedWaiting, compactStatus: 'dispatched', idleBlockedReason: null }], 'guard')
+  assert.equal(bodyEl.innerHtmlWrites, 2, 'state transition must trigger redraw')
 })

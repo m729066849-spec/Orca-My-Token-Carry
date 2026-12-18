@@ -22,6 +22,90 @@ function emit(name, value) {
 function botSyncStatus() {
   return { syncedBots: config.botInjection.enabled ? 3 : 0, totalBots: 3, watching: true, lastError: null }
 }
+const FIXTURE_PROFILES = {
+  antigravity: {
+    model: 'gemini-4-neon',
+    currentContext: 120_000,
+    peakContext: 148_000,
+    effectiveTps: 28.4,
+    lastHopTps: 34.5,
+    hopP50Tps: 25.0,
+    hopP90Tps: 36.2,
+    tpsOutputTokens: 284,
+    tpsHopCount: 4,
+    tpsPrecision: 'estimated',
+    dominantOccupancy: 'file_read',
+    occupancyBreakdown: [
+      { category: 'file_read', share: 38, tokens: 45_600, bytes: 182_400 },
+      { category: 'search_grep', share: 16, tokens: 19_200, bytes: 76_800 },
+      { category: 'shell_logs', share: 14, tokens: 16_800, bytes: 67_200 },
+      { category: 'code_edit', share: 12, tokens: 14_400, bytes: 57_600 },
+      { category: 'reasoning_reply', share: 11, tokens: 13_200, bytes: 52_800 },
+      { category: 'prompt_system', share: 6, tokens: 7_200, bytes: 28_800 },
+      { category: 'large_payload', share: 3, tokens: 3_600, bytes: 14_400 }
+    ],
+    topConsumers: [
+      { category: 'file_read', label: 'src/panel-ui.js', turn: 6, kb: 68.4, tokens: 17_100 },
+      { category: 'file_read', label: 'src/panel.css', turn: 8, kb: 54.2, tokens: 13_550 },
+      { category: 'search_grep', label: 'grep renderGuardTab', turn: 4, kb: 22.8, tokens: 5_700 }
+    ]
+  },
+  codex: {
+    model: 'gpt-6.2-sol',
+    currentContext: 152_000,
+    peakContext: 188_000,
+    effectiveTps: 128.5,
+    lastHopTps: 186.0,
+    hopP50Tps: 118.0,
+    hopP90Tps: 192.0,
+    tpsOutputTokens: 1_285,
+    tpsHopCount: 4,
+    tpsPrecision: 'measured',
+    dominantOccupancy: 'shell_logs',
+    occupancyBreakdown: [
+      { category: 'shell_logs', share: 34, tokens: 51_680, bytes: 206_720 },
+      { category: 'file_read', share: 24, tokens: 36_480, bytes: 145_920 },
+      { category: 'code_edit', share: 18, tokens: 27_360, bytes: 109_440 },
+      { category: 'reasoning_reply', share: 11, tokens: 16_720, bytes: 66_880 },
+      { category: 'search_grep', share: 6, tokens: 9_120, bytes: 36_480 },
+      { category: 'prompt_system', share: 5, tokens: 7_600, bytes: 30_400 },
+      { category: 'large_payload', share: 2, tokens: 3_040, bytes: 12_160 }
+    ],
+    topConsumers: [
+      { category: 'shell_logs', label: 'orca plugin test . --json', turn: 9, kb: 84.5, tokens: 21_125 },
+      { category: 'file_read', label: 'src/worker.test.ts', turn: 7, kb: 61.0, tokens: 15_250 },
+      { category: 'code_edit', label: 'patch src/worker.ts', turn: 10, kb: 32.4, tokens: 8_100 }
+    ]
+  },
+  claude: {
+    model: 'kk-gpt/deepseek-v4.1-flash-1017',
+    currentContext: 140_000,
+    peakContext: 196_000,
+    effectiveTps: 318.0,
+    lastHopTps: 365.0,
+    hopP50Tps: 304.0,
+    hopP90Tps: 382.0,
+    tpsOutputTokens: 3_180,
+    tpsHopCount: 6,
+    tpsPrecision: 'measured',
+    dominantOccupancy: 'code_edit',
+    occupancyBreakdown: [
+      { category: 'code_edit', share: 32, tokens: 44_800, bytes: 179_200 },
+      { category: 'file_read', share: 26, tokens: 36_400, bytes: 145_600 },
+      { category: 'reasoning_reply', share: 17, tokens: 23_800, bytes: 95_200 },
+      { category: 'search_grep', share: 10, tokens: 14_000, bytes: 56_000 },
+      { category: 'shell_logs', share: 8, tokens: 11_200, bytes: 44_800 },
+      { category: 'prompt_system', share: 5, tokens: 7_000, bytes: 28_000 },
+      { category: 'large_payload', share: 2, tokens: 2_800, bytes: 11_200 }
+    ],
+    topConsumers: [
+      { category: 'code_edit', label: 'renderCockpitCard SVG', turn: 8, kb: 72.0, tokens: 18_000 },
+      { category: 'file_read', label: 'src/panel-ui.js', turn: 3, kb: 58.6, tokens: 14_650 },
+      { category: 'reasoning_reply', label: '7-layer geometry audit', turn: 10, kb: 38.2, tokens: 9_550 }
+    ]
+  }
+}
+
 function guard() {
   const codex = config.compactRulesByAgent.codex
   const requested = codex.syncNativeConfig
@@ -29,29 +113,30 @@ function guard() {
   const yielded = managesCodex && codex.idleGateEnabled
   const nativeEnabled = managesCodex && !codex.idleGateEnabled
   const onlineSessions = Object.entries(config.compactRulesByAgent).map(([agent, effectiveRule], index) => {
-    const currentContext = 120_000 + index * 10_000
+    const profile = FIXTURE_PROFILES[agent] || FIXTURE_PROFILES.codex
+    const currentContext = profile.currentContext
     const cachedInputTokens = 36_000_000 - index * 8_000_000
     const freshInputTokens = 14_000_000 + index * 2_000_000
     const totalOutputTokens = 2_000_000 + index * 500_000
     const totalInputTokens = cachedInputTokens + freshInputTokens
     const waterlineRatio = currentContext / effectiveRule.maxContextTokens
-    const tpsOutputTokens = 440 + index * 170
-    const effectiveTps = tpsOutputTokens / 10
-    const activeHopStartedAt = agent === 'codex' ? lastAgentReplyAt : null
+    const activeHopStartedAt = agent === 'codex' ? lastAgentReplyAt : agent === 'claude' ? lastAgentReplyAt - 1500 : null
     return {
-      key: agent + ':fixture', sessionId: 'fixture', orcaSessionId: agent, agent, title: '真实归属规则水位示例 · ' + agent,
+      key: agent + ':fixture', sessionId: 'fixture-' + agent, orcaSessionId: agent, agent, model: profile.model,
+      title: '真实归属规则水位示例 · ' + agent,
       workspace: '隔离UI夹具', liveKind: 'chat', liveState: 'working', isActivelyRunning: true, running: true,
-      currentContext, peakContext: 170_000, updatedAt: lastAgentReplyAt + (index === 1 ? 3 : index),
+      currentContext, peakContext: profile.peakContext, updatedAt: lastAgentReplyAt + (index === 1 ? 3 : index),
       totalInputTokens, totalTokens: totalInputTokens + totalOutputTokens,
       cachedInputTokens, freshInputTokens, totalOutputTokens, hasTokenBreakdown: true,
-      effectiveTps, tpsOutputTokens, tpsHopCount: 4, netLlmDurationMs: 10_000,
-      lastHopTps: effectiveTps + 2, lastHopAt: lastAgentReplyAt, hopP50Tps: effectiveTps - 4, hopP90Tps: effectiveTps + 8,
-      strippedToolDurationMs: 3800, tpsPrecision: agent === 'antigravity' ? 'estimated' : 'measured',
-      activeHopStartedAt, activeHopIndex: activeHopStartedAt === null ? null : 5,
-      turns: 10, toolSteps: 2, effectiveRule, ruleAgent: agent, depthTier: 'deep_long', taskCategory: 'code_research',
-      dominantOccupancy: 'prompt_system', occupancyBreakdown: [], topConsumers: [], refetchMultiplier: Math.round(totalInputTokens / 170_000),
+      effectiveTps: profile.effectiveTps, tpsOutputTokens: profile.tpsOutputTokens, tpsHopCount: profile.tpsHopCount, netLlmDurationMs: 10_000,
+      lastHopTps: profile.lastHopTps, lastHopAt: lastAgentReplyAt, hopP50Tps: profile.hopP50Tps, hopP90Tps: profile.hopP90Tps,
+      strippedToolDurationMs: 3800, tpsPrecision: profile.tpsPrecision,
+      activeHopStartedAt, activeHopIndex: activeHopStartedAt === null ? null : profile.tpsHopCount + 1,
+      turns: 10 + index * 6, toolSteps: 2 + index * 3, effectiveRule, ruleAgent: agent, depthTier: 'deep_long', taskCategory: 'code_research',
+      dominantOccupancy: profile.dominantOccupancy, occupancyBreakdown: profile.occupancyBreakdown, topConsumers: profile.topConsumers,
+      refetchMultiplier: Number((totalInputTokens / Math.max(1, profile.peakContext)).toFixed(1)),
       effectiveGuardEnabled: config.autoCompactEnabled && effectiveRule.enabled, waterlineRatio,
-      waterlineTone: waterlineRatio >= 0.75 ? 'warning' : 'success', needsCompact: false,
+      waterlineTone: waterlineRatio >= 0.85 ? 'danger' : waterlineRatio >= 0.70 ? 'warning' : 'success', needsCompact: false,
       idleMs: 0, idleRequiredMs: effectiveRule.idleGateMinutes * 60_000, idleGateEnabled: effectiveRule.idleGateEnabled,
       compactStatus: 'waterline_ok', compactCapability: agent === 'codex' && nativeEnabled ? 'engine_native_auto' : 'auto_supported'
     }
@@ -59,9 +144,15 @@ function guard() {
   const agy = onlineSessions[0]
   const idleMs = Date.now() - lastAgentReplyAt
   if (agy.effectiveGuardEnabled && agy.idleGateEnabled && idleMs < agy.idleRequiredMs) {
-    onlineSessions.push({ ...agy, key: 'antigravity:idle', title: '超限会话静默倒计时', liveState: 'done', isActivelyRunning: false,
-      currentContext: agy.effectiveRule.maxContextTokens + 40_000, waterlineRatio: 1.25, waterlineTone: 'danger', needsCompact: true,
-      compactStatus: 'waiting_idle', idleBlockedReason: 'waiting_idle', idleMs, lastAgentReplyAt })
+    onlineSessions.push({
+      ...agy,
+      key: 'antigravity:idle', sessionId: 'fixture-waiting-idle', model: 'gemini-4-carbon',
+      title: '超限会话静默倒计时', liveState: 'done', isActivelyRunning: false,
+      effectiveTps: 62.5, lastHopTps: 58.0, hopP50Tps: 55.0, hopP90Tps: 71.0, activeHopStartedAt: null, activeHopIndex: null,
+      currentContext: agy.effectiveRule.maxContextTokens + 40_000, peakContext: agy.effectiveRule.maxContextTokens + 56_000,
+      waterlineRatio: 1.25, waterlineTone: 'danger', needsCompact: true, depthTier: 'over_threshold',
+      compactStatus: 'waiting_idle', idleBlockedReason: 'waiting_idle', idleMs, lastAgentReplyAt, updatedAt: lastAgentReplyAt - 60_000
+    })
   }
   return { config, compactRulesByAgent: config.compactRulesByAgent, guardConfigRevision: revision,
     codexEngineSync: { requested, enabled: nativeEnabled, synced: nativeEnabled, configuredLimit: nativeEnabled ? codex.maxContextTokens : null, ...(yielded ? { yielded: true } : {}),
@@ -73,13 +164,29 @@ function request(name, input) {
   if (name === 'dispatch.config.get') return config
   if (name === 'guard.getState') return guard()
   if (name === 'dispatch.get') {
-    const rows = guard().onlineSessions.filter(row => row.sessionId === 'fixture' && row.key !== 'antigravity:idle')
+    const activeRows = guard().onlineSessions
+    const claudeRule = config.compactRulesByAgent.claude
+    const idleHistoryRow = {
+      ...activeRows[2],
+      key: 'claude:history-idle', sessionId: 'fixture-history-idle', orcaSessionId: null,
+      model: 'claude-opus-4-6', title: '历史离线会话（熄火暗态样例）',
+      liveKind: null, liveState: 'done', isActivelyRunning: false, running: false,
+      currentContext: 84_000, peakContext: 175_000, updatedAt: lastAgentReplyAt - 3_600_000,
+      totalInputTokens: 9_800_000, totalTokens: 10_400_000,
+      cachedInputTokens: 7_200_000, freshInputTokens: 2_600_000, totalOutputTokens: 600_000, hasTokenBreakdown: true,
+      effectiveTps: 72.4, lastHopTps: 68.0, hopP50Tps: 66.0, hopP90Tps: 84.0, tpsHopCount: 12,
+      activeHopStartedAt: null, activeHopIndex: null, turns: 18, toolSteps: 9,
+      effectiveRule: claudeRule, waterlineRatio: 84_000 / claudeRule.maxContextTokens, waterlineTone: 'success',
+      needsCompact: false, depthTier: 'medium_normal', taskCategory: 'frontend_ui',
+      compactStatus: 'waterline_ok', refetchMultiplier: 5.6
+    }
+    const rows = [...activeRows, idleHistoryRow]
     const search = (input?.search ?? '').trim().toLowerCase()
     const sessions = rows.filter(row =>
       (!input?.depthTier || row.depthTier === input.depthTier) &&
       (!input?.taskCategory || row.taskCategory === input.taskCategory) &&
       (!input?.dominantOccupancy || row.dominantOccupancy === input.dominantOccupancy) &&
-      (!search || [row.title, row.workspace, row.agent].some(value => value.toLowerCase().includes(search))))
+      (!search || [row.title, row.workspace, row.agent, row.model || ''].some(value => value.toLowerCase().includes(search))))
     sessions.sort((left, right) => {
       const byRecent = right.updatedAt - left.updatedAt
       const byTotal = right.totalTokens - left.totalTokens
@@ -88,8 +195,15 @@ function request(name, input) {
       return input?.sortBy === 'total_tokens' ? byTotal || byRecent : byRecent
     })
     const pageSize = 24
-    const summary = { sessionCount: rows.length, onlineCount: rows.length, overThresholdCount: 0,
-      totalTokens: rows.reduce((total, row) => total + row.totalTokens, 0), globalOccupancy: [], depthCounts: { deep_long: rows.length } }
+    const summary = {
+      sessionCount: rows.length,
+      onlineCount: rows.filter(r => r.running).length,
+      overThresholdCount: rows.filter(r => r.needsCompact).length,
+      megaSnowballCount: 0,
+      totalTokens: rows.reduce((total, row) => total + row.totalTokens, 0),
+      globalOccupancy: FIXTURE_PROFILES.codex.occupancyBreakdown,
+      depthCounts: { deep_long: 3, over_threshold: 1, medium_normal: 1 }
+    }
     return { sessions, totalMatches: sessions.length, page: 0, pageSize, scanning: false, summary }
   }
   if (name === 'kernel.getModels') return { agents: [], syncedAt: Date.now(), source: 'fixture', syncing: false }
@@ -137,6 +251,7 @@ const server = createServer(async (req, res) => {
       return
     }
     if (path === '/fixture.js') { res.setHeader('content-type', 'text/javascript'); res.end(shim); return }
+    if (path === '/favicon.ico') { res.writeHead(204).end(); return }
     const asset = path === '/' ? 'panel.html' : path.slice(1)
     if (!['panel.html', 'panel-ui.js', 'panel.css'].includes(asset)) { res.writeHead(404).end(); return }
     let body = await readFile(new URL('../src/' + asset, import.meta.url), 'utf8')

@@ -736,14 +736,681 @@ function syncTpsTicker() {
   clearTpsTicker()
   if ((state.activeTab !== 'anatomy' && state.activeTab !== 'guard') || typeof setInterval !== 'function') return
   const list = $(state.activeTab === 'anatomy' ? '#session-list' : '#online-waterline-list')
-  const elapsed = list?.querySelectorAll?.('[data-tps-elapsed]')
-  if (!elapsed?.length) return
+  const readNodes = () => list?.querySelectorAll?.('[data-tps-elapsed]')
+  const initial = readNodes()
+  if (!initial?.length) return
   const tick = () => {
-    for (const node of elapsed) node.textContent = tpsElapsed(Number(node.dataset.tpsElapsed))
+    const nodes = readNodes()
+    if (!nodes?.length) return
+    for (const node of nodes) node.textContent = tpsElapsed(Number(node.dataset.tpsElapsed))
   }
   tick()
   tpsTicker = setInterval(tick, 500)
   tpsTicker?.unref?.()
+}
+
+const COCKPIT_START_DEG = -210
+const COCKPIT_SPAN_DEG = 240
+const COCKPIT_CX = 74
+const COCKPIT_CY = 62
+
+const TPS_ZONES = [
+  { id: 'red', label: '低速', min: 0, max: 40, color: '#ef4444', arc: [-210, -163.5], idx: 0, isRainbow: false },
+  { id: 'yellow', label: '标准', min: 40, max: 90, color: '#f59e0b', arc: [-160.5, -115.5], idx: 1, isRainbow: false },
+  { id: 'green', label: '流畅', min: 90, max: 150, color: '#10b981', arc: [-112.5, -67.5], idx: 2, isRainbow: false },
+  { id: 'blue', label: '极速', min: 150, max: 300, color: '#38bdf8', arc: [-64.5, -19.5], idx: 3, isRainbow: false },
+  { id: 'rainbow', label: '狂暴', min: 300, max: 480, color: '#a855f7', arc: [-16.5, 30], idx: 4, isRainbow: true }
+]
+
+const TPS_IDLE_ZONE = { id: 'idle', label: '待机', color: '#52525b', idx: -1, isRainbow: false }
+
+const CTX_CROWN_ZONES = [
+  { id: 'cruise', color: '#3b82f6', arc: [-210, -43.5], idx: 0 },
+  { id: 'amber', color: '#f59e0b', arc: [-40.5, -7.5], idx: 1 },
+  { id: 'redline', color: '#ef4444', arc: [-4.5, 30], idx: 2 }
+]
+
+function finitePositive(value) {
+  if (value === null || value === undefined || value === '') return null
+  const num = Number(value)
+  return Number.isFinite(num) && num > 0 ? num : null
+}
+
+function classifyTpsZone(tps) {
+  const v = finitePositive(tps)
+  if (v === null) return TPS_IDLE_ZONE
+  if (v < 40) return TPS_ZONES[0]
+  if (v < 90) return TPS_ZONES[1]
+  if (v < 150) return TPS_ZONES[2]
+  if (v < 300) return TPS_ZONES[3]
+  return TPS_ZONES[4]
+}
+
+function mapTpsToRatio(tps) {
+  const v = finitePositive(tps)
+  if (v === null) return 0
+  if (v < 40) return (v / 40) * 0.2
+  if (v < 90) return 0.2 + ((v - 40) / 50) * 0.2
+  if (v < 150) return 0.4 + ((v - 90) / 60) * 0.2
+  if (v < 300) return 0.6 + ((v - 150) / 150) * 0.2
+  return Math.min(1, 0.8 + ((v - 300) / 180) * 0.2)
+}
+
+function mapTpsToDeg(tps) {
+  return COCKPIT_START_DEG + mapTpsToRatio(tps) * COCKPIT_SPAN_DEG
+}
+
+function polarXY(cx, cy, r, deg) {
+  const rad = (deg * Math.PI) / 180
+  return {
+    x: +(cx + r * Math.cos(rad)).toFixed(2),
+    y: +(cy + r * Math.sin(rad)).toFixed(2)
+  }
+}
+
+function describeArc(cx, cy, r, startDeg, endDeg) {
+  if (Math.abs(endDeg - startDeg) < 0.05) return ''
+  const start = polarXY(cx, cy, r, startDeg)
+  const end = polarXY(cx, cy, r, endDeg)
+  const largeArc = Math.abs(endDeg - startDeg) > 180 ? 1 : 0
+  const sweep = endDeg >= startDeg ? 1 : 0
+  return `M ${start.x} ${start.y} A ${r} ${r} 0 ${largeArc} ${sweep} ${end.x} ${end.y}`
+}
+
+function describeAnnularSector(cx, cy, rIn, rOut, startDeg, endDeg) {
+  if (endDeg - startDeg < 0.5) return ''
+  const oStart = polarXY(cx, cy, rOut, startDeg)
+  const oEnd = polarXY(cx, cy, rOut, endDeg)
+  const iEnd = polarXY(cx, cy, rIn, endDeg)
+  const iStart = polarXY(cx, cy, rIn, startDeg)
+  const largeArc = (endDeg - startDeg) > 180 ? 1 : 0
+  return `M ${oStart.x} ${oStart.y} A ${rOut} ${rOut} 0 ${largeArc} 1 ${oEnd.x} ${oEnd.y} L ${iEnd.x} ${iEnd.y} A ${rIn} ${rIn} 0 ${largeArc} 0 ${iStart.x} ${iStart.y} Z`
+}
+
+function describeFloatingNeedle(cx, cy, rBase, rTip, halfWidth, deg) {
+  const rad = (deg * Math.PI) / 180
+  const perp = rad + Math.PI / 2
+  const tip = polarXY(cx, cy, rTip, deg)
+  const bx = cx + rBase * Math.cos(rad)
+  const by = cy + rBase * Math.sin(rad)
+  const leftX = +(bx + halfWidth * Math.cos(perp)).toFixed(2)
+  const leftY = +(by + halfWidth * Math.sin(perp)).toFixed(2)
+  const rightX = +(bx - halfWidth * Math.cos(perp)).toFixed(2)
+  const rightY = +(by - halfWidth * Math.sin(perp)).toFixed(2)
+  return `${leftX},${leftY} ${tip.x},${tip.y} ${rightX},${rightY}`
+}
+
+function describeDiamondMarker(cx, cy, r, deg, size = 2.5) {
+  const rad = (deg * Math.PI) / 180
+  const perp = rad + Math.PI / 2
+  const outer = polarXY(cx, cy, r + size, deg)
+  const inner = polarXY(cx, cy, r - size, deg)
+  const px = cx + r * Math.cos(rad)
+  const py = cy + r * Math.sin(rad)
+  const side = size * 0.72
+  const leftX = +(px + side * Math.cos(perp)).toFixed(2)
+  const leftY = +(py + side * Math.sin(perp)).toFixed(2)
+  const rightX = +(px - side * Math.cos(perp)).toFixed(2)
+  const rightY = +(py - side * Math.sin(perp)).toFixed(2)
+  return `${outer.x},${outer.y} ${leftX},${leftY} ${inner.x},${inner.y} ${rightX},${rightY}`
+}
+
+function sanitizeSvgUid(mode, key, idx) {
+  const safeMode = String(mode || 'cockpit').replace(/[^a-zA-Z0-9_-]/g, '') || 'cockpit'
+  const safeKey = String(key ?? 'row').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 44) || 'row'
+  const safeIdx = Number.isFinite(idx) ? Math.max(0, Math.trunc(idx)) : 0
+  return `ck-${safeMode}-${safeKey}-${safeIdx}`
+}
+
+function formatGaugeTpsValue(value) {
+  const v = finitePositive(value)
+  if (v === null) return '--'
+  return v >= 100 ? String(Math.round(v)) : v.toFixed(1)
+}
+
+function renderTpsGaugeSvg(row, uid) {
+  const isWorking = row?.liveState === 'working'
+  const effTps = finitePositive(row?.effectiveTps)
+  const lastTps = finitePositive(row?.lastHopTps)
+  const primaryTps = isWorking ? (lastTps ?? effTps) : (effTps ?? lastTps)
+  const zone = classifyTpsZone(primaryTps)
+  const ratio = mapTpsToRatio(primaryTps)
+  const needleDeg = mapTpsToDeg(primaryTps)
+  const activeStroke = zone.isRainbow ? `url(#${uid}-tps-rainbow)` : zone.color
+  const sweepFill = zone.isRainbow ? `url(#${uid}-tps-rainbow)` : `url(#${uid}-tps-sweep)`
+
+  const crownPaths = TPS_ZONES.map(seg => {
+    const stroke = seg.isRainbow ? `url(#${uid}-tps-rainbow)` : seg.color
+    const opacity = zone.idx >= seg.idx ? '0.96' : '0.24'
+    return `<path d="${describeArc(COCKPIT_CX, COCKPIT_CY, 50, seg.arc[0], seg.arc[1])}" fill="none" stroke="${stroke}" stroke-width="3.6" stroke-linecap="butt" opacity="${opacity}"/>`
+  }).join('')
+
+  const sweepPath = ratio > 0.005
+    ? `<path d="${describeAnnularSector(COCKPIT_CX, COCKPIT_CY, 27, 44, COCKPIT_START_DEG, needleDeg)}" fill="${sweepFill}" opacity="${zone.isRainbow ? '0.22' : '1'}"/>`
+    : ''
+  const powerArcPath = ratio > 0.005
+    ? `<path d="${describeArc(COCKPIT_CX, COCKPIT_CY, 44, COCKPIT_START_DEG, needleDeg)}" fill="none" stroke="${activeStroke}" stroke-width="4.6" stroke-linecap="round"/>`
+    : ''
+
+  let ticksHtml = ''
+  for (let i = 0; i <= 30; i++) {
+    const deg = COCKPIT_START_DEG + i * 8
+    const major = i % 6 === 0
+    const p1 = polarXY(COCKPIT_CX, COCKPIT_CY, major ? 36.8 : 38.2, deg)
+    const p2 = polarXY(COCKPIT_CX, COCKPIT_CY, major ? 41.2 : 40.6, deg)
+    const lit = ratio > 0 && deg <= needleDeg + 0.1
+    const stroke = lit ? 'rgba(248,250,252,0.8)' : 'rgba(148,163,184,0.28)'
+    ticksHtml += `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${stroke}" stroke-width="${major ? '1.15' : '0.65'}" stroke-linecap="round"/>`
+  }
+
+  const scaleLabels = ['0', '40', '90', '150', '300', '300+']
+  const labelsHtml = scaleLabels.map((lbl, idx) => {
+    const deg = COCKPIT_START_DEG + idx * 48
+    const pt = polarXY(COCKPIT_CX, COCKPIT_CY, 32.3, deg)
+    return `<text x="${pt.x}" y="${pt.y}" class="cockpit-tick-label" text-anchor="middle" dominant-baseline="central">${lbl}</text>`
+  }).join('')
+
+  const avgDiamondHtml = isWorking && effTps !== null
+    ? `<polygon class="cockpit-avg-diamond" points="${describeDiamondMarker(COCKPIT_CX, COCKPIT_CY, 47.6, mapTpsToDeg(effTps), 2.5)}" fill="#f8fafc" stroke="#090a0e" stroke-width="0.6"/>`
+    : ''
+
+  const precTag = row?.tpsPrecision === 'estimated' ? '~EST' : row?.tpsPrecision === 'measured' ? 'MS' : '--'
+  const bayText = isWorking
+    ? `均 ${formatGaugeTpsValue(effTps)} · ${precTag}`
+    : `末 ${formatGaugeTpsValue(lastTps)} · ${precTag}`
+  const oledBorder = primaryTps !== null ? activeStroke : 'rgba(255,255,255,0.1)'
+
+  return `
+    <svg class="cockpit-svg cockpit-tps-svg" viewBox="0 0 148 106" role="img" aria-label="TPS 转速码表 ${esc(formatGaugeTpsValue(primaryTps))} tok/s ${esc(zone.label)}" data-tps-zone="${zone.id}">
+      <defs>
+        <radialGradient id="${uid}-tps-bg" cx="50%" cy="42%" r="58%">
+          <stop offset="0%" stop-color="#191c24"/>
+          <stop offset="62%" stop-color="#0e1015"/>
+          <stop offset="100%" stop-color="#08090c"/>
+        </radialGradient>
+        <linearGradient id="${uid}-tps-rainbow" x1="0%" y1="100%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#f43f5e"/>
+          <stop offset="25%" stop-color="#f59e0b"/>
+          <stop offset="50%" stop-color="#22c55e"/>
+          <stop offset="75%" stop-color="#38bdf8"/>
+          <stop offset="100%" stop-color="#a855f7"/>
+        </linearGradient>
+        <radialGradient id="${uid}-tps-sweep" cx="74" cy="62" r="46" gradientUnits="userSpaceOnUse">
+          <stop offset="56%" stop-color="${zone.color}" stop-opacity="0.05"/>
+          <stop offset="100%" stop-color="${zone.color}" stop-opacity="0.28"/>
+        </radialGradient>
+      </defs>
+      <circle cx="74" cy="62" r="53.5" fill="url(#${uid}-tps-bg)" stroke="rgba(255,255,255,0.08)" stroke-width="0.8"/>
+      <circle cx="74" cy="62" r="52.3" fill="none" stroke="rgba(255,255,255,0.03)" stroke-width="0.6"/>
+      ${crownPaths}
+      <path d="${describeArc(COCKPIT_CX, COCKPIT_CY, 44, COCKPIT_START_DEG, 30)}" fill="none" stroke="#1b1d24" stroke-width="4.6" stroke-linecap="round"/>
+      ${sweepPath}
+      ${powerArcPath}
+      ${ticksHtml}
+      ${labelsHtml}
+      ${avgDiamondHtml}
+      <polygon class="cockpit-needle" points="${describeFloatingNeedle(COCKPIT_CX, COCKPIT_CY, 27.2, 49.5, 1.9, needleDeg)}" fill="${primaryTps !== null ? '#f8fafc' : '#52525b'}" stroke="${primaryTps !== null ? (zone.isRainbow ? '#a855f7' : zone.color) : '#3f3f46'}" stroke-width="0.65" stroke-linejoin="round"/>
+      <circle cx="74" cy="62" r="26.5" fill="#090a0e" stroke="${oledBorder}" stroke-opacity="${primaryTps !== null ? '0.48' : '1'}" stroke-width="0.9"/>
+      <text x="74" y="47.5" class="cockpit-oled-tag" text-anchor="middle">${isWorking && lastTps !== null ? 'LIVE' : 'AVG'}</text>
+      <text x="74" y="63.5" class="cockpit-oled-val" text-anchor="middle" fill="${primaryTps !== null ? '#f8fafc' : '#71717a'}">${esc(formatGaugeTpsValue(primaryTps))}</text>
+      <text x="74" y="74.5" class="cockpit-oled-sub" text-anchor="middle" fill="${primaryTps !== null ? zone.color : '#71717a'}">tok/s · ${esc(zone.label)}</text>
+      <text x="74" y="98" class="cockpit-bay-text" text-anchor="middle">${esc(bayText)}</text>
+    </svg>
+  `
+}
+
+function renderContextGaugeSvg(row, uid) {
+  const maxCtx = Number(row?.effectiveRule?.maxContextTokens) || 0
+  const currentCtx = Number.isFinite(row?.currentContext) ? Math.max(0, row.currentContext) : 0
+  const peakCtx = Number.isFinite(row?.peakContext) ? Math.max(0, row.peakContext) : 0
+  const rawRatio = maxCtx > 0
+    ? currentCtx / maxCtx
+    : (Number.isFinite(row?.waterlineRatio) ? Math.max(0, row.waterlineRatio) : 0)
+  const clampedRatio = Math.max(0, Math.min(1, rawRatio))
+  const needleDeg = COCKPIT_START_DEG + clampedRatio * COCKPIT_SPAN_DEG
+  const peakRatio = maxCtx > 0
+    ? Math.max(0, Math.min(1, peakCtx / maxCtx))
+    : (currentCtx > 0 && peakCtx > 0 ? Math.min(1, clampedRatio * (peakCtx / currentCtx)) : 0)
+  const peakDeg = COCKPIT_START_DEG + peakRatio * COCKPIT_SPAN_DEG
+  const tone = row?.waterlineTone
+  const activeIdx = (tone === 'danger' || rawRatio >= 0.85 || row?.needsCompact)
+    ? 2
+    : (tone === 'warning' || rawRatio >= 0.70)
+      ? 1
+      : (clampedRatio > 0 ? 0 : -1)
+  const activeColor = activeIdx >= 0 ? CTX_CROWN_ZONES[activeIdx].color : '#52525b'
+
+  const crownPaths = CTX_CROWN_ZONES.map(seg => {
+    const opacity = activeIdx >= seg.idx ? '0.96' : '0.24'
+    return `<path d="${describeArc(COCKPIT_CX, COCKPIT_CY, 50, seg.arc[0], seg.arc[1])}" fill="none" stroke="${seg.color}" stroke-width="3.6" stroke-linecap="butt" opacity="${opacity}"/>`
+  }).join('')
+
+  const sweepPath = clampedRatio > 0.005
+    ? `<path d="${describeAnnularSector(COCKPIT_CX, COCKPIT_CY, 27, 44, COCKPIT_START_DEG, needleDeg)}" fill="url(#${uid}-ctx-sweep)"/>`
+    : ''
+  const powerArcPath = clampedRatio > 0.005
+    ? `<path d="${describeArc(COCKPIT_CX, COCKPIT_CY, 44, COCKPIT_START_DEG, needleDeg)}" fill="none" stroke="${activeColor}" stroke-width="4.6" stroke-linecap="round"/>`
+    : ''
+
+  let ticksHtml = ''
+  for (let i = 0; i <= 20; i++) {
+    const deg = COCKPIT_START_DEG + i * 12
+    const major = i === 0 || i === 10 || i === 17 || i === 20
+    const p1 = polarXY(COCKPIT_CX, COCKPIT_CY, major ? 36.8 : 38.2, deg)
+    const p2 = polarXY(COCKPIT_CX, COCKPIT_CY, major ? 41.2 : 40.6, deg)
+    const lit = clampedRatio > 0 && deg <= needleDeg + 0.1
+    const stroke = lit ? 'rgba(248,250,252,0.8)' : 'rgba(148,163,184,0.28)'
+    ticksHtml += `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${stroke}" stroke-width="${major ? '1.15' : '0.65'}" stroke-linecap="round"/>`
+  }
+
+  const ctxMarks = [
+    { deg: -210, text: '0' },
+    { deg: -90, text: '50%' },
+    { deg: -6, text: '85%' },
+    { deg: 30, text: '限' }
+  ]
+  const labelsHtml = ctxMarks.map(m => {
+    const pt = polarXY(COCKPIT_CX, COCKPIT_CY, 32.3, m.deg)
+    return `<text x="${pt.x}" y="${pt.y}" class="cockpit-tick-label" text-anchor="middle" dominant-baseline="central">${m.text}</text>`
+  }).join('')
+
+  let peakCursorHtml = ''
+  if (peakCtx > 0) {
+    const pk1 = polarXY(COCKPIT_CX, COCKPIT_CY, 45.2, peakDeg)
+    const pk2 = polarXY(COCKPIT_CX, COCKPIT_CY, 52.2, peakDeg)
+    peakCursorHtml = `<line class="cockpit-peak-cursor" x1="${pk1.x}" y1="${pk1.y}" x2="${pk2.x}" y2="${pk2.y}" stroke="#f8fafc" stroke-width="1.65" stroke-linecap="round"/>`
+  }
+
+  const currentLabel = fmtTokens(currentCtx)
+  const limitLabel = maxCtx > 0 ? `限 ${fmtTokens(maxCtx)}` : '限 —'
+  const peakLabel = `峰 ${fmtTokens(peakCtx)}`
+  const oledBorder = activeIdx >= 0 ? activeColor : 'rgba(255,255,255,0.1)'
+
+  return `
+    <svg class="cockpit-svg cockpit-ctx-svg" viewBox="0 0 148 106" role="img" aria-label="上下文红线水位表 ${esc(currentLabel)} ${esc(limitLabel)} ${esc(peakLabel)}">
+      <defs>
+        <radialGradient id="${uid}-ctx-bg" cx="50%" cy="42%" r="58%">
+          <stop offset="0%" stop-color="#191c24"/>
+          <stop offset="62%" stop-color="#0e1015"/>
+          <stop offset="100%" stop-color="#08090c"/>
+        </radialGradient>
+        <radialGradient id="${uid}-ctx-sweep" cx="74" cy="62" r="46" gradientUnits="userSpaceOnUse">
+          <stop offset="56%" stop-color="${activeColor}" stop-opacity="0.05"/>
+          <stop offset="100%" stop-color="${activeColor}" stop-opacity="0.28"/>
+        </radialGradient>
+      </defs>
+      <circle cx="74" cy="62" r="53.5" fill="url(#${uid}-ctx-bg)" stroke="rgba(255,255,255,0.08)" stroke-width="0.8"/>
+      <circle cx="74" cy="62" r="52.3" fill="none" stroke="rgba(255,255,255,0.03)" stroke-width="0.6"/>
+      ${crownPaths}
+      <path d="${describeArc(COCKPIT_CX, COCKPIT_CY, 44, COCKPIT_START_DEG, 30)}" fill="none" stroke="#1b1d24" stroke-width="4.6" stroke-linecap="round"/>
+      ${sweepPath}
+      ${powerArcPath}
+      ${ticksHtml}
+      ${labelsHtml}
+      ${peakCursorHtml}
+      <polygon class="cockpit-needle" points="${describeFloatingNeedle(COCKPIT_CX, COCKPIT_CY, 27.2, 49.5, 1.9, needleDeg)}" fill="${clampedRatio > 0 ? '#f8fafc' : '#52525b'}" stroke="${clampedRatio > 0 ? activeColor : '#3f3f46'}" stroke-width="0.65" stroke-linejoin="round"/>
+      <circle cx="74" cy="62" r="26.5" fill="#090a0e" stroke="${oledBorder}" stroke-opacity="${activeIdx >= 0 ? '0.48' : '1'}" stroke-width="0.9"/>
+      <text x="74" y="47.5" class="cockpit-oled-tag" text-anchor="middle">${rawRatio >= 1 ? 'REDLINE' : 'CTX'}</text>
+      <text x="74" y="63.5" class="cockpit-oled-val cockpit-oled-ctx-val" text-anchor="middle" fill="${clampedRatio > 0 ? '#f8fafc' : '#71717a'}">${esc(currentLabel)}</text>
+      <text x="74" y="74.5" class="cockpit-oled-sub" text-anchor="middle" fill="${activeIdx >= 0 ? activeColor : '#71717a'}">${esc(limitLabel)}</text>
+      <text x="74" y="98" class="cockpit-bay-text cockpit-peak-bay" text-anchor="middle">${esc(peakLabel)}</text>
+    </svg>
+  `
+}
+
+function getCockpitGearMeta(row) {
+  if (row?.liveState === 'working') {
+    const active = hasActiveTpsHop(row)
+    return {
+      cls: 'gear-run',
+      label: 'D · RUN',
+      subHtml: active
+        ? `<span class="cockpit-gear-sub mono" data-tps-elapsed="${row.activeHopStartedAt}">${tpsElapsed(row.activeHopStartedAt)}</span>`
+        : ''
+    }
+  }
+  if (row?.compactStatus === 'waiting_idle') {
+    return {
+      cls: 'gear-warn',
+      label: 'W · 静默',
+      subHtml: `<span class="cockpit-gear-sub mono" data-guard-idle-short="${esc(row.key)}">${esc(guardIdleShortRemaining(row))}</span>`
+    }
+  }
+  if (row?.liveState === 'blocked' || row?.idleBlockedReason === 'pending_tool') {
+    return { cls: 'gear-block', label: 'B · BLOCK', subHtml: '' }
+  }
+  return { cls: 'gear-idle', label: 'P · IDLE', subHtml: '' }
+}
+
+function computeCockpitBodySig(row, mode, idx) {
+  const maxCtx = Number(row?.effectiveRule?.maxContextTokens) || 0
+  const maxTurns = Number(row?.effectiveRule?.maxTurnsInterval) || 0
+  const relTime = mode === 'overview' ? fmtRelTime(row?.updatedAt) : ''
+  const domItem = (row?.occupancyBreakdown || []).find(i => i.category === row?.dominantOccupancy)
+  const occSig = (row?.occupancyBreakdown || []).map(i => `${i.category}:${i.share}`).join(',')
+  const isWaitingIdle = row?.compactStatus === 'waiting_idle'
+  const stableStatusDetail = isWaitingIdle ? '' : (row?.compactStatusDetail ?? '')
+  return JSON.stringify([
+    mode, idx, row?.key, row?.title, row?.agent, row?.model, row?.workspace,
+    row?.botName, row?.botChatClosed, row?.liveKind, row?.liveState, row?.running, row?.isActivelyRunning,
+    row?.depthTier, row?.taskCategory, row?.dominantOccupancy, domItem?.share ?? '', row?.topConsumers?.[0]?.label ?? '', occSig,
+    row?.effectiveTps, row?.lastHopTps, row?.tpsPrecision, row?.tpsHopCount, row?.activeHopStartedAt, row?.activeHopIndex,
+    row?.currentContext, row?.peakContext, maxCtx, maxTurns, row?.waterlineRatio, row?.waterlineTone,
+    row?.turns, row?.estimatedTurns, row?.toolSteps, row?.refetchMultiplier,
+    row?.totalTokens, row?.totalInputTokens, row?.cachedInputTokens, row?.freshInputTokens, row?.totalOutputTokens, row?.hasTokenBreakdown,
+    row?.needsCompact, row?.compactStatus, stableStatusDetail, row?.compactCapability,
+    row?.effectiveGuardEnabled, row?.effectiveRule?.action, row?.idleGateEnabled, row?.idleRequiredMs, row?.idleBlockedReason,
+    state.sendingCompactKey === row?.key, relTime
+  ])
+}
+
+function computeCockpitDrawerSig(row) {
+  return JSON.stringify([
+    row?.key, row?.title, row?.totalTokens, row?.cachedInputTokens, row?.freshInputTokens, row?.totalOutputTokens, row?.hasTokenBreakdown,
+    row?.effectiveTps, row?.lastHopTps, row?.hopP50Tps, row?.hopP90Tps, row?.tpsHopCount, row?.netLlmDurationMs, row?.strippedToolDurationMs, row?.tpsPrecision,
+    row?.occupancyBreakdown, row?.topConsumers, row?.compactCapability, row?.compactStatus, state.sendingCompactKey === row?.key
+  ])
+}
+
+function renderCockpitCardParts(row, mode = 'overview', idx = 0) {
+  const isGuard = mode === 'guard'
+  const expanded = !isGuard && state.expandedKey === row.key
+  const uid = sanitizeSvgUid(mode, row.key, idx)
+  const isIdle = !row.running && !row.isActivelyRunning && row.liveState !== 'working' && row.compactStatus !== 'waiting_idle'
+  const tokenBreakdown = getSessionTokenBreakdown(row)
+  const maxCtx = Number(row.effectiveRule?.maxContextTokens) || 0
+  const maxTurns = Number(row.effectiveRule?.maxTurnsInterval) || 0
+  const turns = Number.isFinite(row.turns) ? row.turns : 0
+  const turnPct = maxTurns > 0 ? Math.min(100, Math.round((turns / maxTurns) * 100)) : 0
+  const turnCls = turnPct >= 85 ? 'is-hot' : turnPct >= 65 ? 'is-warm' : ''
+  const activeHop = hasActiveTpsHop(row)
+  const hopNum = activeHop
+    ? (Number.isFinite(row.activeHopIndex) ? row.activeHopIndex : (row.tpsHopCount ?? 0) + 1)
+    : (row.tpsHopCount ?? 0)
+  const gear = getCockpitGearMeta(row)
+  const modelShort = row.model ? String(row.model).split('/').at(-1) : '未知模型'
+  const openLabel = getOpenSessionLabel(row)
+  const multVal = Number(row.refetchMultiplier)
+  const multText = Number.isFinite(multVal) && multVal > 0 ? `×${multVal.toFixed(1)}` : '×0'
+  const multCls = multVal >= 12 ? 'hot' : multVal >= 6 ? 'warm' : ''
+
+  let cardAlertCls = ''
+  let headerHtml = ''
+  let footerHtml = ''
+  let toggleHtml = ''
+
+  if (!isGuard) {
+    const depth = DEPTH_META[row.depthTier] || DEPTH_META.short_light
+    const task = TASK_META[row.taskCategory] || TASK_META.code_research
+    const domMeta = OCC_META[row.dominantOccupancy] || OCC_META.prompt_system
+    const domItem = (row.occupancyBreakdown || []).find(i => i.category === row.dominantOccupancy)
+    const topLabel = row.topConsumers?.[0]?.label ? ` · ${row.topConsumers[0].label}` : ''
+    const liveCls = row.running ? (row.liveState || 'done') : ''
+    if (row.needsCompact) cardAlertCls = 'needs-compact'
+    toggleHtml = `${expanded ? '收起' : '解剖'}${iconSvg(expanded ? 'chevron-up' : 'chevron-down')}`
+
+    headerHtml = `
+      <div class="session-head">
+        <div class="session-title-wrap">
+          <span class="live-dot ${liveCls}" title="${row.running ? '在线会话' : '历史会话'}"></span>
+          ${renderSessionLinkHtml(row.key, row.title, { title: openLabel })}
+        </div>
+        <span class="session-time">${fmtRelTime(row.updatedAt)}</span>
+      </div>
+      <div class="session-tags">
+        ${renderSessionMorphBadges(row, { compact: true })}
+        <span class="pill pill-compact pill-muted mono">${esc(row.agent || 'unknown')} · ${esc(modelShort)}</span>
+        <span class="pill pill-compact pill-muted" title="工作区">${esc(row.workspace || '—')}</span>
+        <span class="pill pill-compact pill-neutral">${iconSvg(task.icon)}<span>${esc(task.label)}</span></span>
+        <span class="pill pill-compact pill-${depth.tone}" title="${esc(depth.label)}">${esc(depth.short)}</span>
+        ${row.needsCompact ? '<span class="pill pill-compact pill-danger">待压缩</span>' : ''}
+      </div>
+    `
+    footerHtml = `
+      ${renderOccBarHtml(row.occupancyBreakdown, true)}
+      <div class="dominant-hint">
+        <span class="dominant-hint-text">头号占用: <strong>${iconSvg(domMeta.icon)}<span>${esc(domMeta.short)} ${domItem ? domItem.share + '%' : ''}</span></strong>${esc(topLabel)}</span>
+        <span class="dominant-toggle-label" data-cockpit-toggle-label="${esc(row.key)}">${toggleHtml}</span>
+      </div>
+    `
+  } else {
+    const tone = row.waterlineTone === 'danger' ? 'over' : row.waterlineTone === 'warning' ? 'warn' : 'ok'
+    const stateLabel = row.liveState === 'done' ? '已收口' : row.liveState === 'waiting' || row.liveState === 'blocked' ? '等待中' : '运行中'
+    const stateTone = row.liveState === 'working' ? 'info' : 'ok'
+    const statusMeta = getGuardStatusMeta(row)
+    const isManualRequired = statusMeta.status === 'manual_required'
+    const compactBtn = renderCompactBtnHtml(row, { emphasizeManual: isManualRequired })
+    const toolStepsSuffix = Number(row.toolSteps) > 0 ? ` · ${row.toolSteps} 工具步` : ''
+    cardAlertCls = isManualRequired ? 'manual-required' : tone === 'over' ? 'over' : ''
+    const detailHtml = statusMeta.detail
+      ? `<div class="waterline-status-detail ${isManualRequired || statusMeta.status === 'pending_turn_end' ? 'is-warn' : ''}">${esc(statusMeta.detail)}</div>`
+      : ''
+
+    headerHtml = `
+      <div class="waterline-head">
+        <div class="session-title-wrap">
+          <span class="live-dot ${row.liveState || 'working'}"></span>
+          ${renderSessionLinkHtml(row.key, row.title, { title: openLabel })}
+        </div>
+        <div class="log-badges">
+          ${renderSessionMorphBadges(row, { compact: true })}
+          <span class="pill pill-compact pill-${stateTone}">${stateLabel}</span>
+        </div>
+      </div>
+      <div class="session-tags">
+        <span class="pill pill-compact pill-muted mono">${esc(row.agent || 'unknown')} · ${esc(modelShort)}</span>
+        <span class="pill pill-compact pill-muted" title="工作区">${esc(row.workspace || '—')}</span>
+      </div>
+    `
+    footerHtml = `
+      <div class="waterline-status-bar">
+        <span class="pill ${statusMeta.pillClass}" title="${esc(statusMeta.detail || statusMeta.label)}"><span class="status-dot ${statusMeta.dotClass}"></span><span${statusMeta.status === 'waiting_idle' ? ` data-guard-idle-label="${esc(row.key)}"` : ''}>${esc(statusMeta.label)}</span></span>
+        ${renderCapabilityBadgeHtml(row)}
+      </div>
+      ${detailHtml}
+      <div class="cockpit-guard-strip">
+        <div class="waterline-metric-line">
+          <span class="waterline-metric-k">当前单次窗口</span>
+          <span class="waterline-metric-v mono ${tone === 'over' ? 'hot' : tone === 'warn' ? 'warm' : ''}">${fmtTokens(row.currentContext)} / ${fmtTokens(maxCtx)} · ${turns} / ${maxTurns} 轮${toolStepsSuffix}</span>
+        </div>
+        ${row.idleGateEnabled ? `<div class="waterline-metric-line"><span class="waterline-metric-k">空闲静默</span><span class="waterline-metric-v mono" data-guard-idle-elapsed="${esc(row.key)}">${guardIdleMetric(row)}</span></div>` : ''}
+      </div>
+      <div class="waterline-foot">
+        <span class="mono muted-text">${esc(row.workspace || '—')} · ${esc(row.agent || 'unknown')}</span>
+        <div class="waterline-actions">
+          <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${iconSvg('arrow-up-right')}<span>${esc(openLabel)}</span></button>
+          ${compactBtn}
+        </div>
+      </div>
+    `
+  }
+
+  const odoEnergyBar = tokenBreakdown.breakdownKnown && tokenBreakdown.total > 0
+    ? `
+      <div class="cockpit-odo-bar" aria-hidden="true">
+        <span class="token-part cached" style="width:${tokenBreakdown.cachePct}%"></span>
+        <span class="token-part fresh" style="width:${tokenBreakdown.freshPct}%"></span>
+        <span class="token-part output" style="width:${tokenBreakdown.outputPct}%"></span>
+      </div>
+    `
+    : '<div class="cockpit-odo-bar is-empty" aria-hidden="true"></div>'
+
+  const bodyHtml = `
+    ${headerHtml}
+    <div class="cockpit-cluster">
+      <div class="cockpit-dial cockpit-dial-tps">${renderTpsGaugeSvg(row, uid)}</div>
+      <div class="cockpit-center">
+        <div class="cockpit-gear ${gear.cls}">
+          <span class="cockpit-gear-dot"></span>
+          <span class="cockpit-gear-label mono">${gear.label}</span>
+          ${gear.subHtml}
+        </div>
+        <div class="cockpit-trip-list">
+          <div class="cockpit-trip-row cockpit-trip-turns">
+            <div class="cockpit-trip-head">
+              <span class="cockpit-trip-k">轮次</span>
+              <span class="cockpit-trip-v mono">${row.estimatedTurns ? '约' : ''}${turns}/${maxTurns || '—'}</span>
+            </div>
+            <div class="cockpit-turn-bar"><span class="cockpit-turn-fill ${turnCls}" style="width:${turnPct}%"></span></div>
+          </div>
+          <div class="cockpit-trip-row">
+            <span class="cockpit-trip-k">工具步</span>
+            <span class="cockpit-trip-v mono">${row.toolSteps ?? 0} 步</span>
+          </div>
+          <div class="cockpit-trip-row">
+            <span class="cockpit-trip-k">推理跳</span>
+            <span class="cockpit-trip-v mono">#${hopNum}</span>
+          </div>
+        </div>
+      </div>
+      <div class="cockpit-dial cockpit-dial-ctx">${renderContextGaugeSvg(row, uid)}</div>
+    </div>
+    <div class="cockpit-odo">
+      <div class="cockpit-odo-top">
+        <div class="cockpit-odo-left">
+          <span class="cockpit-odo-label">累计总用量</span>
+          <strong class="cockpit-odo-val mono">ODO ${fmtTokens(tokenBreakdown.total)}</strong>
+        </div>
+        <span class="cockpit-refetch-badge mono ${multCls}">重刷 ${multText}</span>
+      </div>
+      <div class="cockpit-odo-breakdown token-summary">${renderTokenSummary(tokenBreakdown)}${isGuard ? '<span>（仅计累计审计，不触发单轮超限）</span>' : ''}</div>
+      ${odoEnergyBar}
+    </div>
+    ${footerHtml}
+  `
+
+  const cardClass = [
+    'cockpit-card',
+    isGuard ? 'cockpit-mode-guard' : 'cockpit-mode-overview',
+    expanded ? 'expanded' : '',
+    isIdle ? 'is-idle' : '',
+    cardAlertCls
+  ].filter(Boolean).join(' ')
+
+  const bodySig = computeCockpitBodySig(row, mode, idx)
+  const drawerSig = expanded ? computeCockpitDrawerSig(row) : ''
+  const drawerHtml = expanded ? renderSessionDrawer(row) : ''
+
+  return { cardClass, bodySig, drawerSig, expanded, bodyHtml, drawerHtml, toggleHtml }
+}
+
+function renderCockpitCard(row, mode = 'overview', idx = 0) {
+  const isGuard = mode === 'guard'
+  const parts = renderCockpitCardParts(row, mode, idx)
+  const toggleAttr = !isGuard ? ` data-toggle-session="${esc(row.key)}"` : ''
+  const drawerSlot = !isGuard
+    ? `<div class="cockpit-drawer-slot" data-cockpit-drawer="${esc(row.key)}" data-drawer-sig="${esc(parts.drawerSig)}">${parts.drawerHtml}</div>`
+    : ''
+  return `
+    <article class="${parts.cardClass}" data-session-key="${esc(row.key)}" data-cockpit-mode="${mode}" data-cockpit-sig="${esc(parts.bodySig)}">
+      <div class="cockpit-body" data-cockpit-body="1"${toggleAttr}>${parts.bodyHtml}</div>
+      ${drawerSlot}
+    </article>
+  `
+}
+
+function canPatchDomList(list) {
+  return typeof Element !== 'undefined' &&
+    list instanceof Element &&
+    typeof document !== 'undefined' &&
+    typeof document.createElement === 'function'
+}
+
+function patchCockpitList(list, rows, mode) {
+  if (!canPatchDomList(list)) {
+    list.innerHTML = rows.map((row, idx) => renderCockpitCard(row, mode, idx)).join('')
+    return
+  }
+
+  const isGuard = mode === 'guard'
+  const existingMap = new Map()
+  const staleNodes = []
+  for (const child of Array.from(list.children || [])) {
+    const key = child.dataset?.sessionKey
+    if (key && child.classList?.contains('cockpit-card') && child.dataset?.cockpitMode === mode) {
+      existingMap.set(key, child)
+    } else {
+      staleNodes.push(child)
+    }
+  }
+  for (const node of staleNodes) node.remove()
+
+  const keepKeys = new Set(rows.map(row => row.key))
+  for (const [key, node] of existingMap.entries()) {
+    if (!keepKeys.has(key)) {
+      node.remove()
+      existingMap.delete(key)
+    }
+  }
+
+  rows.forEach((row, idx) => {
+    const parts = renderCockpitCardParts(row, mode, idx)
+    let card = existingMap.get(row.key)
+    if (!card) {
+      card = document.createElement('article')
+      card.className = parts.cardClass
+      card.dataset.sessionKey = row.key
+      card.dataset.cockpitMode = mode
+      card.dataset.cockpitSig = parts.bodySig
+
+      const bodyEl = document.createElement('div')
+      bodyEl.className = 'cockpit-body'
+      bodyEl.dataset.cockpitBody = '1'
+      if (!isGuard) bodyEl.dataset.toggleSession = row.key
+      bodyEl.innerHTML = parts.bodyHtml
+      card.appendChild(bodyEl)
+
+      if (!isGuard) {
+        const drawerEl = document.createElement('div')
+        drawerEl.className = 'cockpit-drawer-slot'
+        drawerEl.dataset.cockpitDrawer = row.key
+        drawerEl.dataset.drawerSig = parts.drawerSig
+        drawerEl.innerHTML = parts.drawerHtml
+        card.appendChild(drawerEl)
+      }
+    } else {
+      if (card.className !== parts.cardClass) card.className = parts.cardClass
+      const bodyEl = card.querySelector('[data-cockpit-body]')
+      if (card.dataset.cockpitSig !== parts.bodySig) {
+        card.dataset.cockpitSig = parts.bodySig
+        if (bodyEl) bodyEl.innerHTML = parts.bodyHtml
+      } else {
+        if (!isGuard) {
+          const toggleEl = card.querySelector('[data-cockpit-toggle-label]')
+          if (toggleEl && toggleEl.innerHTML !== parts.toggleHtml) toggleEl.innerHTML = parts.toggleHtml
+        }
+        if (row.compactStatus === 'waiting_idle') {
+          const idleLabel = card.querySelector('[data-guard-idle-label]')
+          if (idleLabel) {
+            const text = guardIdleCountdown(row)
+            idleLabel.textContent = text
+            if (idleLabel.parentElement) idleLabel.parentElement.title = text
+          }
+          const idleElapsed = card.querySelector('[data-guard-idle-elapsed]')
+          if (idleElapsed) idleElapsed.textContent = guardIdleMetric(row)
+          const idleShort = card.querySelector('[data-guard-idle-short]')
+          if (idleShort) idleShort.textContent = guardIdleShortRemaining(row)
+        }
+        if (hasActiveTpsHop(row)) {
+          const tpsEl = card.querySelector('[data-tps-elapsed]')
+          if (tpsEl) tpsEl.textContent = tpsElapsed(row.activeHopStartedAt)
+        }
+      }
+
+      if (!isGuard) {
+        const drawerEl = card.querySelector('[data-cockpit-drawer]')
+        if (drawerEl && drawerEl.dataset.drawerSig !== parts.drawerSig) {
+          drawerEl.dataset.drawerSig = parts.drawerSig
+          drawerEl.innerHTML = parts.drawerHtml
+        }
+      }
+    }
+
+    const currentAt = list.children[idx]
+    if (currentAt !== card) {
+      list.insertBefore(card, currentAt || null)
+    }
+  })
 }
 
 function renderSessionDrawer(row) {
@@ -864,72 +1531,7 @@ function renderSessions() {
     return
   }
 
-  list.innerHTML = rows.map(row => {
-    const expanded = state.expandedKey === row.key
-    const depth = DEPTH_META[row.depthTier] || DEPTH_META.short_light
-    const task = TASK_META[row.taskCategory] || TASK_META.code_research
-    const domMeta = OCC_META[row.dominantOccupancy] || OCC_META.prompt_system
-    const domItem = (row.occupancyBreakdown || []).find(i => i.category === row.dominantOccupancy)
-    const topLabel = row.topConsumers?.[0]?.label ? ` · ${row.topConsumers[0].label}` : ''
-    const modelShort = row.model ? row.model.split('/').at(-1) : '未知模型'
-    const liveCls = row.running ? (row.liveState || 'done') : ''
-    const ctxText = `${fmtTokens(row.currentContext)} / 峰 ${fmtTokens(row.peakContext)}`
-    const multText = row.refetchMultiplier > 0 ? `×${row.refetchMultiplier.toFixed(1)}` : '—'
-    const multCls = row.refetchMultiplier >= 12 ? 'hot' : row.refetchMultiplier >= 6 ? 'warm' : ''
-    const ctxCls = row.needsCompact ? 'hot' : row.waterlineRatio >= 0.75 ? 'warm' : ''
-    const tokenBreakdown = getSessionTokenBreakdown(row)
-
-    return `
-      <article class="session-card ${expanded ? 'expanded' : ''} ${row.needsCompact ? 'needs-compact' : ''}">
-        <div class="session-main" data-toggle-session="${esc(row.key)}">
-          <div class="session-head">
-            <div class="session-title-wrap">
-              <span class="live-dot ${liveCls}" title="${row.running ? '在线会话' : '历史会话'}"></span>
-              ${renderSessionLinkHtml(row.key, row.title, { title: getOpenSessionLabel(row) })}
-            </div>
-            <span class="session-time">${fmtRelTime(row.updatedAt)}</span>
-          </div>
-
-          <div class="session-tags">
-            ${renderSessionMorphBadges(row)}
-            <span class="pill pill-muted mono">${esc(row.agent)} · ${esc(modelShort)}</span>
-            <span class="pill pill-muted" title="工作区">${esc(row.workspace)}</span>
-            <span class="pill pill-neutral">${iconSvg(task.icon)}<span>${esc(task.label)}</span></span>
-            <span class="pill pill-${depth.tone}" title="${esc(depth.label)}">${esc(depth.short)}</span>
-          </div>
-
-          <div class="session-metrics">
-            <div class="metric-cell">
-              <span class="metric-k">累计总用量</span>
-              <span class="metric-v">${fmtTokens(tokenBreakdown.total)}</span>
-            </div>
-            <div class="metric-cell">
-              <span class="metric-k">当前 / 峰值上下文</span>
-              <span class="metric-v ${ctxCls}">${ctxText}</span>
-            </div>
-            <div class="metric-cell">
-              <span class="metric-k">轮次</span>
-              <span class="metric-v">${row.estimatedTurns ? '约 ' : ''}${row.turns} 轮</span>
-            </div>
-            <div class="metric-cell">
-              <span class="metric-k">重刷倍率</span>
-              <span class="metric-v ${multCls}">${multText}</span>
-            </div>
-          </div>
-
-          <div class="token-summary">${renderTokenSummary(tokenBreakdown)}</div>
-          ${renderTpsLine(row)}
-          ${renderOccBarHtml(row.occupancyBreakdown, true)}
-
-          <div class="dominant-hint">
-            <span class="dominant-hint-text">头号占用: <strong>${iconSvg(domMeta.icon)}<span>${esc(domMeta.short)} ${domItem ? domItem.share + '%' : ''}</span></strong>${esc(topLabel)}</span>
-            <span class="dominant-toggle-label">${expanded ? '收起' : '解剖'}${iconSvg(expanded ? 'chevron-up' : 'chevron-down')}</span>
-          </div>
-        </div>
-        ${expanded ? renderSessionDrawer(row) : ''}
-      </article>
-    `
-  }).join('')
+  patchCockpitList(list, rows, 'overview')
 
   const totalPages = Math.max(1, Math.ceil(state.ledger.totalMatches / state.ledger.pageSize))
   if (state.activeTab === 'anatomy') syncTpsTicker()
@@ -1728,13 +2330,18 @@ function guardIdleTime(seconds) {
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }
 
-function guardIdleCountdown(row) {
+function guardIdleShortRemaining(row) {
   const remaining = Math.max(0, Number(row.idleRequiredMs || 0) - guardIdleElapsed(row))
-  return `超限 · 等静默 ${guardIdleTime(Math.ceil(remaining / 1000))}`
+  return guardIdleTime(Math.ceil(remaining / 1000))
+}
+
+function guardIdleCountdown(row) {
+  return `超限 · 等静默 ${guardIdleShortRemaining(row)}`
 }
 
 function guardIdleMetric(row) {
-  return `已静默 ${guardIdleTime(Math.floor(guardIdleElapsed(row) / 1000))} / ${row.idleRequiredMs / 60_000}m`
+  const requiredMin = row.idleRequiredMs ? row.idleRequiredMs / 60_000 : 0
+  return `已静默 ${guardIdleTime(Math.floor(guardIdleElapsed(row) / 1000))} / ${requiredMin}m`
 }
 
 function clearGuardTicker() {
@@ -1755,6 +2362,10 @@ function syncGuardTicker(rows) {
     for (const metric of document.querySelectorAll('[data-guard-idle-elapsed]')) {
       const row = waiting.get(metric.dataset.guardIdleElapsed)
       if (row) metric.textContent = guardIdleMetric(row)
+    }
+    for (const shortNode of document.querySelectorAll('[data-guard-idle-short]')) {
+      const row = waiting.get(shortNode.dataset.guardIdleShort)
+      if (row) shortNode.textContent = guardIdleShortRemaining(row)
     }
   }, 1000)
   guardTicker?.unref?.()
@@ -1917,66 +2528,7 @@ function renderGuardTab() {
       </div>
     `
   } else {
-    waterList.innerHTML = online.map(row => {
-      const tokenBreakdown = getSessionTokenBreakdown(row)
-      const pct = Math.min(100, Math.round((row.waterlineRatio || 0) * 100))
-      const tone = row.waterlineTone === 'danger' ? 'over' : row.waterlineTone === 'warning' ? 'warn' : 'ok'
-      const maxCtx = row.effectiveRule?.maxContextTokens ?? 0
-      const maxTurns = row.effectiveRule?.maxTurnsInterval ?? 0
-      const stateLabel = row.liveState === 'done' ? '已收口' : row.liveState === 'waiting' || row.liveState === 'blocked' ? '等待中' : '运行中'
-      const stateTone = row.liveState === 'working' ? 'info' : 'ok'
-      const openLabel = getOpenSessionLabel(row)
-      const statusMeta = getGuardStatusMeta(row)
-      const isManualRequired = statusMeta.status === 'manual_required'
-      const compactBtn = renderCompactBtnHtml(row, { emphasizeManual: isManualRequired })
-      const toolStepsSuffix = Number(row.toolSteps) > 0 ? ` · ${row.toolSteps} 工具步` : ''
-      const cardCls = isManualRequired ? 'manual-required' : tone === 'over' ? 'over' : ''
-      const detailHtml = statusMeta.detail
-        ? `<div class="waterline-status-detail ${isManualRequired || statusMeta.status === 'pending_turn_end' ? 'is-warn' : ''}">${esc(statusMeta.detail)}</div>`
-        : ''
-      return `
-        <div class="waterline-card ${cardCls}">
-          <div class="waterline-head">
-            <div class="session-title-wrap">
-              <span class="live-dot ${row.liveState || 'working'}"></span>
-              ${renderSessionLinkHtml(row.key, row.title, { title: openLabel })}
-            </div>
-            <div class="log-badges">
-              ${renderSessionMorphBadges(row, { compact: true })}
-              <span class="pill pill-${stateTone}">${stateLabel}</span>
-            </div>
-          </div>
-          <div class="waterline-status-bar">
-            <span class="pill ${statusMeta.pillClass}" title="${esc(statusMeta.detail || statusMeta.label)}"><span class="status-dot ${statusMeta.dotClass}"></span><span${statusMeta.status === 'waiting_idle' ? ` data-guard-idle-label="${esc(row.key)}"` : ''}>${esc(statusMeta.label)}</span></span>
-            ${renderCapabilityBadgeHtml(row)}
-          </div>
-          ${detailHtml}
-          <div class="waterline-meter">
-            <div class="waterline-fill ${tone}" style="width:${Math.max(4, pct)}%"></div>
-          </div>
-          <div class="waterline-metrics">
-            <div class="waterline-metric-line">
-              <span class="waterline-metric-k">当前单次窗口</span>
-              <span class="waterline-metric-v mono ${tone === 'over' ? 'hot' : tone === 'warn' ? 'warm' : ''}">${fmtTokens(row.currentContext)} / ${fmtTokens(maxCtx)} · ${row.turns} / ${maxTurns} 轮${toolStepsSuffix}</span>
-            </div>
-            <div class="waterline-metric-line">
-              <span class="waterline-metric-k">累计总用量</span>
-              <span class="waterline-metric-v mono">${fmtTokens(tokenBreakdown.total)}</span>
-              <span class="waterline-metric-note token-summary">${renderTokenSummary(tokenBreakdown)}<span>（仅计累计审计，不触发单轮超限）</span></span>
-            </div>
-            ${renderTpsLine(row, true)}
-            ${row.idleGateEnabled ? `<div class="waterline-metric-line"><span class="waterline-metric-k">空闲静默</span><span class="waterline-metric-v mono" data-guard-idle-elapsed="${esc(row.key)}">${guardIdleMetric(row)}</span></div>` : ''}
-          </div>
-          <div class="waterline-foot">
-            <span class="mono muted-text">${esc(row.workspace)} · ${esc(row.agent)}</span>
-            <div class="waterline-actions">
-              <button type="button" class="btn btn-secondary btn-xs" data-open-session="${esc(row.key)}">${iconSvg('arrow-up-right')}<span>${esc(openLabel)}</span></button>
-              ${compactBtn}
-            </div>
-          </div>
-        </div>
-      `
-    }).join('')
+    patchCockpitList(waterList, online, 'guard')
   }
 
   const logs = g?.compactLogs || []

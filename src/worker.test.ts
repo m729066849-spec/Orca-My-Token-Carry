@@ -68,6 +68,7 @@ import {
   createMemoryManager,
   HARD_PROCESS_BLACKLIST,
   normalizeCodexSessionRecords,
+  normKey,
   safeProcessTreePids,
   type MemoryCollectorAdapter,
   type MemoryCollectorSnapshot,
@@ -815,7 +816,7 @@ test('all worker RPCs and events work when the Orca panel mirror throws', async 
       'routes.import', 'analysis.preparePrompt', 'analysis.loadRoutesFile', 'kernel.getModels', 'kernel.refreshModels',
       'guard.getState', 'guard.setEnabled', 'guard.rules.patch', 'guard.rules.reset', 'guard.preferences.patch',
       'settings.get', 'settings.patch', 'settings.reset',
-      'memory.getState', 'memory.refresh', 'memory.reclaimOne', 'memory.reclaimSmart', 'memory.setPin', 'memory.openHoldout',
+      'memory.getState', 'memory.refresh', 'memory.reclaimOne', 'memory.reclaimSmart', 'memory.setPin', 'memory.openHoldout', 'memory.openItem',
       'session.sendCompact', 'dispatch.refresh', 'window.getState', 'window.setTopmost', 'window.minimize', 'window.close', 'window.move',
       'window.resetLayout', 'window.setSettingsOpen'
     ]) assert.ok(bridge.rpc.has(name), name)
@@ -6191,6 +6192,10 @@ test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memo
     hostUsagePct: 81.2,
     orcaTotalBytes: 16.66 * 1024 ** 3,
     orcaAppBytes: 10.2 * 1024 ** 3,
+    orcaAppMainBytes: 1.2 * 1024 ** 3,
+    orcaAppRendererBytes: 7.4 * 1024 ** 3,
+    orcaAppOtherBytes: 1.6 * 1024 ** 3,
+    orcaTerminalBytes: 0.25 * 1024 ** 3,
     orcaAgentBytes: 6.46 * 1024 ** 3,
     reclaimableBytes: 3.84 * 1024 ** 3,
     t0Count: 2,
@@ -6213,12 +6218,14 @@ test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memo
         id: 'terminal:dead-1', kind: 'terminal', tier: 'T0', title: 'dead-shell', subtitle: 'F:/wt/a',
         worktreeId: 'wt-a', worktreePath: 'F:/wt/a', agent: null, memoryBytes: 64 * 1024 ** 2, cpuPct: 0,
         pinned: false, shields: [], canReclaim: true, canHibernatePid: false, attributionAmbiguous: false,
+        canOpenWindow: true, openLabel: '跳转工作区',
         actionLabel: '关闭死终端页签', reason: '终端已退出', updatedAt: Date.now()
       },
       {
         id: 'agent:done-1', kind: 'chat', tier: 'T1', title: 'Finished Branch', subtitle: 'antigravity · done',
         worktreeId: 'wt-b', worktreePath: 'F:/wt/b', agent: 'antigravity', memoryBytes: 760 * 1024 ** 2, cpuPct: 0,
         pinned: false, shields: [], canReclaim: true, canHibernatePid: true, attributionAmbiguous: false,
+        canOpenWindow: true, openLabel: '跳转会话',
         actionLabel: '安全休眠', reason: '已完结支线会话', updatedAt: Date.now()
       },
       {
@@ -6226,6 +6233,7 @@ test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memo
         worktreeId: 'wt-c', worktreePath: 'F:/wt/c', agent: 'codex', memoryBytes: 512 * 1024 ** 2, cpuPct: 0,
         pinned: false, shields: [{ kind: 'active_port_or_cpu', label: '端口或 CPU 活跃', detail: '端口 :5175' }],
         canReclaim: false, canHibernatePid: false, attributionAmbiguous: true,
+        canOpenWindow: true, openLabel: '跳转会话',
         actionLabel: '归因不明', reason: '归因未通过四项安全条件', updatedAt: Date.now()
       },
       {
@@ -6233,6 +6241,7 @@ test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memo
         worktreeId: 'wt-dirty', worktreePath: 'F:/wt/dirty', agent: null, memoryBytes: 0, cpuPct: 0,
         pinned: false, shields: [{ kind: 'unsaved_assets', label: '未保存资产', detail: '存在未提交改动' }],
         canReclaim: false, canHibernatePid: false, attributionAmbiguous: false,
+        canOpenWindow: true, openLabel: '跳转工作区',
         actionLabel: '查看工作树/差异', reason: '仅支持只读体检', updatedAt: null
       }
     ],
@@ -6342,8 +6351,8 @@ test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memo
   api.renderMemoryTab()
   assert.match(memView.innerHTML, /进程归因模糊·安全锁定/)
   assert.match(memView.innerHTML, /保留 100% 聊天记录，发消息自动唤醒/)
-  assert.match(memView.innerHTML, /data-memory-holdout="holdout:wt-dirty" data-holdout-mode="workspace"/)
-  assert.match(memView.innerHTML, /data-memory-holdout="holdout:wt-dirty" data-holdout-mode="diff"/)
+  assert.match(memView.innerHTML, /data-memory-open="holdout:wt-dirty" data-open-mode="default"/)
+  assert.match(memView.innerHTML, /data-memory-open="holdout:wt-dirty" data-open-mode="diff"/)
   assert.equal(/删除工作树|remove.*worktree/i.test(memView.innerHTML), false)
   assert.equal(/<button[^>]*>[\s\S]*?(?:删除|移除|delete|remove)/i.test(memView.innerHTML), false)
 
@@ -6375,4 +6384,809 @@ test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memo
       { name: 'memory.openHoldout', input: { id: 'holdout:wt-dirty', mode: 'diff' } }
     ]
   )
+})
+
+test('v0.7.0 dormant 0 MB historical chats excluded from items/t1Count and summary strictly counts canReclaim', async () => {
+  const mkHash = (sid: string) => createHash('sha256').update(sid).digest('hex').slice(0, 32)
+  const processes: ProcessSnapshotRow[] = [
+    { processId: 100, parentProcessId: 4, name: 'orca.exe', commandLine: 'orca.exe', creationTimeMs: 1_699_999_000_000 },
+    { processId: 9101, parentProcessId: 100, name: 'agy.exe', commandLine: `agy.exe agy-sessions/${mkHash('live-t1-agy')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 600_000_000 },
+    { processId: 9102, parentProcessId: 100, name: 'claude.exe', commandLine: `claude.exe chat-scratch/${mkHash('live-t1-claude')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 300_000_000 },
+    { processId: 9199, parentProcessId: 100, name: 'node.exe', commandLine: 'other-reused-pid.js', creationTimeMs: 1_700_000_100_000, memoryBytes: 20_000_000 }
+  ]
+
+  const snapshot: MemoryCollectorSnapshot = {
+    diagnostics: {
+      totalMemory: 3_000_000_000,
+      app: { memory: 2_100_000_000 },
+      agentProcesses: { memory: 900_000_000 },
+      worktrees: [
+        {
+          worktreeId: 'wt-hist',
+          path: 'F:/hist',
+          chats: [
+            { agentSessionId: 'dormant-diag', name: 'Old Diag Chat', agent: 'antigravity', memory: 0, cpu: 0 }
+          ]
+        }
+      ]
+    },
+    terminals: {
+      terminals: [
+        { handle: 'dead-t0', title: 'Dead T0', verdict: 'exited', state: 'exited', tabId: 'tab-t0', memoryBytes: 50_000_000 }
+      ]
+    },
+    agents: {
+      agents: [
+        { orcaSessionId: 'live-t1-agy', title: 'Live AGY T1', agent: 'antigravity', state: 'done', worktreeId: 'wt-a', memoryBytes: 600_000_000, cpuPct: 0 },
+        { orcaSessionId: 'live-t1-claude', title: 'Live Claude T1', agent: 'claude', state: 'done', worktreeId: 'wt-b', memoryBytes: 300_000_000, cpuPct: 0 },
+        { orcaSessionId: 'dormant-agy', title: 'Exited AGY Chat', agent: 'antigravity', state: 'done', worktreeId: 'wt-c', memoryBytes: 0, cpuPct: 0 },
+        { orcaSessionId: 'dormant-codex-exited', title: 'Exited Codex Chat', agent: 'codex', state: 'done', worktreeId: 'wt-d', memoryBytes: 0, cpuPct: 0 },
+        { orcaSessionId: 'dormant-idle', title: 'Idle 0MB Chat', agent: 'claude', state: 'idle', worktreeId: 'wt-e', memoryBytes: 0, cpuPct: 0 },
+        { orcaSessionId: 'ambig-codex', title: 'Ambiguous Codex 420MB', agent: 'codex', state: 'done', worktreeId: 'wt-f', memoryBytes: 420_000_000, cpuPct: 0 },
+        { orcaSessionId: 'shielded-0mb', title: 'Focused 0MB Chat', agent: 'antigravity', state: 'done', worktreeId: 'wt-focus', memoryBytes: 0, cpuPct: 0 }
+      ]
+    },
+    sessionDomainRecords: [
+      {
+        session_id: 'dormant-codex-exited',
+        record_json: JSON.stringify({
+          provider: 'codex',
+          lease: { claimStatus: 'released', ownerProcess: { pid: 9199, processStartTimeMs: 1_700_000_000_000 } }
+        })
+      }
+    ],
+    activeWorktreeId: 'wt-focus',
+    processes
+  }
+
+  const manager = createMemoryManager({
+    processId: 9999,
+    collector: {
+      async collect() { return snapshot },
+      async processSnapshot() { return processes },
+      hostMemory: () => ({ totalBytes: 32_000_000_000, usedBytes: 22_000_000_000, usagePct: 68.75 })
+    }
+  })
+
+  try {
+    const state = await manager.refresh({ force: true })
+    const ids = new Set(state.items.map(item => item.id))
+
+    assert.equal(ids.has('agent:dormant-diag'), false)
+    assert.equal(ids.has('agent:dormant-agy'), false)
+    assert.equal(ids.has('agent:dormant-codex-exited'), false)
+    assert.equal(ids.has('agent:dormant-idle'), false)
+
+    assert.equal(ids.has('agent:live-t1-agy'), true)
+    assert.equal(ids.has('agent:live-t1-claude'), true)
+    assert.equal(ids.has('agent:ambig-codex'), true)
+    assert.equal(ids.has('agent:shielded-0mb'), true)
+
+    const ambig = state.items.find(item => item.id === 'agent:ambig-codex')
+    assert.equal(ambig?.attributionAmbiguous, true)
+    assert.equal(ambig?.canReclaim, false)
+
+    const shielded = state.items.find(item => item.id === 'agent:shielded-0mb')
+    assert.equal(shielded?.tier, 'PROTECTED')
+    assert.equal(shielded?.canReclaim, false)
+
+    assert.equal(state.summary.t0Count, 1)
+    assert.equal(state.summary.t0Bytes, 50_000_000)
+    assert.equal(state.summary.t1Count, 2)
+    assert.equal(state.summary.t1Bytes, 900_000_000)
+    assert.equal(state.summary.reclaimableBytes, 950_000_000)
+    assert.equal(state.summary.t0Count + state.summary.t1Count, state.items.filter(item => item.canReclaim).length)
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('v0.7.0 Windows worktreeId/path slash and case normalization triggers active_port_or_cpu and tabbar CSS stays inline', async () => {
+  assert.equal(normKey('2c1f9cf6::F:\\games\\'), '2c1f9cf6::f:/games')
+  assert.equal(normKey('2c1f9cf6::F:/games'), '2c1f9cf6::f:/games')
+  assert.equal(normKey('F:\\offerpai_platform/'), 'f:/offerpai_platform')
+
+  const mkHash = (sid: string) => createHash('sha256').update(sid).digest('hex').slice(0, 32)
+  const processes: ProcessSnapshotRow[] = [
+    { processId: 100, parentProcessId: 4, name: 'orca.exe', commandLine: 'orca.exe', creationTimeMs: 1_699_999_000_000 },
+    { processId: 9200, parentProcessId: 100, name: 'pwsh.exe', commandLine: 'pwsh.exe', creationTimeMs: 1_700_000_000_000, memoryBytes: 30_000_000 },
+    { processId: 9201, parentProcessId: 9200, name: 'node.exe', commandLine: 'vite --port 5175', creationTimeMs: 1_700_000_001_000, memoryBytes: 90_000_000 },
+    { processId: 9202, parentProcessId: 100, name: 'node.exe', commandLine: 'next dev -p 3100', creationTimeMs: 1_700_000_002_000, memoryBytes: 110_000_000 },
+    { processId: 9211, parentProcessId: 100, name: 'agy.exe', commandLine: `agy.exe agy-sessions/${mkHash('chat-games')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 400_000_000 },
+    { processId: 9212, parentProcessId: 100, name: 'claude.exe', commandLine: `claude.exe chat-scratch/${mkHash('chat-offerpai')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 400_000_000 },
+    { processId: 9213, parentProcessId: 100, name: 'agy.exe', commandLine: `agy.exe agy-sessions/${mkHash('chat-clean')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 350_000_000 }
+  ]
+
+  const snapshot: MemoryCollectorSnapshot = {
+    diagnostics: {
+      worktrees: [
+        { worktreeId: '2c1f9cf6::F:\\games', path: 'F:\\games', chats: [] },
+        { worktreeId: '99aabbcc::F:/offerpai_platform', path: 'F:/offerpai_platform', chats: [] }
+      ]
+    },
+    ports: {
+      result: {
+        ports: [
+          { pid: 9201, kind: 'workspace', port: 5175, bindHost: '127.0.0.1', processName: 'node.exe', owner: { worktreeId: '2c1f9cf6::F:\\games' } },
+          { pid: 9202, kind: 'workspace', port: 3100, bindHost: '0.0.0.0', processName: 'node.exe', worktreePath: 'F:/offerpai_platform/' }
+        ]
+      }
+    },
+    terminals: {
+      terminals: [
+        { handle: 'term-games-slash', title: 'Games Vite', verdict: 'exited', state: 'exited', tabId: 'tab-g', worktreeId: '2c1f9cf6::F:/games', worktreePath: 'f:/games/', memoryBytes: 25_000_000 },
+        { handle: 'term-offerpai-case', title: 'Offerpai Dev', verdict: 'exited', state: 'exited', tabId: 'tab-o', worktreePath: 'f:\\OFFERPAI_PLATFORM', memoryBytes: 25_000_000 },
+        { handle: 'term-pid-tree', title: 'Port Ancestor Shell', verdict: 'exited', state: 'exited', tabId: 'tab-p', pid: 9200, worktreeId: 'wt-other', memoryBytes: 25_000_000 },
+        { handle: 'term-clean', title: 'Clean Dead Terminal', verdict: 'exited', state: 'exited', tabId: 'tab-c', worktreeId: 'wt-clean', worktreePath: 'F:/clean', memoryBytes: 30_000_000 }
+      ]
+    },
+    agents: {
+      agents: [
+        { orcaSessionId: 'chat-games', title: 'Games Chat', agent: 'antigravity', state: 'done', worktreeId: '2c1f9cf6::f:/games', memoryBytes: 400_000_000, cpuPct: 0 },
+        { orcaSessionId: 'chat-offerpai', title: 'Offerpai Chat', agent: 'claude', state: 'done', worktreeId: 'other-id::F:\\OFFERPAI_PLATFORM\\', memoryBytes: 400_000_000, cpuPct: 0 },
+        { orcaSessionId: 'chat-clean', title: 'Clean Chat', agent: 'antigravity', state: 'done', worktreeId: 'wt-clean', worktreePath: 'F:/clean', memoryBytes: 350_000_000, cpuPct: 0 }
+      ]
+    },
+    processes
+  }
+
+  const cliCalls: string[][] = []
+  const killedPids: number[] = []
+  const manager = createMemoryManager({
+    processId: 9999,
+    collector: {
+      async collect() { return snapshot },
+      async processSnapshot() { return processes },
+      async runJson(args) { cliCalls.push(args); return { ok: true } },
+      hostMemory: () => ({ totalBytes: 32_000_000_000, usedBytes: 20_000_000_000, usagePct: 62.5 })
+    },
+    execution: {
+      async killPid(pid) { killedPids.push(pid); return { ok: true, detail: `mock killed ${pid}` } }
+    }
+  })
+
+  try {
+    const state = await manager.refresh({ force: true })
+    const byId = new Map(state.items.map(item => [item.id, item]))
+
+    for (const protectedId of [
+      'terminal:term-games-slash',
+      'terminal:term-offerpai-case',
+      'terminal:term-pid-tree',
+      'agent:chat-games',
+      'agent:chat-offerpai'
+    ]) {
+      const entry = byId.get(protectedId)
+      assert.ok(entry, `Missing ${protectedId}`)
+      assert.equal(entry?.shields.some(s => s.kind === 'active_port_or_cpu'), true, `Expected active_port_or_cpu on ${protectedId}`)
+      assert.equal(entry?.tier, 'PROTECTED')
+      assert.equal(entry?.canReclaim, false)
+
+      const blocked = await manager.reclaimOne(protectedId)
+      assert.equal(blocked.ok, false)
+      assert.equal(blocked.reclaimedCount, 0)
+    }
+
+    const smart = await manager.reclaimSmart({ includeT1: true, trigger: 'manual_smart' })
+    assert.equal(smart.ok, true)
+    assert.equal(smart.reclaimedCount, 2)
+    assert.deepEqual(
+      smart.entries.map(e => e.targetId).sort(),
+      ['agent:chat-clean', 'terminal:term-clean']
+    )
+    assert.deepEqual(killedPids, [9213])
+    assert.equal(cliCalls.some(args => args.includes('term-games-slash') || args.includes('term-offerpai-case') || args.includes('term-pid-tree')), false)
+
+    const panelCss = readFileSync('src/panel.css', 'utf8')
+    assert.match(panelCss, /\.tabbar\s+\.tab-btn\s+svg/)
+    assert.match(panelCss, /\.tabbar\s+\.tab-badge\s*\{[^}]*position:\s*static/)
+    assert.equal(/\.tabbar\s+\.tab-badge\s*\{[^}]*position:\s*absolute/.test(panelCss), false)
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('v0.7.0 4-segment breakdown, full browser_tab visibility, terminal/worker memoryBytes attribution, default memory_desc sort, and memory.openItem dispatch', async () => {
+  const mkHash = (sid: string) => createHash('sha256').update(sid).digest('hex').slice(0, 32)
+  const processes: ProcessSnapshotRow[] = [
+    { processId: 100, parentProcessId: 4, name: 'orca.exe', commandLine: 'orca.exe', creationTimeMs: 1_699_999_000_000, memoryBytes: 500_000_000 },
+    { processId: 9400, parentProcessId: 100, name: 'pwsh.exe', commandLine: 'pwsh.exe', creationTimeMs: 1_700_000_000_000, memoryBytes: 40_000_000 },
+    { processId: 9401, parentProcessId: 9400, name: 'node.exe', commandLine: 'vite --port 5175', creationTimeMs: 1_700_000_001_000, memoryBytes: 180_000_000 },
+    { processId: 9410, parentProcessId: 100, name: 'agy.exe', commandLine: `agy.exe agy-sessions/${mkHash('chat-heavy')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 620_000_000 },
+    { processId: 9411, parentProcessId: 9410, name: 'node.exe', commandLine: 'mcp-worker.js', creationTimeMs: 1_700_000_001_000, memoryBytes: 130_000_000 },
+    { processId: 9420, parentProcessId: 100, name: 'claude.exe', commandLine: `claude.exe chat-scratch/${mkHash('worker-live-sid')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 410_000_000 }
+  ]
+
+  const snapshot: MemoryCollectorSnapshot = {
+    diagnostics: {
+      totalMemory: 12_000_000_000,
+      app: {
+        memory: 7_500_000_000,
+        main: { memory: 1_100_000_000 },
+        renderer: { memory: 5_200_000_000 },
+        other: { memory: 1_200_000_000 }
+      },
+      agentProcesses: { memory: 4_500_000_000 },
+      worktrees: [
+        {
+          worktreeId: 'wt-vite',
+          path: 'F:/web-console',
+          sessions: [
+            { handle: 'term-vite', sessionId: 'sess-vite', paneKey: 'tab-v:leaf-v', pid: 9400, cpu: 2.4, memory: 90_000_000, privateMemory: 110_000_000 }
+          ],
+          chats: []
+        }
+      ]
+    },
+    terminals: {
+      terminals: [
+        { handle: 'term-vite', title: 'Vite Dev :5175', verdict: 'living', state: 'idle', tabId: 'tab-v', leafId: 'leaf-v', worktreeId: 'wt-vite', worktreePath: 'F:/web-console' },
+        { handle: 'term-dead', title: 'Exited Shell', verdict: 'exited', state: 'exited', tabId: 'tab-d', worktreeId: 'wt-dead', memoryBytes: 30_000_000 }
+      ]
+    },
+    tabs: {
+      tabs: [
+        { browserPageId: 'page-normal', title: 'Local Docs', url: 'http://localhost:5175/docs', worktreeId: 'wt-vite', active: false },
+        { browserPageId: 'page-scratch-old', title: 'Old Preview', url: 'file:///C:/Users/u/chat-scratch/old.html', worktreeId: 'wt-vite', generation: 1, active: false, memoryBytes: 80_000_000 },
+        { browserPageId: 'page-scratch-new', title: 'New Preview', url: 'file:///C:/Users/u/chat-scratch/new.html', worktreeId: 'wt-vite', generation: 2, active: false }
+      ]
+    },
+    annotations: { 'page-scratch-old': [] },
+    workers: {
+      workers: [
+        { dispatchId: 'ctx_live_w', title: 'Live Worker', host: 'local', liveness: 'live', terminalState: 'live', terminal: 'term-worker-1', orcaSessionId: 'worker-live-sid', agent: 'claude', worktreeId: 'wt-worker' }
+      ]
+    },
+    agents: {
+      agents: [
+        { orcaSessionId: 'chat-heavy', title: 'Heavy Chat', agent: 'antigravity', state: 'done', worktreeId: 'folder:bot-ops', cpuPct: 0.3 }
+      ]
+    },
+    cleanup: {
+      rows: [
+        { worktreeId: 'wt-holdout', path: 'F:/wt/holdout', displayName: 'dirty-wt', evaluation: { cause: 'uncommitted-changes' }, ignoredFiles: { count: 1 } }
+      ]
+    },
+    processes
+  }
+
+  const calls: { op: string; arg: string }[] = []
+  let openWorkspaceShouldFailFor: string | null = null
+  const manager = createMemoryManager({
+    processId: 9999,
+    collector: {
+      async collect() { return snapshot },
+      async processSnapshot() { return processes },
+      hostMemory: () => ({ totalBytes: 32_000_000_000, usedBytes: 22_400_000_000, usagePct: 70 })
+    },
+    openWorkspace: async (wsId) => {
+      calls.push({ op: 'openWorkspace', arg: wsId })
+      return { opened: wsId !== openWorkspaceShouldFailFor }
+    },
+    openChangedDiff: async (wtPath) => {
+      calls.push({ op: 'openChangedDiff', arg: wtPath })
+      return { ok: true, detail: 'diff opened' }
+    },
+    switchTab: async (pageId) => {
+      calls.push({ op: 'switchTab', arg: pageId })
+      return { ok: true, detail: `switched tab ${pageId}` }
+    },
+    switchTerminal: async (handle) => {
+      calls.push({ op: 'switchTerminal', arg: handle })
+      return { ok: true, detail: `switched terminal ${handle}` }
+    },
+    activateWorktree: async (selector) => {
+      calls.push({ op: 'activateWorktree', arg: selector })
+      return { ok: true, detail: `activated ${selector}` }
+    }
+  })
+
+  try {
+    const st = await manager.refresh({ force: true })
+    // 1. 4-segment breakdown accuracy without inflating orcaTotalBytes
+    assert.equal(st.summary.orcaTotalBytes, 12_000_000_000)
+    assert.equal(st.summary.orcaAppBytes, 7_500_000_000)
+    assert.equal(st.summary.orcaAppMainBytes, 1_100_000_000)
+    assert.equal(st.summary.orcaAppRendererBytes, 5_200_000_000)
+    assert.equal(st.summary.orcaAppOtherBytes, 1_200_000_000)
+    assert.equal(st.summary.orcaAgentBytes, 4_500_000_000)
+    assert.equal(st.summary.orcaTerminalBytes, 250_000_000) // 220MB (40+180 subtree) + 30MB dead terminal
+
+    // 2. Full browser_tab visibility + honest 0 bytes for normal tab + subtree memory for terminal/worker/chat
+    const byId = new Map(st.items.map(i => [i.id, i]))
+    const normalTab = byId.get('tab:page-normal')
+    assert.ok(normalTab)
+    assert.equal(normalTab?.tier, 'PROTECTED')
+    assert.equal(normalTab?.canReclaim, false)
+    assert.equal(normalTab?.canOpenWindow, true)
+    assert.equal(normalTab?.openLabel, '跳转页签')
+    assert.equal(normalTab?.memoryBytes, 0)
+    assert.equal(normalTab?.reason, '普通打开网页页签')
+
+    const oldScratch = byId.get('tab:page-scratch-old')
+    assert.equal(oldScratch?.tier, 'T0')
+    assert.equal(oldScratch?.canReclaim, true)
+    assert.equal(oldScratch?.canOpenWindow, true)
+
+    const viteTerm = byId.get('terminal:term-vite')
+    assert.equal(viteTerm?.memoryBytes, 220_000_000) // 40MB pwsh + 180MB vite child
+    assert.equal(viteTerm?.canOpenWindow, true)
+    assert.equal(viteTerm?.openLabel, '跳转终端')
+
+    const liveWorker = byId.get('worker:ctx_live_w')
+    assert.equal(liveWorker?.memoryBytes, 410_000_000)
+    assert.equal(liveWorker?.canOpenWindow, true)
+    assert.equal(liveWorker?.openLabel, '跳转终端')
+
+    const heavyChat = byId.get('agent:chat-heavy')
+    assert.equal(heavyChat?.memoryBytes, 750_000_000) // 620MB agy + 130MB mcp-worker
+    assert.equal(heavyChat?.canOpenWindow, true)
+    assert.equal(heavyChat?.openLabel, '跳转会话')
+
+    // 3. Default server-side sort: memoryBytes DESC
+    const memOrder = st.items.map(i => i.memoryBytes)
+    for (let idx = 1; idx < memOrder.length; idx++) {
+      assert.ok(memOrder[idx - 1] >= memOrder[idx], `Expected descending memoryBytes at index ${idx}: ${memOrder.join(',')}`)
+    }
+
+    // 4. memory.openItem dispatch across all kinds
+    calls.length = 0
+    const tabRes = await manager.openItem('tab:page-normal', 'default')
+    assert.equal(tabRes.ok, true)
+    assert.deepEqual(calls, [{ op: 'openWorkspace', arg: 'wt-vite' }, { op: 'switchTab', arg: 'page-normal' }])
+
+    calls.length = 0
+    const termRes = await manager.openItem('terminal:term-vite', 'default')
+    assert.equal(termRes.ok, true)
+    assert.deepEqual(calls, [{ op: 'openWorkspace', arg: 'wt-vite' }, { op: 'switchTerminal', arg: 'term-vite' }])
+
+    calls.length = 0
+    const chatRes = await manager.openItem('agent:chat-heavy', 'default')
+    assert.equal(chatRes.ok, true)
+    assert.deepEqual(calls, [{ op: 'openWorkspace', arg: 'folder:bot-ops' }, { op: 'switchTerminal', arg: 'orca_session_id:chat-heavy' }])
+
+    calls.length = 0
+    const workerRes = await manager.openItem('worker:ctx_live_w', 'default')
+    assert.equal(workerRes.ok, true)
+    assert.deepEqual(calls, [{ op: 'openWorkspace', arg: 'wt-worker' }, { op: 'switchTerminal', arg: 'term-worker-1' }])
+
+    calls.length = 0
+    openWorkspaceShouldFailFor = 'wt-holdout'
+    const holdoutFallbackRes = await manager.openItem('holdout:wt-holdout', 'default')
+    assert.equal(holdoutFallbackRes.ok, true)
+    assert.deepEqual(calls, [{ op: 'openWorkspace', arg: 'wt-holdout' }, { op: 'activateWorktree', arg: 'wt-holdout' }])
+
+    calls.length = 0
+    openWorkspaceShouldFailFor = null
+    const holdoutDiffRes = await manager.openItem('holdout:wt-holdout', 'diff')
+    assert.equal(holdoutDiffRes.ok, true)
+    assert.deepEqual(calls, [{ op: 'openWorkspace', arg: 'wt-holdout' }, { op: 'openChangedDiff', arg: 'F:/wt/holdout' }])
+  } finally {
+    manager.dispose()
+  }
+
+  // Worker RPC wiring check for memory.openItem
+  const rpcOpened: string[] = []
+  const fixture = await createFixture({
+    memoryAdapter: {
+      async collect() { return snapshot },
+      async openItem(item, mode) {
+        rpcOpened.push(`${item.id}:${mode}`)
+        return { ok: true, opened: true, detail: `mock opened ${item.id}` }
+      },
+      hostMemory: () => ({ totalBytes: 32_000_000_000, usedBytes: 22_400_000_000, usagePct: 70 })
+    }
+  })
+  try {
+    await fixture.worker.request('memory.refresh', { force: true })
+    const res = await fixture.worker.request('memory.openItem', { id: 'tab:page-normal', mode: 'default' })
+    assert.equal(res.ok, true)
+    assert.deepEqual(rpcOpened, ['tab:page-normal:default'])
+  } finally {
+    await fixture.worker.deactivate()
+  }
+})
+
+test('v0.7.0 UI vm sandbox: 2-row panel-nav, 4-segment breakdown, 6-category + status + sort, openItem RPC, 3-client official brand icons, and guard tab unselected collapse + filter', async () => {
+  const panelCss = readFileSync('src/panel.css', 'utf8')
+  const panelJs = readFileSync('src/panel-ui.js', 'utf8')
+
+  // Verify 2-row panel-nav CSS layout & non-overlapping inline badge
+  assert.match(panelCss, /\.panel-nav\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/)
+  assert.match(panelCss, /\.panel-nav\s+\.tabbar\s*\{[^}]*grid-column:\s*1\s*\/\s*-1;[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/)
+  assert.match(panelCss, /#guard-rule-editor\.hidden\s*\{[^}]*display:\s*none\s*!important/)
+  assert.match(panelCss, /\.cockpit-client-emblem\s*\{[^}]*position:\s*absolute/)
+
+  type StubNode = {
+    tagName: string
+    id: string
+    type: string
+    value: string
+    checked: boolean
+    disabled: boolean
+    tabIndex: number
+    innerHTML: string
+    textContent: string
+    className: string
+    scrollTop: number
+    dataset: Record<string, string>
+    parentNode: StubNode | null
+    children: StubNode[]
+    classList: {
+      add: (...names: string[]) => void
+      remove: (...names: string[]) => void
+      toggle: (name: string, force?: boolean) => void
+      contains: (name: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    getAttribute: (k: string) => string | null
+    addEventListener: (k: string, fn: (event: unknown) => void) => void
+    dispatch: (k: string, event: unknown) => void
+    appendChild: (child: StubNode) => StubNode
+    insertBefore: (child: StubNode, ref: StubNode | null) => StubNode
+    querySelector: (sel: string) => StubNode | null
+    querySelectorAll: (sel: string) => StubNode[]
+    closest: (sel: string) => StubNode | null
+    focus: () => void
+  }
+
+  const matchesSingle = (el: StubNode, rawSel: string): boolean => {
+    const sel = rawSel.trim()
+    if (!sel) return false
+    if (sel.includes(' ')) {
+      const parts = sel.split(/\s+/)
+      if (!matchesSingle(el, parts[parts.length - 1])) return false
+      let cur = el.parentNode
+      let idx = parts.length - 2
+      while (cur && idx >= 0) {
+        if (matchesSingle(cur, parts[idx])) idx--
+        cur = cur.parentNode
+      }
+      return idx < 0
+    }
+    if (sel.startsWith('#')) return el.id === sel.slice(1)
+    if (sel.startsWith('.')) return el.classList.contains(sel.slice(1))
+    const tagAndClass = sel.match(/^([a-z]+)\.([a-z0-9_-]+)$/i)
+    if (tagAndClass) return el.tagName === tagAndClass[1].toUpperCase() && el.classList.contains(tagAndClass[2])
+    const attrEq = sel.match(/^\[([a-z0-9-]+)="([^"]+)"\]$/i)
+    if (attrEq) {
+      const camel = attrEq[1].replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      return el.dataset[camel] === attrEq[2] || el.getAttribute(attrEq[1]) === attrEq[2]
+    }
+    const attrOnly = sel.match(/^\[([a-z0-9-]+)\]$/i)
+    if (attrOnly) {
+      const camel = attrOnly[1].replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      return camel in el.dataset || el.getAttribute(attrOnly[1]) !== null
+    }
+    return el.tagName === sel.toUpperCase()
+  }
+  const matchesSel = (el: StubNode, sel: string): boolean => sel.split(',').some(part => matchesSingle(el, part))
+
+  const makeNode = (tagName = 'div', id = '', initClasses: string[] = []): StubNode => {
+    const classes = new Set<string>(initClasses)
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, ((event: unknown) => void)[]>()
+    const el: StubNode = {
+      tagName: tagName.toUpperCase(),
+      id,
+      type: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      tabIndex: 0,
+      innerHTML: '',
+      textContent: '',
+      get className() { return [...classes].join(' ') },
+      set className(v: string) {
+        classes.clear()
+        for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c)
+      },
+      scrollTop: 0,
+      dataset: {},
+      parentNode: null,
+      children: [],
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        toggle: (name, force) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name)
+            else classes.add(name)
+          } else if (force) classes.add(name)
+          else classes.delete(name)
+        },
+        contains: (name) => classes.has(name)
+      },
+      setAttribute: (k, v) => { attrs.set(k, v) },
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener: (k, fn) => {
+        const list = listeners.get(k) ?? []
+        list.push(fn)
+        listeners.set(k, list)
+      },
+      dispatch: (k, event) => {
+        for (const fn of listeners.get(k) ?? []) fn(event)
+      },
+      appendChild: (child) => {
+        child.parentNode = el
+        el.children.push(child)
+        return child
+      },
+      insertBefore: (child, ref) => {
+        child.parentNode = el
+        const idx = ref ? el.children.indexOf(ref) : -1
+        if (idx >= 0) el.children.splice(idx, 0, child)
+        else el.children.push(child)
+        return child
+      },
+      querySelector: (sel) => {
+        const visit = (node: StubNode): StubNode | null => {
+          for (const c of node.children) {
+            if (matchesSel(c, sel)) return c
+            const found = visit(c)
+            if (found) return found
+          }
+          return null
+        }
+        return visit(el)
+      },
+      querySelectorAll: (sel) => {
+        const out: StubNode[] = []
+        const visit = (node: StubNode) => {
+          for (const c of node.children) {
+            if (matchesSel(c, sel)) out.push(c)
+            visit(c)
+          }
+        }
+        visit(el)
+        return out
+      },
+      closest: (sel) => {
+        let cur: StubNode | null = el
+        while (cur) {
+          if (matchesSel(cur, sel)) return cur
+          cur = cur.parentNode
+        }
+        return null
+      },
+      focus: () => {}
+    }
+    return el
+  }
+
+  const rootDoc = makeNode('body')
+  const app = rootDoc.appendChild(makeNode('div', 'app'))
+  const panelNav = app.appendChild(makeNode('div', '', ['panel-nav']))
+  const tabbar = panelNav.appendChild(makeNode('nav', '', ['tabbar']))
+  for (const [id, tab] of [['nav-anatomy', 'anatomy'], ['nav-guard', 'guard'], ['nav-routing', 'routing'], ['nav-orchestration', 'orchestration']]) {
+    const b = tabbar.appendChild(makeNode('button', id, ['tab-btn']))
+    b.dataset.tab = tab
+  }
+  panelNav.appendChild(makeNode('button', 'btn-guard-toggle', ['btn', 'guard-toggle']))
+
+  const mainScroll = app.appendChild(makeNode('main', '', ['main-scroll']))
+  const tabAnatomy = mainScroll.appendChild(makeNode('section', 'tab-anatomy', ['tab-panel', 'active']))
+  tabAnatomy.appendChild(makeNode('div', 'global-overview'))
+  const sessionList = tabAnatomy.appendChild(makeNode('div', 'session-list'))
+  tabAnatomy.appendChild(makeNode('div', 'pagination-bar'))
+
+  const tabGuard = mainScroll.appendChild(makeNode('section', 'tab-guard', ['tab-panel']))
+  const guardAgentTabs = tabGuard.appendChild(makeNode('div', 'guard-agent-tabs'))
+  const guardBtns: Record<string, StubNode> = {}
+  for (const ag of ['antigravity', 'codex', 'claude']) {
+    const btn = guardAgentTabs.appendChild(makeNode('button'))
+    btn.dataset.guardAgent = ag
+    btn.appendChild(makeNode('span', '', ['guard-agent-dot']))
+    const strong = btn.appendChild(makeNode('strong'))
+    strong.textContent = ag
+    btn.appendChild(makeNode('small'))
+    guardBtns[ag] = btn
+  }
+  const guardEditor = tabGuard.appendChild(makeNode('div', 'guard-rule-editor', ['card', 'guard-rule-editor']))
+  const editorHead = guardEditor.appendChild(makeNode('div', '', ['guard-editor-head']))
+  editorHead.appendChild(makeNode('div'))
+  editorHead.appendChild(makeNode('label', '', ['toggle', 'sm']))
+  guardEditor.appendChild(makeNode('strong', 'guard-rule-title'))
+  guardEditor.appendChild(makeNode('span', 'guard-rule-location'))
+  guardEditor.appendChild(makeNode('small', 'guard-balanced-summary'))
+  guardEditor.appendChild(makeNode('div', 'guard-rule-action-row'))
+  guardEditor.appendChild(makeNode('div', 'guard-codex-controls'))
+  guardEditor.appendChild(makeNode('div', 'guard-idle-card'))
+  guardEditor.appendChild(makeNode('span', 'guard-rule-save-status'))
+  guardEditor.appendChild(makeNode('button', 'guard-rule-retry'))
+  guardEditor.appendChild(makeNode('button', 'guard-rule-reset'))
+  const onlineCountBadge = tabGuard.appendChild(makeNode('span', 'online-count-badge'))
+  const waterlineList = tabGuard.appendChild(makeNode('div', 'online-waterline-list'))
+  tabGuard.appendChild(makeNode('span', 'log-count-badge'))
+  tabGuard.appendChild(makeNode('div', 'compact-log-list'))
+  mainScroll.appendChild(makeNode('section', 'tab-routing', ['tab-panel']))
+  mainScroll.appendChild(makeNode('section', 'tab-orchestration', ['tab-panel']))
+
+  const fallbackNodes = new Map<string, StubNode>()
+  const docQuerySelector = (sel: string): StubNode | null => {
+    const found = rootDoc.querySelector(sel)
+    if (found) return found
+    if (sel.startsWith('[data-')) return null
+    if (!fallbackNodes.has(sel)) fallbackNodes.set(sel, makeNode('div', sel.startsWith('#') ? sel.slice(1) : ''))
+    return fallbackNodes.get(sel)!
+  }
+
+  const rpcCalls: { name: string; input: unknown }[] = []
+  const source = panelJs.replace(/void boot\(\)\s*$/, '')
+  const api = runInNewContext(
+    source + '\n;({ state, bindEvents, renderSessions, renderGuardTab, renderMemoryTab, setActiveTab, selectGuardAgent, handleMemoryOpenItem })',
+    {
+      document: {
+        documentElement: makeNode('html'),
+        activeElement: null,
+        body: rootDoc,
+        visibilityState: 'visible',
+        createElement: (tag: string) => makeNode(tag),
+        getElementById: (id: string) => docQuerySelector('#' + id),
+        querySelector: docQuerySelector,
+        querySelectorAll: (sel: string) => rootDoc.querySelectorAll(sel),
+        addEventListener: () => {}
+      },
+      window: { addEventListener: () => {} },
+      structuredClone,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      orca: {
+        plugin: {
+          async request(name: string, input: unknown) {
+            rpcCalls.push({ name, input: input === undefined ? undefined : JSON.parse(JSON.stringify(input)) })
+            if (name === 'memory.openItem') return { ok: true, opened: true, detail: 'opened item' }
+            return { ok: true }
+          },
+          on: () => ({ dispose: () => {} })
+        },
+        on: () => ({ dispose: () => {} })
+      }
+    }
+  )
+
+  api.bindEvents()
+  // Settings button gets data-nav-settings="1" for 2-row nav right alignment
+  const settingsNavBtn = panelNav.querySelector('[data-nav-settings="1"]')
+  assert.ok(settingsNavBtn)
+
+  // Requirement #3: Official 3-client brand emblems on BOTH overview & guard cockpit cards + guard tabs
+  const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  const makeSessionRow = (agent: 'antigravity' | 'codex' | 'claude') => ({
+    key: `${agent}:s1`, sessionId: `sid-${agent}`, agent, model: 'test-model', title: `Session ${agent}`,
+    workspace: 'ws', liveKind: 'chat', liveState: 'working', isActivelyRunning: true, running: true,
+    currentContext: 100_000, peakContext: 120_000, totalInputTokens: 200_000, totalTokens: 220_000,
+    cachedInputTokens: 100_000, freshInputTokens: 100_000, totalOutputTokens: 20_000, hasTokenBreakdown: true,
+    effectiveTps: 120, lastHopTps: 120, tpsPrecision: 'measured', tpsHopCount: 3, turns: 12, toolSteps: 4,
+    refetchMultiplier: 2, depthTier: 'deep_long', taskCategory: 'code_research', dominantOccupancy: 'file_read',
+    occupancyBreakdown: [], topConsumers: [], effectiveRule: rules[agent], effectiveGuardEnabled: true,
+    waterlineRatio: 0.5, waterlineTone: 'success', needsCompact: false, compactStatus: 'waterline_ok',
+    compactCapability: 'auto_supported', updatedAt: Date.now()
+  })
+  const threeRows = [makeSessionRow('antigravity'), makeSessionRow('codex'), makeSessionRow('claude')]
+
+  api.state.ledger = { summary: { sessionCount: 3, onlineCount: 3, overThresholdCount: 0, megaSnowballCount: 0, burstHeavyCount: 0, totalTokens: 660_000, globalOccupancy: [], depthCounts: {} }, sessions: threeRows, totalMatches: 3, page: 0, pageSize: 10 }
+  api.renderSessions()
+  assert.match(sessionList.innerHTML, /cockpit-client-emblem" data-cockpit-client="antigravity"/)
+  assert.match(sessionList.innerHTML, /data:image\/png;base64,iVBORw0KGgo/)
+  assert.match(sessionList.innerHTML, /cockpit-client-emblem" data-cockpit-client="codex"/)
+  assert.match(sessionList.innerHTML, /M9\.205 8\.658v-2\.26c0/)
+  assert.match(sessionList.innerHTML, /cockpit-client-emblem" data-cockpit-client="claude"/)
+  assert.match(sessionList.innerHTML, /#D97757/)
+
+  // Requirement #4: Guard tab unselected default -> collapsed editor + all 3 clients shown -> click codex expands + filters -> click again collapses + restores all 3
+  assert.equal(api.state.guardSelectedAgent, null)
+  api.state.guard = { compactRulesByAgent: rules, guardConfigRevision: 1, onlineSessions: threeRows, hiddenIdleCount: 2, waitingCount: 0, compactLogs: [] }
+  api.renderGuardTab()
+
+  assert.equal(guardEditor.classList.contains('hidden'), true)
+  const collapsedHint = tabGuard.querySelector('[data-guard-collapsed-hint="1"]')
+  assert.ok(collapsedHint)
+  assert.equal(collapsedHint?.classList.contains('hidden'), false)
+  for (const ag of ['antigravity', 'codex', 'claude']) {
+    assert.equal(guardBtns[ag].getAttribute('aria-selected'), 'false')
+    assert.equal(guardBtns[ag].classList.contains('active'), false)
+    assert.ok(guardBtns[ag].querySelector('[data-guard-brand]'))
+  }
+  assert.match(waterlineList.innerHTML, /data-cockpit-client="antigravity"/)
+  assert.match(waterlineList.innerHTML, /data-cockpit-client="codex"/)
+  assert.match(waterlineList.innerHTML, /data-cockpit-client="claude"/)
+
+  // Click Codex tab -> expands editor & filters waterline list to Codex only
+  guardAgentTabs.dispatch('click', { target: guardBtns.codex })
+  assert.equal(api.state.guardSelectedAgent, 'codex')
+  assert.equal(guardEditor.classList.contains('hidden'), false)
+  assert.equal(collapsedHint?.classList.contains('hidden'), true)
+  assert.equal(guardBtns.codex.getAttribute('aria-selected'), 'true')
+  assert.equal(guardBtns.codex.classList.contains('active'), true)
+  assert.equal(guardBtns.claude.getAttribute('aria-selected'), 'false')
+  assert.match(onlineCountBadge.textContent, /仅显示 Codex · 1 条/)
+  assert.equal(waterlineList.innerHTML.includes('data-cockpit-client="codex"'), true)
+  assert.equal(waterlineList.innerHTML.includes('data-cockpit-client="antigravity"'), false)
+  assert.equal(waterlineList.innerHTML.includes('data-cockpit-client="claude"'), false)
+
+  // Click Codex again -> collapses editor & restores all 3 clients
+  guardAgentTabs.dispatch('click', { target: guardBtns.codex })
+  assert.equal(api.state.guardSelectedAgent, null)
+  assert.equal(guardEditor.classList.contains('hidden'), true)
+  assert.equal(collapsedHint?.classList.contains('hidden'), false)
+  assert.equal(waterlineList.innerHTML.includes('data-cockpit-client="antigravity"'), true)
+  assert.equal(waterlineList.innerHTML.includes('data-cockpit-client="codex"'), true)
+  assert.equal(waterlineList.innerHTML.includes('data-cockpit-client="claude"'), true)
+
+  // Click Claude when Claude has 0 online sessions -> shows friendly empty state; collapse button restores
+  api.state.guard = { compactRulesByAgent: rules, guardConfigRevision: 1, onlineSessions: threeRows.slice(0, 2), hiddenIdleCount: 2, waitingCount: 0, compactLogs: [] }
+  guardAgentTabs.dispatch('click', { target: guardBtns.claude })
+  assert.equal(api.state.guardSelectedAgent, 'claude')
+  assert.match(waterlineList.innerHTML, /当前无在线 Claude 会话/)
+  const collapseBtn = guardEditor.querySelector('[data-guard-collapse]')
+  assert.ok(collapseBtn)
+  guardEditor.dispatch('click', { target: collapseBtn })
+  assert.equal(api.state.guardSelectedAgent, null)
+  assert.equal(guardEditor.classList.contains('hidden'), true)
+
+  // Memory view: 4-segment breakdown, 6 categories, status sub-filter, memory_desc default sort, cpu_desc & reclaim_first, shared browser tab, openItem RPC
+  api.state.memoryState = {
+    summary: {
+      hostTotalBytes: 32 * 1024 ** 3, hostUsedBytes: 24 * 1024 ** 3, hostUsagePct: 75,
+      orcaTotalBytes: 17 * 1024 ** 3, orcaAppBytes: 10 * 1024 ** 3,
+      orcaAppMainBytes: 1.2 * 1024 ** 3, orcaAppRendererBytes: 7.3 * 1024 ** 3, orcaAppOtherBytes: 1.5 * 1024 ** 3,
+      orcaTerminalBytes: 320 * 1024 ** 2, orcaAgentBytes: 7 * 1024 ** 3,
+      reclaimableBytes: 500 * 1024 ** 2, t0Count: 1, t0Bytes: 100 * 1024 ** 2, t1Count: 1, t1Bytes: 400 * 1024 ** 2,
+      t2Count: 1, shieldedCount: 3, totalFreedBytes: 1 * 1024 ** 3, lastScanAt: Date.now(), scanning: false, autoT1ThresholdPct: 85, pressureActive: false
+    },
+    items: [
+      { id: 'terminal:small-fast', kind: 'terminal', tier: 'PROTECTED', title: 'Vite Dev', subtitle: 'F:/web', worktreeId: 'wt-1', worktreePath: 'F:/web', agent: null, memoryBytes: 220 * 1024 ** 2, cpuPct: 18.5, pinned: false, shields: [{ kind: 'active_port_or_cpu', label: '端口或 CPU 活跃', detail: ':5175' }], canReclaim: false, canHibernatePid: false, attributionAmbiguous: false, canOpenWindow: true, openLabel: '跳转终端', actionLabel: '运行中', reason: '存活', updatedAt: Date.now() },
+      { id: 'agent:huge-chat', kind: 'chat', tier: 'T1', title: 'Huge Chat', subtitle: 'claude · done', worktreeId: 'wt-2', worktreePath: 'F:/chat', agent: 'claude', memoryBytes: 1200 * 1024 ** 2, cpuPct: 0.2, pinned: false, shields: [], canReclaim: true, canHibernatePid: true, attributionAmbiguous: false, canOpenWindow: true, openLabel: '跳转会话', actionLabel: '安全休眠', reason: '已完结', updatedAt: Date.now() },
+      { id: 'tab:normal-web', kind: 'browser_tab', tier: 'PROTECTED', title: 'Docs Page', subtitle: 'http://localhost:5175', worktreeId: 'wt-1', worktreePath: 'F:/web', agent: null, memoryBytes: 0, cpuPct: 0, pinned: false, shields: [], canReclaim: false, canHibernatePid: false, attributionAmbiguous: false, canOpenWindow: true, openLabel: '跳转页签', actionLabel: '受保护', reason: '普通打开网页页签', updatedAt: Date.now() },
+      { id: 'worker:w1', kind: 'worker', tier: 'T0', title: 'Settled Worker', subtitle: 'codex · reclaimable', worktreeId: 'wt-3', worktreePath: null, agent: 'codex', memoryBytes: 350 * 1024 ** 2, cpuPct: 0, pinned: false, shields: [], canReclaim: true, canHibernatePid: false, attributionAmbiguous: false, canOpenWindow: true, openLabel: '跳转工作区', actionLabel: '释放 Worker', reason: '待释放', updatedAt: Date.now() },
+      { id: 'holdout:wt-d', kind: 'worktree_holdout', tier: 'T2', title: 'Dirty WT', subtitle: 'F:/dirty', worktreeId: 'wt-d', worktreePath: 'F:/dirty', agent: null, memoryBytes: 0, cpuPct: 0, pinned: false, shields: [{ kind: 'unsaved_assets', label: '未保存资产', detail: '未提交改动' }], canReclaim: false, canHibernatePid: false, attributionAmbiguous: false, canOpenWindow: true, openLabel: '跳转工作区', actionLabel: '查看工作树/差异', reason: '只读', updatedAt: null }
+    ],
+    history: [],
+    pinnedIds: [],
+    revision: 1
+  }
+  api.setActiveTab('memory')
+  const memView = rootDoc.querySelector('[data-memory-view="1"]')!
+  assert.match(memView.innerHTML, /data-memory-breakdown="1"/)
+  assert.match(memView.innerHTML, /#8b5cf6/)
+  assert.match(memView.innerHTML, /#38bdf8/)
+  assert.match(memView.innerHTML, /#10b981/)
+  assert.match(memView.innerHTML, /#f59e0b/)
+  for (const cat of ['all', 'chat', 'worker', 'terminal', 'browser_tab', 'worktree_holdout']) {
+    assert.ok(memView.innerHTML.includes(`data-memory-category="${cat}"`), `Missing category ${cat}`)
+  }
+  assert.match(memView.innerHTML, /共享渲染进程/)
+  // Default memory_desc order: huge-chat (1200MB) before worker (350MB) before terminal (220MB)
+  assert.ok(memView.innerHTML.indexOf('data-memory-item-id="agent:huge-chat"') < memView.innerHTML.indexOf('data-memory-item-id="worker:w1"'))
+  assert.ok(memView.innerHTML.indexOf('data-memory-item-id="worker:w1"') < memView.innerHTML.indexOf('data-memory-item-id="terminal:small-fast"'))
+
+  // Switch sort to cpu_desc -> terminal (18.5% CPU) moves to first
+  api.state.memorySort = 'cpu_desc'
+  api.renderMemoryTab()
+  assert.ok(memView.innerHTML.indexOf('data-memory-item-id="terminal:small-fast"') < memView.innerHTML.indexOf('data-memory-item-id="agent:huge-chat"'))
+
+  // Switch sort to reclaim_first -> T0 worker before T1 chat before PROTECTED terminal
+  api.state.memorySort = 'reclaim_first'
+  api.renderMemoryTab()
+  assert.ok(memView.innerHTML.indexOf('data-memory-item-id="worker:w1"') < memView.innerHTML.indexOf('data-memory-item-id="agent:huge-chat"'))
+  assert.ok(memView.innerHTML.indexOf('data-memory-item-id="agent:huge-chat"') < memView.innerHTML.indexOf('data-memory-item-id="terminal:small-fast"'))
+
+  // Category filter: browser_tab -> only Docs Page
+  api.state.memoryCategory = 'browser_tab'
+  api.renderMemoryTab()
+  assert.equal(memView.innerHTML.includes('data-memory-item-id="tab:normal-web"'), true)
+  assert.equal(memView.innerHTML.includes('data-memory-item-id="agent:huge-chat"'), false)
+
+  // Click [data-memory-open] -> dispatches memory.openItem
+  const openBtn = makeNode('button')
+  openBtn.dataset.memoryOpen = 'tab:normal-web'
+  openBtn.dataset.openMode = 'default'
+  memView.dispatch('click', { target: openBtn })
+  await delay(10)
+  assert.deepEqual(rpcCalls.filter(c => c.name === 'memory.openItem'), [
+    { name: 'memory.openItem', input: { id: 'tab:normal-web', mode: 'default' } }
+  ])
 })

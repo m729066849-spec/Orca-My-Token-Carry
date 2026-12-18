@@ -113,9 +113,34 @@ let memoryItems = [
     canReclaim: true,
     canHibernatePid: false,
     attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转工作区',
     actionLabel: '关闭死终端页签',
     reason: '终端已退出，无同页签存活窗格',
     updatedAt: Date.now() - 420_000
+  },
+  {
+    id: 'terminal:live-vite-5175',
+    kind: 'terminal',
+    tier: 'PROTECTED',
+    baseTier: 'PROTECTED',
+    title: 'vite dev --port 5175',
+    subtitle: 'F:/projects/web-console',
+    worktreeId: 'wt-vite-5175',
+    worktreePath: 'F:/projects/web-console',
+    agent: null,
+    memoryBytes: 268 * MB,
+    cpuPct: 2.8,
+    pinned: false,
+    shields: [{ kind: 'active_port_or_cpu', label: '端口或 CPU 活跃', detail: '存在活跃端口或高 CPU 占用' }],
+    canReclaim: false,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转终端',
+    actionLabel: '运行中',
+    reason: '终端仍处于存活态',
+    updatedAt: Date.now() - 15_000
   },
   {
     id: 'tab:page-old-preview',
@@ -134,9 +159,34 @@ let memoryItems = [
     canReclaim: true,
     canHibernatePid: false,
     attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转页签',
     actionLabel: '关闭旧预览',
     reason: '旧 chat-scratch 预览页（非最新 generation，批注为空）',
     updatedAt: Date.now() - 900_000
+  },
+  {
+    id: 'tab:page-normal-docs',
+    kind: 'browser_tab',
+    tier: 'PROTECTED',
+    baseTier: 'PROTECTED',
+    title: 'Orca Console · 本地调试页',
+    subtitle: 'http://localhost:5175/console',
+    worktreeId: 'wt-vite-5175',
+    worktreePath: 'F:/projects/web-console',
+    agent: null,
+    memoryBytes: 0,
+    cpuPct: 0,
+    pinned: false,
+    shields: [],
+    canReclaim: false,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转页签',
+    actionLabel: '受保护',
+    reason: '普通打开网页页签',
+    updatedAt: Date.now() - 120_000
   },
   {
     id: 'worker:ctx_settled_worker_1',
@@ -155,9 +205,34 @@ let memoryItems = [
     canReclaim: true,
     canHibernatePid: false,
     attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转工作区',
     actionLabel: '释放 Worker',
     reason: '已结算 Worker 待释放终端资源',
     updatedAt: Date.now() - 600_000
+  },
+  {
+    id: 'worker:ctx_live_worker_2',
+    kind: 'worker',
+    tier: 'PROTECTED',
+    baseTier: 'PROTECTED',
+    title: '运行中 Worker · 静态检查守护',
+    subtitle: 'antigravity · live',
+    worktreeId: 'wt-active-work',
+    worktreePath: 'F:/orca-dispatch-plugin',
+    agent: 'antigravity',
+    memoryBytes: 540 * MB,
+    cpuPct: 4.1,
+    pinned: false,
+    shields: [{ kind: 'active_work', label: '活动工作', detail: 'Worker 仍在运行' }],
+    canReclaim: false,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转终端',
+    actionLabel: '运行中',
+    reason: 'Worker 仍在线',
+    updatedAt: Date.now() - 25_000
   },
   {
     id: 'look_around:la-run-1',
@@ -176,6 +251,8 @@ let memoryItems = [
     canReclaim: true,
     canHibernatePid: true,
     attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转会话',
     actionLabel: '清理巡检残影',
     reason: '已完结单次只读巡检进程',
     updatedAt: Date.now() - 1_200_000
@@ -197,6 +274,8 @@ let memoryItems = [
     canReclaim: true,
     canHibernatePid: true,
     attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转会话',
     actionLabel: '安全休眠',
     reason: '已完结支线会话，休眠仅回收进程并保留全部记录',
     updatedAt: Date.now() - 1_800_000
@@ -218,6 +297,8 @@ let memoryItems = [
     canReclaim: false,
     canHibernatePid: false,
     attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转会话',
     actionLabel: '受保护',
     reason: 'Bot 主 Home 会话',
     updatedAt: Date.now() - 300_000
@@ -239,6 +320,8 @@ let memoryItems = [
     canReclaim: false,
     canHibernatePid: false,
     attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转会话',
     actionLabel: '受保护',
     reason: '所属工作区监听本地端口 :5175',
     updatedAt: Date.now() - 240_000
@@ -253,13 +336,15 @@ let memoryItems = [
     worktreeId: 'wt-active-work',
     worktreePath: 'F:/orca-dispatch-plugin',
     agent: 'codex',
-    memoryBytes: 920 * MB,
+    memoryBytes: 1.24 * GB,
     cpuPct: 12.6,
     pinned: false,
     shields: [{ kind: 'active_work', label: '活动工作', detail: '会话处于 working 状态且关联开放 Bot Item' }],
     canReclaim: false,
     canHibernatePid: false,
     attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转会话',
     actionLabel: '受保护',
     reason: '会话处于 working 状态',
     updatedAt: Date.now() - 10_000
@@ -281,6 +366,8 @@ let memoryItems = [
     canReclaim: false,
     canHibernatePid: false,
     attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转会话',
     actionLabel: '受保护',
     reason: '绑定启用中的定时任务',
     updatedAt: Date.now() - 600_000
@@ -302,6 +389,8 @@ let memoryItems = [
     canReclaim: false,
     canHibernatePid: false,
     attributionAmbiguous: true,
+    canOpenWindow: true,
+    openLabel: '跳转会话',
     actionLabel: '归因不明',
     reason: 'Codex 进程归因未满足四项安全条件',
     updatedAt: Date.now() - 950_000
@@ -323,6 +412,8 @@ let memoryItems = [
     canReclaim: false,
     canHibernatePid: false,
     attributionAmbiguous: false,
+    canOpenWindow: true,
+    openLabel: '跳转工作区',
     actionLabel: '查看工作树/差异',
     reason: '仅支持只读体检与跳转工作区或打开未提交 Diff，严禁删除工作树',
     updatedAt: null
@@ -363,13 +454,17 @@ function projectMemoryItem(raw) {
 
 function buildMemorySummary(items) {
   const hostTotalBytes = 32 * GB
-  const orcaAppBytes = 9.4 * GB
-  const orcaAgentBytes = items.reduce((sum, item) => sum + (item.memoryBytes || 0), 0) + 2.3 * GB
+  const orcaAppMainBytes = 1.15 * GB
+  const orcaAppRendererBytes = 5.65 * GB
+  const orcaAppOtherBytes = 1.2 * GB
+  const orcaAppBytes = orcaAppMainBytes + orcaAppRendererBytes + orcaAppOtherBytes
+  const orcaTerminalBytes = items.filter(i => i.kind === 'terminal').reduce((s, i) => s + (i.memoryBytes || 0), 0)
+  const orcaAgentBytes = items.filter(i => i.kind !== 'terminal' && i.kind !== 'browser_tab').reduce((sum, item) => sum + (item.memoryBytes || 0), 0) + 2.3 * GB
   const orcaTotalBytes = orcaAppBytes + orcaAgentBytes
   const hostUsedBytes = Math.min(hostTotalBytes, 14.2 * GB + orcaAgentBytes)
   const hostUsagePct = Number(((hostUsedBytes / hostTotalBytes) * 100).toFixed(1))
-  const t0 = items.filter(i => i.tier === 'T0')
-  const t1 = items.filter(i => i.tier === 'T1')
+  const t0 = items.filter(i => i.tier === 'T0' && i.canReclaim)
+  const t1 = items.filter(i => i.tier === 'T1' && i.canReclaim)
   const t2 = items.filter(i => i.tier === 'T2')
   return {
     hostTotalBytes,
@@ -377,6 +472,10 @@ function buildMemorySummary(items) {
     hostUsagePct,
     orcaTotalBytes,
     orcaAppBytes,
+    orcaAppMainBytes,
+    orcaAppRendererBytes,
+    orcaAppOtherBytes,
+    orcaTerminalBytes,
     orcaAgentBytes,
     reclaimableBytes: items.filter(i => i.canReclaim).reduce((s, i) => s + i.memoryBytes, 0),
     t0Count: t0.length,
@@ -394,7 +493,11 @@ function buildMemorySummary(items) {
 }
 
 function buildMemoryState() {
-  const items = memoryItems.map(projectMemoryItem)
+  const items = memoryItems.map(projectMemoryItem).sort((a, b) =>
+    (b.memoryBytes - a.memoryBytes) ||
+    (b.cpuPct - a.cpuPct) ||
+    ((b.canReclaim ? 1 : 0) - (a.canReclaim ? 1 : 0))
+  )
   return {
     summary: buildMemorySummary(items),
     items,
@@ -688,6 +791,20 @@ function request(name, input) {
       ok: true,
       opened: true,
       detail: mode === 'diff' ? `已打开未提交改动 Diff (${target.worktreePath})` : `已跳转打开工作区 (${target.title})`
+    }
+  }
+  if (name === 'memory.openItem') {
+    const id = String(input?.id || '').trim()
+    const mode = input?.mode === 'diff' ? 'diff' : 'default'
+    const target = buildMemoryState().items.find(i => i.id === id)
+    if (!target) return { ok: false, opened: false, detail: '未找到目标内存对象' }
+    if (target.kind === 'worktree_holdout' && mode === 'diff') {
+      return { ok: true, opened: true, detail: `已打开未提交改动 Diff (${target.worktreePath})` }
+    }
+    return {
+      ok: true,
+      opened: true,
+      detail: `已${target.openLabel || '跳转窗口'} (${target.title})`
     }
   }
   if (name === 'settings.get') return { globalSettings, globalSettingsRevision }

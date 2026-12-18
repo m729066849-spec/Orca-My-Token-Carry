@@ -111,6 +111,10 @@ export type MemoryCollectorSnapshot = {
 export type MemoryExecutionAdapter = {
   execute?: (item: MemoryCandidateItem, signal?: AbortSignal) => Promise<{ ok: boolean; freedBytes?: number; detail: string }>
   openHoldout?: (item: MemoryCandidateItem, mode: 'workspace' | 'diff', signal?: AbortSignal) => Promise<MemoryOpenHoldoutResult>
+  openItem?: (item: MemoryCandidateItem, mode: 'default' | 'diff', signal?: AbortSignal) => Promise<MemoryOpenHoldoutResult>
+  switchTab?: (browserPageId: string, signal?: AbortSignal) => Promise<{ ok: boolean; detail?: string }>
+  switchTerminal?: (handle: string, signal?: AbortSignal) => Promise<{ ok: boolean; detail?: string }>
+  activateWorktree?: (selector: string, signal?: AbortSignal) => Promise<{ ok: boolean; detail?: string }>
   terminateProcessTree?: (pids: number[], signal?: AbortSignal) => Promise<{ ok: boolean; freedBytes?: number; detail: string }>
   killPid?: (pid: number, signal?: AbortSignal) => Promise<{ ok: boolean; detail?: string }>
 }
@@ -137,6 +141,9 @@ export type MemoryManagerDeps = {
   hostContext?: () => { activeWorktreeId?: string | null; activeWorkspaceId?: string | null }
   openWorkspace?: (workspaceId: string) => Promise<{ opened: boolean }>
   openChangedDiff?: (worktreePath: string) => Promise<{ ok: boolean; detail: string }>
+  switchTab?: (browserPageId: string, signal?: AbortSignal) => Promise<{ ok: boolean; detail?: string }>
+  switchTerminal?: (handle: string, signal?: AbortSignal) => Promise<{ ok: boolean; detail?: string }>
+  activateWorktree?: (selector: string, signal?: AbortSignal) => Promise<{ ok: boolean; detail?: string }>
 }
 
 export type MemoryManager = {
@@ -147,6 +154,7 @@ export type MemoryManager = {
   reclaimSmart(options?: { includeT1?: boolean; trigger?: 'manual_smart' | 'auto_t0' | 'auto_t1_pressure'; signal?: AbortSignal }): Promise<MemoryReclaimResult>
   setPin(id: string, pinned: boolean): MemoryGovernanceState
   openHoldout(id: string, mode: 'workspace' | 'diff', optionsOrSignal?: AbortSignal | { signal?: AbortSignal }): Promise<MemoryOpenHoldoutResult>
+  openItem(id: string, mode?: 'default' | 'diff', optionsOrSignal?: AbortSignal | { signal?: AbortSignal }): Promise<MemoryOpenHoldoutResult>
   quickCheck(): { hostTotalBytes: number; hostUsedBytes: number; hostUsagePct: number; pressureActive: boolean }
   hydrate(raw: unknown): void
   snapshotStorage(): MemoryGovernanceStorage
@@ -157,9 +165,11 @@ type RecordValue = Record<string, unknown>
 type TriggerKind = MemoryReclaimHistoryEntry['trigger']
 type ItemExecMeta = {
   handle?: string
+  verdict?: string
   closeWholeTab?: boolean
   browserPageId?: string
   dispatchId?: string
+  terminalHandle?: string
   sessionId?: string
   rootPid?: number | null
   rootName?: string
@@ -194,6 +204,50 @@ function normalizePathSlashes(value: string): string {
   return value.replace(/\\/g, '/').toLowerCase()
 }
 
+export function normKey(v?: string | null): string {
+  return v ? v.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : ''
+}
+
+function worktreeLookupKeys(...values: (string | null | undefined)[]): string[] {
+  const keys = new Set<string>()
+  for (const raw of values) {
+    const normalized = normKey(raw)
+    if (!normalized) continue
+    keys.add(normalized)
+    const sepIdx = normalized.indexOf('::')
+    if (sepIdx >= 0) {
+      const suffix = normKey(normalized.slice(sepIdx + 2))
+      if (suffix) keys.add(suffix)
+    }
+  }
+  return [...keys]
+}
+
+function addWorktreeKeys(set: Set<string>, ...values: (string | null | undefined)[]): void {
+  for (const key of worktreeLookupKeys(...values)) set.add(key)
+}
+
+function hasAnyWorktreeKey(set: ReadonlySet<string>, ...values: (string | null | undefined)[]): boolean {
+  for (const key of worktreeLookupKeys(...values)) {
+    if (set.has(key)) return true
+  }
+  return false
+}
+
+function setWorktreeMap<T>(map: Map<string, T>, value: T, ...keys: (string | null | undefined)[]): void {
+  for (const key of worktreeLookupKeys(...keys)) {
+    if (!map.has(key)) map.set(key, value)
+  }
+}
+
+function getWorktreeMap<T>(map: ReadonlyMap<string, T>, ...keys: (string | null | undefined)[]): T | undefined {
+  for (const key of worktreeLookupKeys(...keys)) {
+    const hit = map.get(key)
+    if (hit !== undefined) return hit
+  }
+  return undefined
+}
+
 function normalizeAgentKind(value: unknown): AgentKind | null {
   const clean = text(value).toLowerCase()
   if (clean === 'claude' || clean === 'claude-code') return 'claude'
@@ -213,16 +267,21 @@ function parseEpochMs(value: unknown): number | null {
 
 function resultPayload(value: unknown): RecordValue {
   const root = record(value)
-  if ('result' in root) return record(root.result)
+  if ('result' in root && root.result && typeof root.result === 'object' && !Array.isArray(root.result)) {
+    return root.result as RecordValue
+  }
   return root
 }
 
 function rows(value: unknown, ...keys: string[]): unknown[] {
   if (Array.isArray(value)) return value
+  const root = record(value)
   const payload = resultPayload(value)
-  for (const key of keys) {
-    if (Array.isArray(payload[key])) return payload[key] as unknown[]
-    if (Array.isArray(record(payload[key]).items)) return record(payload[key]).items as unknown[]
+  for (const source of payload === root ? [payload] : [payload, root]) {
+    for (const key of keys) {
+      if (Array.isArray(source[key])) return source[key] as unknown[]
+      if (Array.isArray(record(source[key]).items)) return record(source[key]).items as unknown[]
+    }
   }
   return []
 }
@@ -343,19 +402,11 @@ export function normalizeCodexSessionRecords(raw: unknown[]): CodexSessionRecord
   return out
 }
 
-export function attributeAgentProcessTree(
+function findAgentRootProcesses(
   processes: ProcessSnapshotRow[],
-  sessionId: string,
-  agent: AgentKind | null,
-  processStartTimeMs?: number,
-  codexRecords?: unknown[]
-): MemoryProcessAttribution {
-  const cleanSessionId = sessionId.trim()
-  if (!cleanSessionId) {
-    return { rootPid: null, descendantPids: [], canHibernatePid: false, attributionAmbiguous: true, detail: '缺少会话标识' }
-  }
-  const byPid = new Map(processes.map(row => [row.processId, row]))
-  const roots = processes.filter(row => {
+  byPid = new Map(processes.map(row => [row.processId, row]))
+): ProcessSnapshotRow[] {
+  return processes.filter(row => {
     const name = row.name.toLowerCase()
     if (!AGENT_PROCESS_NAMES.has(name)) return false
     const visited = new Set<number>([row.processId])
@@ -369,6 +420,57 @@ export function attributeAgentProcessTree(
     }
     return true
   })
+}
+
+function hasLiveUnattributableAgentProcess(
+  byPid: ReadonlyMap<number, ProcessSnapshotRow>,
+  agentRoots: readonly ProcessSnapshotRow[],
+  sessionId: string,
+  agent: AgentKind | null,
+  codexRecords: readonly CodexSessionRecord[]
+): boolean {
+  const cleanSessionId = sessionId.trim()
+  if (!cleanSessionId) return false
+  const sidLower = cleanSessionId.toLowerCase()
+  const isCodexTarget = agent === 'codex' ||
+    (agent === null && codexRecords.some(item => item.sessionId.toLowerCase() === sidLower))
+  if (isCodexTarget) {
+    const liveMatches = codexRecords.filter(
+      item => !item.rootExited && item.pid !== null && item.pid > 4 && item.processStartTimeMs !== null && item.sessionId.toLowerCase() === sidLower
+    )
+    return liveMatches.some(item => {
+      const proc = byPid.get(item.pid!)
+      return Boolean(
+        proc &&
+        proc.name.toLowerCase() === 'codex.exe' &&
+        Math.abs(proc.creationTimeMs - item.processStartTimeMs!) <= CODEX_START_TIME_TOLERANCE_MS
+      )
+    })
+  }
+  const expectedHash = idHash(cleanSessionId)
+  const expectedExe = agent === 'antigravity' ? 'agy.exe' : agent === 'claude' ? 'claude.exe' : null
+  return agentRoots.some(row => {
+    const name = row.name.toLowerCase()
+    if (name !== 'agy.exe' && name !== 'claude.exe') return false
+    if (expectedExe && name !== expectedExe) return false
+    const cmd = normalizePathSlashes(row.commandLine)
+    return cmd.includes(`chat-scratch/${expectedHash}`) || cmd.includes(`agy-sessions/${expectedHash}`)
+  })
+}
+
+export function attributeAgentProcessTree(
+  processes: ProcessSnapshotRow[],
+  sessionId: string,
+  agent: AgentKind | null,
+  processStartTimeMs?: number,
+  codexRecords?: unknown[]
+): MemoryProcessAttribution {
+  const cleanSessionId = sessionId.trim()
+  if (!cleanSessionId) {
+    return { rootPid: null, descendantPids: [], canHibernatePid: false, attributionAmbiguous: true, detail: '缺少会话标识' }
+  }
+  const byPid = new Map(processes.map(row => [row.processId, row]))
+  const roots = findAgentRootProcesses(processes, byPid)
 
   const normalizedCodex = normalizeCodexSessionRecords(codexRecords ?? [])
   const isCodexTarget = agent === 'codex' ||
@@ -442,6 +544,27 @@ function readHostMemorySample(injected?: () => HostMemorySample): { hostTotalByt
   return { hostTotalBytes, hostUsedBytes, hostUsagePct }
 }
 
+function readMemValue(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, value)
+  const obj = record(value)
+  return Math.max(0, num(obj.memory ?? obj.memoryBytes ?? obj.workingSetBytes))
+}
+
+function subtreeMemoryBytes(
+  processes: ProcessSnapshotRow[],
+  processByPid: ReadonlyMap<number, ProcessSnapshotRow>,
+  rootPid: number | null
+): number {
+  if (rootPid === null || rootPid <= 4) return 0
+  const root = processByPid.get(rootPid)
+  if (!root) return 0
+  let total = Math.max(0, num(root.memoryBytes))
+  for (const pid of pathDescendants(processes, rootPid)) {
+    total += Math.max(0, num(processByPid.get(pid)?.memoryBytes))
+  }
+  return total
+}
+
 function defaultSummary(settings: GlobalSettings, hostSample?: () => HostMemorySample): MemorySummary {
   const { hostTotalBytes, hostUsedBytes, hostUsagePct } = readHostMemorySample(hostSample)
   return {
@@ -450,6 +573,10 @@ function defaultSummary(settings: GlobalSettings, hostSample?: () => HostMemoryS
     hostUsagePct,
     orcaTotalBytes: 0,
     orcaAppBytes: 0,
+    orcaAppMainBytes: 0,
+    orcaAppRendererBytes: 0,
+    orcaAppOtherBytes: 0,
+    orcaTerminalBytes: 0,
     orcaAgentBytes: 0,
     reclaimableBytes: 0,
     t0Count: 0,
@@ -514,6 +641,7 @@ function makeItem(
         : canReclaim
           ? '释放'
           : '受保护'
+  const canOpenWindow = input.canOpenWindow === true
   return {
     id: input.id,
     kind: input.kind,
@@ -530,6 +658,8 @@ function makeItem(
     canReclaim,
     canHibernatePid: input.canHibernatePid === true && !blocked,
     attributionAmbiguous: input.attributionAmbiguous === true,
+    canOpenWindow,
+    openLabel: canOpenWindow ? (input.openLabel ?? '跳转窗口') : '',
     actionLabel: input.actionLabel ?? defaultActionLabel,
     reason: input.reason ?? (canReclaim ? '无免疫条件' : allShields.map(item => item.detail).join('；')),
     updatedAt: input.updatedAt ?? null
@@ -773,6 +903,8 @@ function buildItems(
   const pinnedIds = new Set(storage.pinnedIds)
   const execMeta = new Map<string, ItemExecMeta>()
   const processRows = snapshot.processes ?? []
+  const processByPid = new Map(processRows.map(row => [row.processId, row]))
+  const agentRoots = findAgentRootProcesses(processRows, processByPid)
   const selfChain = collectAncestorPids(processRows, processId)
   const activeWorktreeId = text(snapshot.activeWorktreeId ?? hostContextFallback?.activeWorktreeId) || null
   const activeWorkspaceId = text(snapshot.activeWorkspaceId ?? hostContextFallback?.activeWorkspaceId) || null
@@ -780,25 +912,31 @@ function buildItems(
   const diagnostics = resultPayload(snapshot.diagnostics)
   const diagWorktrees = new Map<string, RecordValue>()
   const diagChatsBySession = new Map<string, { worktreeId: string | null; worktreePath: string | null; repoName: string; agent: AgentKind | null; name: string; cpu: number; memory: number }>()
-  const diagSessionByPane = new Map<string, { pid: number | null; cpu: number; memory: number; sessionId: string }>()
-  const diagSessionById = new Map<string, { pid: number | null; cpu: number; memory: number }>()
+  type DiagSessionInfo = { pid: number | null; cpu: number; memory: number; privateMemory: number; sessionId: string; handle: string }
+  const diagSessionByPane = new Map<string, DiagSessionInfo>()
+  const diagSessionById = new Map<string, DiagSessionInfo>()
+  const diagSessionByHandle = new Map<string, DiagSessionInfo>()
 
   for (const value of rows(snapshot.diagnostics, 'worktrees', 'items')) {
     const wt = record(value)
     const wtId = text(wt.worktreeId || wt.workspaceId || wt.id)
+    const wtPath = text(wt.path || wt.worktreePath)
     const repoName = text(wt.repoName)
-    if (wtId) diagWorktrees.set(wtId, wt)
+    if (wtId || wtPath) setWorktreeMap(diagWorktrees, wt, wtId, wtPath)
     for (const rawSess of array(wt.sessions)) {
       const s = record(rawSess)
-      const info = {
+      const info: DiagSessionInfo = {
         pid: optNum(s.pid),
         cpu: num(s.cpu ?? s.cpuPct),
         memory: num(s.memory ?? s.memoryBytes),
-        sessionId: text(s.sessionId)
+        privateMemory: num(s.privateMemory ?? s.privateBytes),
+        sessionId: text(s.sessionId),
+        handle: text(s.handle || s.terminalHandle)
       }
       const paneKey = text(s.paneKey)
-      if (paneKey) diagSessionByPane.set(paneKey, info)
-      if (info.sessionId) diagSessionById.set(info.sessionId, info)
+      if (paneKey) diagSessionByPane.set(normKey(paneKey), info)
+      if (info.sessionId) diagSessionById.set(info.sessionId.toLowerCase(), info)
+      if (info.handle) diagSessionByHandle.set(normKey(info.handle), info)
     }
     for (const rawChat of array(wt.chats)) {
       const c = record(rawChat)
@@ -806,7 +944,7 @@ function buildItems(
       if (!sid) continue
       diagChatsBySession.set(sid.toLowerCase(), {
         worktreeId: wtId || null,
-        worktreePath: text(wt.path || wt.worktreePath) || null,
+        worktreePath: wtPath || null,
         repoName,
         agent: normalizeAgentKind(c.agent),
         name: text(c.name || c.title),
@@ -816,27 +954,70 @@ function buildItems(
     }
   }
 
+  const addResolvedWorktreeKeys = (target: Set<string>, ...values: (string | null | undefined)[]): void => {
+    addWorktreeKeys(target, ...values)
+    const diag = getWorktreeMap(diagWorktrees, ...values)
+    if (diag) {
+      addWorktreeKeys(
+        target,
+        text(diag.worktreeId || diag.workspaceId || diag.id),
+        text(diag.path || diag.worktreePath)
+      )
+    }
+  }
+
+  const activeFocusKeys = new Set<string>()
+  addResolvedWorktreeKeys(activeFocusKeys, activeWorktreeId, activeWorkspaceId)
+
   // Ports: separate real workspace/external listening ports from internal loopback ACP ports of agent binaries.
   const portWorktrees = new Set<string>()
+  const portTerminalHandles = new Set<string>()
+  const portSessionIds = new Set<string>()
   const rawPortPids = new Set<number>()
   for (const value of rows(snapshot.ports, 'ports', 'items')) {
     const p = record(value)
-    const pid = optNum(p.pid)
+    const pid = optNum(p.pid) ?? optNum(p.listeningPid)
     const kind = text(p.kind).toLowerCase()
     const bindHost = text(p.bindHost).toLowerCase()
     const portNum = num(p.port)
     const procName = text(p.processName).toLowerCase()
     const owner = record(p.owner)
-    const ownerWorktreeId = text(owner.worktreeId || p.worktreeId)
-    if (ownerWorktreeId && kind === 'workspace') portWorktrees.add(ownerWorktreeId)
+    const portWt = record(p.worktree)
+    const portWtValues = [
+      text(owner.worktreeId),
+      text(owner.workspaceId),
+      text(owner.worktreePath),
+      text(owner.path),
+      text(owner.cwd),
+      text(owner.projectPath),
+      text(portWt.worktreeId),
+      text(portWt.id),
+      text(portWt.path),
+      text(portWt.worktreePath),
+      text(p.worktreeId),
+      text(p.workspaceId),
+      text(p.worktreePath),
+      text(p.path),
+      text(p.cwd),
+      text(p.workspacePath),
+      text(p.projectPath)
+    ]
     const isInternalAgentLoopback =
       kind === 'external' &&
       AGENT_PROCESS_NAMES.has(procName) &&
       (bindHost === '127.0.0.1' || bindHost === '::1') &&
       portNum >= 49152
-    if (pid !== null && pid > 4 && !isInternalAgentLoopback) {
-      rawPortPids.add(pid)
-      if (ownerWorktreeId) portWorktrees.add(ownerWorktreeId)
+    if (!isInternalAgentLoopback) {
+      if (kind === 'workspace' || (pid !== null && pid > 4) || (!kind && portWtValues.some(Boolean))) {
+        addResolvedWorktreeKeys(portWorktrees, ...portWtValues)
+        const termHandle = normKey(text(owner.terminalHandle || owner.handle || owner.terminal || p.terminalHandle || p.terminal))
+        if (termHandle) portTerminalHandles.add(termHandle)
+        const ownerSid = text(owner.orcaSessionId || owner.sessionId || p.orcaSessionId || p.sessionId).toLowerCase()
+        if (ownerSid) portSessionIds.add(ownerSid)
+      }
+      if (pid !== null && pid > 4) {
+        rawPortPids.add(pid)
+      }
     }
   }
   const listeningProtectedPids = new Set<number>()
@@ -883,21 +1064,31 @@ function buildItems(
   // Open Bot Items -> active_work protection.
   const itemProtectedSessions = new Set<string>()
   const itemProtectedDispatches = new Set<string>()
+  const itemProtectedWorktrees = new Set<string>()
   for (const value of rows(snapshot.botItems, 'items')) {
     const item = record(value)
     const status = text(item.status).toLowerCase()
     if (status === 'done' || status === 'canceled') continue
     const chatId = text(item.chat_id || item.chatId)
     if (chatId) itemProtectedSessions.add(chatId.toLowerCase())
+    addResolvedWorktreeKeys(
+      itemProtectedWorktrees,
+      text(item.worktreeId || item.worktree_id || item.workspaceId || item.workspace_id),
+      text(item.worktreePath || item.worktree_path)
+    )
     const linkKind = text(item.link_kind || item.linkKind).toLowerCase()
     const linkRef = text(item.link_ref || item.linkRef)
     if (linkKind === 'dispatch' && linkRef) {
       itemProtectedDispatches.add(linkRef.replace(/^dispatch:/i, '').toLowerCase())
+    } else if ((linkKind === 'worktree' || linkKind === 'workspace') && linkRef) {
+      addResolvedWorktreeKeys(itemProtectedWorktrees, linkRef.replace(/^(?:worktree|workspace):/i, ''))
     }
     for (const rawLink of array(item.links)) {
       const linkStr = typeof rawLink === 'string' ? rawLink : text(record(rawLink).ref)
       if (/^dispatch:/i.test(linkStr)) {
         itemProtectedDispatches.add(linkStr.replace(/^dispatch:/i, '').toLowerCase())
+      } else if (/^(?:worktree|workspace):/i.test(linkStr)) {
+        addResolvedWorktreeKeys(itemProtectedWorktrees, linkStr.replace(/^(?:worktree|workspace):/i, ''))
       }
     }
   }
@@ -917,7 +1108,7 @@ function buildItems(
       if (dispatchId) liveWorkerDispatches.add(dispatchId.toLowerCase())
       const term = text(w.terminal)
       if (term) {
-        liveWorkerTerminals.add(term)
+        liveWorkerTerminals.add(normKey(term))
         if (term.startsWith('structworker_')) {
           liveWorkerSessions.add(term.slice('structworker_'.length).toLowerCase())
         }
@@ -933,7 +1124,8 @@ function buildItems(
   for (const value of rows(snapshot.automations, 'automations', 'items')) {
     const auto = record(value)
     if (auto.enabled !== true) continue
-    const wsId = text(auto.workspaceId)
+    const wsId = text(auto.workspaceId || auto.worktreeId)
+    const wsPath = text(auto.worktreePath || auto.workspacePath || auto.path)
     const bot = record(auto.bot)
     const botChat = record(bot.chat)
     const botChatSessionId = text(botChat.sessionId)
@@ -942,33 +1134,47 @@ function buildItems(
     } else if (text(bot.botId)) {
       const botId = text(bot.botId)
       for (const homeId of botHomeByBotId.get(botId) ?? []) scheduledSessions.add(homeId)
-      if (wsId) {
+      if (wsId || wsPath) {
         // Also protect folder-workspace Home chat if botChats was not present in a minimal fixture.
+        const wsKeys = new Set<string>()
+        addResolvedWorktreeKeys(wsKeys, wsId, wsPath)
         for (const [sid, info] of diagChatsBySession) {
-          if (info.worktreeId === wsId && info.name === 'Home') scheduledSessions.add(sid)
+          if (info.name === 'Home' && hasAnyWorktreeKey(wsKeys, info.worktreeId, info.worktreePath)) {
+            scheduledSessions.add(sid)
+          }
         }
       }
-    } else if (wsId) {
-      scheduledWorkspaces.add(wsId)
+    } else if (wsId || wsPath) {
+      addResolvedWorktreeKeys(scheduledWorkspaces, wsId, wsPath)
     }
   }
 
   // Uncommitted changes -> unsaved_assets protection + T2 worktree_holdout.
-  const holdoutWorktrees = new Map<string, { worktreePath: string | null; title: string; subtitle: string; ignoredCount: number }>()
+  const holdoutWorktrees = new Map<string, { worktreeId: string; worktreePath: string | null; title: string; subtitle: string; ignoredCount: number }>()
+  const holdoutWorktreeKeys = new Set<string>()
   for (const value of rows(snapshot.cleanup, 'rows', 'worktrees', 'items')) {
     const row = record(value)
     const wtId = text(row.worktreeId || row.workspaceId || row.id)
+    const rawPath = text(row.path || row.worktreePath)
     const evalObj = record(row.evaluation)
     const cause = text(evalObj.cause || row.status || row.kind).toLowerCase()
-    if (!wtId || cause !== 'uncommitted-changes') continue
+    if ((!wtId && !rawPath) || cause !== 'uncommitted-changes') continue
     const ignored = record(row.ignoredFiles)
-    const wtDiag = diagWorktrees.get(wtId)
-    holdoutWorktrees.set(wtId, {
-      worktreePath: text(row.path || wtDiag?.path) || null,
-      title: text(row.displayName || row.repoName || wtDiag?.worktreeName) || wtId,
-      subtitle: text(row.branch || row.path) || wtId,
-      ignoredCount: num(ignored.count)
-    })
+    const wtDiag = getWorktreeMap(diagWorktrees, wtId, rawPath)
+    const resolvedWtId = wtId || text(wtDiag?.worktreeId || wtDiag?.workspaceId || wtDiag?.id) || rawPath
+    const resolvedPath = rawPath || text(wtDiag?.path || wtDiag?.worktreePath) || null
+    const dedupeKey = normKey(resolvedWtId) || normKey(resolvedPath)
+    if (!dedupeKey) continue
+    addResolvedWorktreeKeys(holdoutWorktreeKeys, resolvedWtId, resolvedPath)
+    if (!holdoutWorktrees.has(dedupeKey)) {
+      holdoutWorktrees.set(dedupeKey, {
+        worktreeId: resolvedWtId,
+        worktreePath: resolvedPath,
+        title: text(row.displayName || row.repoName || wtDiag?.worktreeName) || resolvedWtId,
+        subtitle: text(row.branch || resolvedPath) || resolvedWtId,
+        ignoredCount: num(ignored.count)
+      })
+    }
   }
 
   // Look-around ended runs.
@@ -991,38 +1197,74 @@ function buildItems(
   // 1. Terminals (T0 / PROTECTED)
   const terminalList = rows(snapshot.terminals, 'terminals', 'items')
   const livingTabs = new Set<string>()
+  const livingTerminalHandles = new Set<string>()
   for (const value of terminalList) {
     const t = record(value)
-    if (text(t.verdict).toLowerCase() !== 'exited' && text(t.tabId)) {
-      livingTabs.add(text(t.tabId))
+    const verdict = text(t.verdict).toLowerCase()
+    if (verdict !== 'exited') {
+      if (text(t.tabId)) livingTabs.add(text(t.tabId))
+      const h = text(t.handle || t.id)
+      if (h) livingTerminalHandles.add(normKey(h))
     }
   }
   for (const value of terminalList) {
     const t = record(value)
     const handle = text(t.handle || t.id)
     if (!handle) continue
-    const worktreeId = text(t.worktreeId) || null
-    const worktreePath = text(t.worktreePath) || null
+    const handleKey = normKey(handle)
+    const worktreeId = text(t.worktreeId || t.workspaceId) || null
+    const rawWorktreePath = text(t.worktreePath || t.path || t.cwd) || null
+    const diagWt = getWorktreeMap(diagWorktrees, worktreeId, rawWorktreePath)
+    const worktreePath = rawWorktreePath || text(diagWt?.path || diagWt?.worktreePath) || null
     const tabId = text(t.tabId)
     const leafId = text(t.leafId)
-    const paneKey = tabId && leafId ? `${tabId}:${leafId}` : ''
-    const diagInfo = paneKey ? diagSessionByPane.get(paneKey) : undefined
+    const paneKey = tabId && leafId ? normKey(`${tabId}:${leafId}`) : ''
+    const termSessionId = text(t.sessionId)
+    const diagInfo =
+      (paneKey ? diagSessionByPane.get(paneKey) : undefined) ??
+      diagSessionByHandle.get(handleKey) ??
+      (termSessionId ? diagSessionById.get(termSessionId.toLowerCase()) : undefined) ??
+      diagSessionById.get(handle.toLowerCase())
     const pid = optNum(t.pid) ?? diagInfo?.pid ?? null
-    const cpuPct = num(t.cpuPct, diagInfo?.cpu ?? 0)
-    const memoryBytes = num(t.memoryBytes, diagInfo?.memory ?? 0)
+    const cpuPct = Math.max(num(t.cpuPct), diagInfo?.cpu ?? 0)
+    const subtreeMem = subtreeMemoryBytes(processRows, processByPid, pid)
+    const memoryBytes = Math.max(
+      num(t.memoryBytes),
+      diagInfo?.memory ?? 0,
+      diagInfo?.privateMemory ?? 0,
+      subtreeMem
+    )
     const verdict = text(t.verdict).toLowerCase()
     const termState = text(t.state).toLowerCase()
     const shields: MemoryShieldBadge[] = []
-    if (['working', 'blocked', 'waiting'].includes(termState) || liveWorkerTerminals.has(handle)) {
-      shields.push(shield('active_work', liveWorkerTerminals.has(handle) ? '关联 Worker 正在运行' : `终端状态 ${termState}`))
+    if (
+      ['working', 'blocked', 'waiting'].includes(termState) ||
+      liveWorkerTerminals.has(handleKey) ||
+      hasAnyWorktreeKey(itemProtectedWorktrees, worktreeId, worktreePath)
+    ) {
+      shields.push(
+        shield(
+          'active_work',
+          liveWorkerTerminals.has(handleKey)
+            ? '关联 Worker 正在运行'
+            : ['working', 'blocked', 'waiting'].includes(termState)
+              ? `终端状态 ${termState}`
+              : '所属工作区存在开放 Bot Item'
+        )
+      )
     }
-    if (worktreeId && scheduledWorkspaces.has(worktreeId)) {
+    if (hasAnyWorktreeKey(scheduledWorkspaces, worktreeId, worktreePath)) {
       shields.push(shield('scheduled_wakeup', '所属工作区存在启用中的定时任务'))
     }
-    if (cpuPct > 0.5 || (worktreeId && portWorktrees.has(worktreeId)) || (pid !== null && listeningProtectedPids.has(pid))) {
+    if (
+      cpuPct > 0.5 ||
+      hasAnyWorktreeKey(portWorktrees, worktreeId, worktreePath) ||
+      portTerminalHandles.has(handleKey) ||
+      (pid !== null && listeningProtectedPids.has(pid))
+    ) {
       shields.push(shield('active_port_or_cpu', '存在活跃端口或高 CPU 占用'))
     }
-    if (worktreeId && (worktreeId === activeWorktreeId || worktreeId === activeWorkspaceId)) {
+    if (hasAnyWorktreeKey(activeFocusKeys, worktreeId, worktreePath)) {
       shields.push(shield('core_focus_or_pinned', '当前焦点工作树'))
     }
     if (pid !== null && selfChain.has(pid)) {
@@ -1031,6 +1273,7 @@ function buildItems(
     const closeWholeTab = Boolean(tabId) && !livingTabs.has(tabId)
     const itemId = `terminal:${handle}`
     const isExited = verdict === 'exited'
+    const canOpenWindow = !isExited || Boolean(worktreeId || worktreePath)
     const candidate = makeItem({
       id: itemId,
       kind: 'terminal',
@@ -1043,49 +1286,71 @@ function buildItems(
       cpuPct,
       shields,
       canReclaim: isExited,
+      canOpenWindow,
+      openLabel: canOpenWindow ? (isExited ? '跳转工作区' : '跳转终端') : '',
       actionLabel: isExited ? (closeWholeTab ? '关闭死终端页签' : '关闭死终端') : '运行中',
       reason: isExited ? (closeWholeTab ? '终端已退出，无同页签存活窗格' : '终端已退出，仅关闭当前窗格') : '终端仍处于存活态',
       updatedAt: parseEpochMs(t.updatedAt ?? t.lastOutputAt)
     }, pinnedIds)
     items.push(candidate)
-    execMeta.set(itemId, { handle, closeWholeTab })
+    execMeta.set(itemId, { handle, verdict: isExited ? 'exited' : (verdict || 'living'), closeWholeTab })
   }
 
-  // 2. Browser Tabs (chat-scratch/*.html, T0 / PROTECTED)
-  type ScratchTabEntry = { pageId: string; title: string; url: string; worktreeId: string | null; groupKey: string; generation: number; index: number; active: boolean; memoryBytes: number; cpuPct: number; updatedAt: number | null }
-  const scratchTabs: ScratchTabEntry[] = []
+  // 2. Browser Tabs (all open tabs: old chat-scratch/*.html -> T0, latest/active/annotated/normal -> PROTECTED)
+  type BrowserTabEntry = {
+    pageId: string
+    title: string
+    url: string
+    isScratchHtml: boolean
+    worktreeId: string | null
+    worktreePath: string | null
+    groupKey: string
+    generation: number
+    index: number
+    active: boolean
+    memoryBytes: number
+    cpuPct: number
+    updatedAt: number | null
+  }
+  const allTabs: BrowserTabEntry[] = []
   for (const value of rows(snapshot.tabs, 'tabs', 'items')) {
     const tab = record(value)
     const pageId = text(tab.browserPageId || tab.pageId || tab.id)
+    if (!pageId) continue
     const url = text(tab.url)
     const cleanUrl = normalizePathSlashes(url.split(/[?#]/)[0])
-    if (!pageId || !cleanUrl.startsWith('file://') || !cleanUrl.includes('/chat-scratch/') || !cleanUrl.endsWith('.html')) continue
-    const worktreeId = text(tab.worktreeId) || null
-    scratchTabs.push({
+    const isScratchHtml = cleanUrl.startsWith('file://') && cleanUrl.includes('/chat-scratch/') && cleanUrl.endsWith('.html')
+    const worktreeId = text(tab.worktreeId || tab.workspaceId) || null
+    const rawWtPath = text(tab.worktreePath || tab.path) || null
+    const diagWt = getWorktreeMap(diagWorktrees, worktreeId, rawWtPath)
+    const worktreePath = rawWtPath || text(diagWt?.path || diagWt?.worktreePath) || null
+    allTabs.push({
       pageId,
-      title: text(tab.title) || 'Chat scratch',
+      title: text(tab.title) || (isScratchHtml ? 'Chat scratch' : (url || pageId)),
       url,
+      isScratchHtml,
       worktreeId,
-      groupKey: worktreeId || '__default__',
+      worktreePath,
+      groupKey: normKey(worktreeId || worktreePath) || '__default__',
       generation: num(tab.generation),
       index: num(tab.index),
       active: bool(tab.active),
-      memoryBytes: num(tab.memoryBytes),
-      cpuPct: num(tab.cpuPct),
+      memoryBytes: Math.max(0, num(tab.memoryBytes)),
+      cpuPct: Math.max(0, num(tab.cpuPct)),
       updatedAt: parseEpochMs(tab.updatedAt)
     })
   }
+  const scratchTabs = allTabs.filter(t => t.isScratchHtml)
   const latestPageByGroup = new Map<string, string>()
   for (const groupKey of new Set(scratchTabs.map(t => t.groupKey))) {
     const groupTabs = scratchTabs.filter(t => t.groupKey === groupKey)
     groupTabs.sort((a, b) => (b.generation - a.generation) || (b.index - a.index))
     if (groupTabs[0]) latestPageByGroup.set(groupKey, groupTabs[0].pageId)
   }
-  for (const tab of scratchTabs) {
-    const isLatest = latestPageByGroup.get(tab.groupKey) === tab.pageId
+  for (const tab of allTabs) {
     const shields: MemoryShieldBadge[] = []
-    if (tab.active) shields.push(shield('core_focus_or_pinned', '浏览器页处于活动态'))
-    if (tab.worktreeId && (tab.worktreeId === activeWorktreeId || tab.worktreeId === activeWorkspaceId)) {
+    if (tab.active) shields.push(shield('core_focus_or_pinned', '网页页签处于活动态'))
+    if (hasAnyWorktreeKey(activeFocusKeys, tab.worktreeId, tab.worktreePath)) {
       shields.push(shield('core_focus_or_pinned', '所属工作区为当前焦点'))
     }
     const rawAnno = snapshot.annotations?.[tab.pageId]
@@ -1095,21 +1360,51 @@ function buildItems(
       shields.push(shield('unsaved_assets', '未能确认浏览器页批注状态，安全保留'))
     }
     const itemId = `tab:${tab.pageId}`
-    items.push(makeItem({
-      id: itemId,
-      kind: 'browser_tab',
-      tier: isLatest ? 'PROTECTED' : 'T0',
-      title: tab.title,
-      subtitle: tab.url,
-      worktreeId: tab.worktreeId,
-      memoryBytes: tab.memoryBytes,
-      cpuPct: tab.cpuPct,
-      shields,
-      canReclaim: !isLatest,
-      actionLabel: isLatest ? '最新预览保留' : '关闭旧预览',
-      reason: isLatest ? '当前工作区最新 chat-scratch 预览页' : '旧 chat-scratch 预览页',
-      updatedAt: tab.updatedAt
-    }, pinnedIds))
+    if (tab.isScratchHtml) {
+      const isLatest = latestPageByGroup.get(tab.groupKey) === tab.pageId
+      const reason = tab.active
+        ? '网页页签处于活动态'
+        : isLatest
+          ? '当前工作区最新预览页'
+          : '旧 chat-scratch 预览页'
+      items.push(makeItem({
+        id: itemId,
+        kind: 'browser_tab',
+        tier: isLatest ? 'PROTECTED' : 'T0',
+        title: tab.title,
+        subtitle: tab.url,
+        worktreeId: tab.worktreeId,
+        worktreePath: tab.worktreePath,
+        memoryBytes: tab.memoryBytes,
+        cpuPct: tab.cpuPct,
+        shields,
+        canReclaim: !isLatest,
+        canOpenWindow: true,
+        openLabel: '跳转页签',
+        actionLabel: isLatest ? '最新预览保留' : '关闭旧预览',
+        reason,
+        updatedAt: tab.updatedAt
+      }, pinnedIds))
+    } else {
+      items.push(makeItem({
+        id: itemId,
+        kind: 'browser_tab',
+        tier: 'PROTECTED',
+        title: tab.title,
+        subtitle: tab.url || tab.worktreePath || tab.worktreeId || 'Orca 浏览器页签',
+        worktreeId: tab.worktreeId,
+        worktreePath: tab.worktreePath,
+        memoryBytes: tab.memoryBytes,
+        cpuPct: tab.cpuPct,
+        shields,
+        canReclaim: false,
+        canOpenWindow: true,
+        openLabel: '跳转页签',
+        actionLabel: '受保护',
+        reason: tab.active ? '网页页签处于活动态' : '普通打开网页页签',
+        updatedAt: tab.updatedAt
+      }, pinnedIds))
+    }
     execMeta.set(itemId, { browserPageId: tab.pageId })
   }
 
@@ -1128,11 +1423,40 @@ function buildItems(
     if (itemProtectedDispatches.has(dispatchId.toLowerCase())) {
       shields.push(shield('active_work', '关联开放 Bot Item'))
     }
-    const worktreeId = text(w.worktreeId || w.workspace) || null
-    if (worktreeId && (worktreeId === activeWorktreeId || worktreeId === activeWorkspaceId)) {
+    const worktreeId = text(w.worktreeId || w.workspace || w.workspaceId) || null
+    const rawWtPath = text(w.worktreePath || w.path) || null
+    const diagWt = getWorktreeMap(diagWorktrees, worktreeId, rawWtPath)
+    const worktreePath = rawWtPath || text(diagWt?.path || diagWt?.worktreePath) || null
+    if (hasAnyWorktreeKey(activeFocusKeys, worktreeId, worktreePath)) {
       shields.push(shield('core_focus_or_pinned', '所属工作区为当前焦点'))
     }
+    const termHandle = text(w.terminal || w.terminalHandle)
+    const workerAgent = normalizeAgentKind(text(w.agent).split('/')[0])
+    const workerSessionId = text(w.orcaSessionId || w.sessionId) ||
+      (termHandle.startsWith('structworker_') ? termHandle.slice('structworker_'.length) : '')
+    const diagChat = workerSessionId ? diagChatsBySession.get(workerSessionId.toLowerCase()) : undefined
+    const diagTerm =
+      (termHandle ? diagSessionByHandle.get(normKey(termHandle)) : undefined) ??
+      (workerSessionId ? diagSessionById.get(workerSessionId.toLowerCase()) : undefined)
+    const workerPid = optNum(w.pid) ?? diagTerm?.pid ?? null
+    const workerAttr = workerSessionId
+      ? attributeAgentProcessTree(processRows, workerSessionId, workerAgent, optNum(w.processStartTimeMs) ?? undefined, codexRecords)
+      : null
+    const workerTreeMem = Math.max(
+      subtreeMemoryBytes(processRows, processByPid, workerPid),
+      subtreeMemoryBytes(processRows, processByPid, workerAttr?.rootPid ?? null)
+    )
+    const memoryBytes = Math.max(
+      num(w.memoryBytes),
+      diagChat?.memory ?? 0,
+      diagTerm?.memory ?? 0,
+      diagTerm?.privateMemory ?? 0,
+      workerTreeMem
+    )
+    const cpuPct = Math.max(num(w.cpuPct), diagChat?.cpu ?? 0, diagTerm?.cpu ?? 0)
     const isReclaimable = terminalState === 'reclaimable' && liveness !== 'live'
+    const hasLiveTerminal = Boolean(termHandle) && (livingTerminalHandles.has(normKey(termHandle)) || liveness === 'live')
+    const canOpenWindow = Boolean(worktreeId || worktreePath || hasLiveTerminal)
     const itemId = `worker:${dispatchId}`
     items.push(makeItem({
       id: itemId,
@@ -1141,16 +1465,24 @@ function buildItems(
       title: text(w.title) || dispatchId,
       subtitle: `${text(w.agent) || 'worker'} · ${terminalState || liveness}`,
       worktreeId,
-      agent: normalizeAgentKind(text(w.agent).split('/')[0]),
-      memoryBytes: num(w.memoryBytes),
-      cpuPct: num(w.cpuPct),
+      worktreePath,
+      agent: workerAgent,
+      memoryBytes,
+      cpuPct,
       shields,
       canReclaim: isReclaimable,
+      canOpenWindow,
+      openLabel: canOpenWindow ? (hasLiveTerminal ? '跳转终端' : '跳转工作区') : '',
       actionLabel: isReclaimable ? '释放 Worker' : '运行中',
       reason: isReclaimable ? '已结算 Worker 待释放终端资源' : 'Worker 仍在线',
       updatedAt: parseEpochMs(w.updatedAt)
     }, pinnedIds))
-    execMeta.set(itemId, { dispatchId })
+    execMeta.set(itemId, {
+      dispatchId,
+      terminalHandle: termHandle || undefined,
+      sessionId: workerSessionId || undefined,
+      verdict: hasLiveTerminal ? 'living' : 'exited'
+    })
   }
 
   // 4. Merged Agent Chats & Look-Around Runs (T0 look_around / T1 chat / PROTECTED)
@@ -1194,11 +1526,11 @@ function buildItems(
       title: text(a.title) || diagInfo?.title || sessionId,
       agent: normalizeAgentKind(a.agent) ?? diagInfo?.agent ?? null,
       state: text(a.state).toLowerCase() || diagInfo?.state || 'unknown',
-      worktreeId: text(a.worktreeId) || diagInfo?.worktreeId || null,
-      worktreePath: text(a.worktreePath) || diagInfo?.worktreePath || null,
+      worktreeId: text(a.worktreeId || a.workspaceId) || diagInfo?.worktreeId || null,
+      worktreePath: text(a.worktreePath || a.path) || diagInfo?.worktreePath || null,
       repoName: diagInfo?.repoName || '',
-      memoryBytes: num(a.memoryBytes, diagInfo?.memoryBytes ?? 0),
-      cpuPct: num(a.cpuPct, diagInfo?.cpuPct ?? 0),
+      memoryBytes: Math.max(num(a.memoryBytes), diagInfo?.memoryBytes ?? 0),
+      cpuPct: Math.max(num(a.cpuPct), diagInfo?.cpuPct ?? 0),
       updatedAt: parseEpochMs(a.updatedAt) ?? diagInfo?.updatedAt ?? null,
       processStartTimeMs: startMs
     })
@@ -1207,21 +1539,24 @@ function buildItems(
   for (const chat of mergedChats.values()) {
     const sidLower = chat.sessionId.toLowerCase()
     const isLookAround = lookAroundEnded.has(sidLower)
+    const diagWt = getWorktreeMap(diagWorktrees, chat.worktreeId, chat.worktreePath)
+    const chatWorktreePath = chat.worktreePath || text(diagWt?.path || diagWt?.worktreePath) || null
     const shields: MemoryShieldBadge[] = []
 
-    if (['working', 'blocked', 'waiting'].includes(chat.state) || liveWorkerSessions.has(sidLower)) {
+    const isActiveState = ['working', 'blocked', 'waiting'].includes(chat.state)
+    if (isActiveState || liveWorkerSessions.has(sidLower)) {
       shields.push(shield('active_work', liveWorkerSessions.has(sidLower) ? '关联活跃 Worker' : `会话处于 ${chat.state} 状态`))
     }
-    if (itemProtectedSessions.has(sidLower)) {
+    if (itemProtectedSessions.has(sidLower) || hasAnyWorktreeKey(itemProtectedWorktrees, chat.worktreeId, chatWorktreePath)) {
       shields.push(shield('active_work', '关联开放 Bot Item'))
     }
-    if (scheduledSessions.has(sidLower) || (chat.worktreeId && scheduledWorkspaces.has(chat.worktreeId))) {
+    if (scheduledSessions.has(sidLower) || hasAnyWorktreeKey(scheduledWorkspaces, chat.worktreeId, chatWorktreePath)) {
       shields.push(shield('scheduled_wakeup', '绑定启用中的定时任务'))
     }
-    if (chat.cpuPct > 0.5 || (chat.worktreeId && portWorktrees.has(chat.worktreeId))) {
+    if (chat.cpuPct > 0.5 || hasAnyWorktreeKey(portWorktrees, chat.worktreeId, chatWorktreePath) || portSessionIds.has(sidLower)) {
       shields.push(shield('active_port_or_cpu', chat.cpuPct > 0.5 ? `CPU 活跃 (${chat.cpuPct.toFixed(1)}%)` : '所属工作区存在监听端口'))
     }
-    if (chat.worktreeId && holdoutWorktrees.has(chat.worktreeId)) {
+    if (hasAnyWorktreeKey(holdoutWorktreeKeys, chat.worktreeId, chatWorktreePath)) {
       shields.push(shield('unsaved_assets', '所属工作树存在未提交改动'))
     }
     const isBotHome = botHomeSessionIds.has(sidLower) ||
@@ -1229,7 +1564,7 @@ function buildItems(
     if (isBotHome) {
       shields.push(shield('core_focus_or_pinned', 'Bot 主 Home 会话'))
     }
-    if (chat.worktreeId && (chat.worktreeId === activeWorktreeId || chat.worktreeId === activeWorkspaceId)) {
+    if (hasAnyWorktreeKey(activeFocusKeys, chat.worktreeId, chatWorktreePath)) {
       shields.push(shield('core_focus_or_pinned', '当前焦点工作树'))
     }
 
@@ -1246,9 +1581,8 @@ function buildItems(
       const rootRow = treeRows.find(row => row.processId === attribution.rootPid)
       rootCreationTimeMs = rootRow?.creationTimeMs ?? 0
       rootName = rootRow?.name.toLowerCase() ?? ''
-      if (treeMemoryBytes <= 0) {
-        treeMemoryBytes = treeRows.reduce((sum, row) => sum + num(row.memoryBytes), 0)
-      }
+      const matchedSubtreeBytes = treeRows.reduce((sum, row) => sum + num(row.memoryBytes), 0)
+      treeMemoryBytes = Math.max(treeMemoryBytes, matchedSubtreeBytes)
       if (treeRows.some(row => num(row.cpuPct) > 0.5)) {
         shields.push(shield('active_port_or_cpu', '子进程 CPU 活跃'))
       }
@@ -1263,13 +1597,24 @@ function buildItems(
           attributionAmbiguous = true
         }
       }
+    } else if (treeMemoryBytes <= 0 && !canHibernatePid) {
+      // Dormant historical chat with exited 0 MB process is not an ambiguous live process; clear ambiguity so it is filtered out.
+      if (!hasLiveUnattributableAgentProcess(processByPid, agentRoots, chat.sessionId, chat.agent, codexRecords)) {
+        attributionAmbiguous = false
+      }
     }
 
     const itemId = isLookAround ? `look_around:${chat.sessionId}` : `agent:${chat.sessionId}`
     const kind: MemoryEntityKind = isLookAround ? 'look_around' : 'chat'
+    const isPinned = pinnedIds.has(itemId)
+    if (!isActiveState && treeMemoryBytes <= 0 && !canHibernatePid && !attributionAmbiguous && shields.length === 0 && !isPinned) {
+      continue
+    }
+
     const isFinished = isLookAround || chat.state === 'done'
     const tier: MemoryTier = isFinished ? (isLookAround ? 'T0' : 'T1') : 'PROTECTED'
     const canReclaim = isFinished && canHibernatePid && !attributionAmbiguous
+    const canOpenWindow = Boolean(chat.worktreeId || chatWorktreePath || chat.sessionId)
 
     items.push(makeItem({
       id: itemId,
@@ -1278,7 +1623,7 @@ function buildItems(
       title: chat.title,
       subtitle: `${chat.agent ?? 'agent'} · ${isLookAround ? '已完结巡检' : (chat.state || 'unknown')}`,
       worktreeId: chat.worktreeId,
-      worktreePath: chat.worktreePath,
+      worktreePath: chatWorktreePath,
       agent: chat.agent,
       memoryBytes: treeMemoryBytes,
       cpuPct: chat.cpuPct,
@@ -1286,6 +1631,8 @@ function buildItems(
       canReclaim,
       canHibernatePid,
       attributionAmbiguous,
+      canOpenWindow,
+      openLabel: canOpenWindow ? '跳转会话' : '',
       actionLabel: isLookAround ? '清理巡检残影' : (canReclaim ? '安全休眠' : (attributionAmbiguous ? '归因不明' : '受保护')),
       reason: attributionAmbiguous && !shields.length
         ? attribution.detail
@@ -1305,25 +1652,34 @@ function buildItems(
   }
 
   // 5. T2 Worktree Holdouts (read-only + jump / diff only)
-  for (const [worktreeId, info] of holdoutWorktrees) {
+  for (const info of holdoutWorktrees.values()) {
+    const canOpenWindow = Boolean(info.worktreeId || info.worktreePath)
     items.push(makeItem({
-      id: `holdout:${worktreeId}`,
+      id: `holdout:${info.worktreeId}`,
       kind: 'worktree_holdout',
       tier: 'T2',
       title: info.title,
       subtitle: info.worktreePath || info.subtitle,
-      worktreeId,
+      worktreeId: info.worktreeId,
       worktreePath: info.worktreePath,
       memoryBytes: 0,
       cpuPct: 0,
       shields: [shield('unsaved_assets', info.ignoredCount > 0 ? `存在未提交改动与 ${info.ignoredCount} 个忽略文件` : '工作树存在未提交改动')],
       canReclaim: false,
       canHibernatePid: false,
+      canOpenWindow,
+      openLabel: canOpenWindow ? '跳转工作区' : '',
       actionLabel: '查看工作树/差异',
       reason: '仅支持只读体检与跳转工作区或打开未提交 Diff，严禁删除工作树',
       updatedAt: null
     }, pinnedIds))
   }
+
+  items.sort((a, b) =>
+    (b.memoryBytes - a.memoryBytes) ||
+    (b.cpuPct - a.cpuPct) ||
+    ((b.canReclaim ? 1 : 0) - (a.canReclaim ? 1 : 0))
+  )
 
   return { items, execMeta, listeningProtectedPids }
 }
@@ -1341,9 +1697,14 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
   const execution: MemoryExecutionAdapter = {
     execute: deps.execution?.execute ?? deps.collector?.execute,
     openHoldout: deps.execution?.openHoldout ?? deps.collector?.openHoldout,
+    openItem: deps.execution?.openItem ?? deps.collector?.openItem,
+    switchTab: deps.switchTab ?? deps.execution?.switchTab ?? deps.collector?.switchTab,
+    switchTerminal: deps.switchTerminal ?? deps.execution?.switchTerminal ?? deps.collector?.switchTerminal,
+    activateWorktree: deps.activateWorktree ?? deps.execution?.activateWorktree ?? deps.collector?.activateWorktree,
     terminateProcessTree: deps.execution?.terminateProcessTree ?? deps.collector?.terminateProcessTree,
     killPid: deps.execution?.killPid ?? deps.collector?.killPid
   }
+  const hasRealOrMockRunJson = !deps.collector || Boolean(deps.collector.runJson)
   const hostMemoryReader = deps.hostMemory ?? deps.collector?.hostMemory
   const processId = deps.processId ?? currentProcessPid
 
@@ -1373,20 +1734,33 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
       ? hostUsagePct
       : num(diagHost.memoryUsagePercent, effectiveTotal > 0 ? (effectiveUsed / effectiveTotal) * 100 : 0)
 
-    const t0 = items.filter(item => item.tier === 'T0')
-    const t1 = items.filter(item => item.tier === 'T1')
+    const t0 = items.filter(item => item.tier === 'T0' && item.canReclaim)
+    const t1 = items.filter(item => item.tier === 'T1' && item.canReclaim)
     const t2 = items.filter(item => item.tier === 'T2')
+    const reclaimable = items.filter(item => item.canReclaim)
     const appObj = record(diag.app)
     const agentObj = record(diag.agentProcesses)
+    const orcaAppMainBytes = readMemValue(appObj.main)
+    const orcaAppRendererBytes = readMemValue(appObj.renderer)
+    const orcaAppOtherBytes = readMemValue(appObj.other)
+    const orcaAppBytes = num(appObj.memory ?? appObj.memoryBytes, orcaAppMainBytes + orcaAppRendererBytes + orcaAppOtherBytes)
+    const orcaAgentBytes = num(agentObj.memory ?? agentObj.memoryBytes)
+    const orcaTerminalBytes = items
+      .filter(item => item.kind === 'terminal' && item.memoryBytes > 0)
+      .reduce((sum, item) => sum + item.memoryBytes, 0)
 
     return {
       hostTotalBytes: effectiveTotal,
       hostUsedBytes: effectiveUsed,
       hostUsagePct: effectivePct,
       orcaTotalBytes: num(diag.totalMemory ?? diag.totalBytes),
-      orcaAppBytes: num(appObj.memory ?? appObj.memoryBytes),
-      orcaAgentBytes: num(agentObj.memory ?? agentObj.memoryBytes),
-      reclaimableBytes: items.filter(item => item.canReclaim).reduce((sum, item) => sum + item.memoryBytes, 0),
+      orcaAppBytes,
+      orcaAppMainBytes,
+      orcaAppRendererBytes,
+      orcaAppOtherBytes,
+      orcaTerminalBytes,
+      orcaAgentBytes,
+      reclaimableBytes: reclaimable.reduce((sum, item) => sum + item.memoryBytes, 0),
       t0Count: t0.length,
       t0Bytes: t0.reduce((sum, item) => sum + item.memoryBytes, 0),
       t1Count: t1.length,
@@ -1669,33 +2043,211 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
     return state
   }
 
+  async function callSwitchTab(browserPageId: string, signal?: AbortSignal): Promise<{ ok: boolean; detail?: string }> {
+    if (!browserPageId) return { ok: false, detail: '缺少浏览器页签 ID' }
+    if (execution.switchTab) return execution.switchTab(browserPageId, signal)
+    if (!hasRealOrMockRunJson || !collector.runJson) return { ok: false, detail: '未配置页签切换适配器' }
+    try {
+      const res = await collector.runJson(['tab', 'switch', '--page', browserPageId, '--focus', '--json'], 10_000, signal)
+      return { ok: res?.ok !== false, detail: res?.ok !== false ? '已跳转至目标网页页签' : '切换网页页签失败' }
+    } catch (error) {
+      return { ok: false, detail: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  async function callSwitchTerminal(handle: string, signal?: AbortSignal): Promise<{ ok: boolean; detail?: string }> {
+    if (!handle) return { ok: false, detail: '缺少终端句柄' }
+    if (execution.switchTerminal) return execution.switchTerminal(handle, signal)
+    if (!hasRealOrMockRunJson || !collector.runJson) return { ok: false, detail: '未配置终端切换适配器' }
+    try {
+      const res = await collector.runJson(['terminal', 'switch', '--terminal', handle, '--json'], 10_000, signal)
+      return { ok: res?.ok !== false, detail: res?.ok !== false ? '已跳转至目标终端' : '切换终端失败' }
+    } catch (error) {
+      return { ok: false, detail: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  async function callActivateWorktree(selector: string, signal?: AbortSignal): Promise<{ ok: boolean; detail?: string }> {
+    if (!selector) return { ok: false, detail: '缺少工作树标识' }
+    if (execution.activateWorktree) return execution.activateWorktree(selector, signal)
+    if (!hasRealOrMockRunJson || !collector.runJson) return { ok: false, detail: '未配置工作树激活适配器' }
+    try {
+      const res = await collector.runJson(['worktree', 'activate', '--worktree', selector, '--json'], 10_000, signal)
+      return { ok: res?.ok !== false, detail: res?.ok !== false ? '已激活目标工作树' : '激活工作树失败' }
+    } catch (error) {
+      return { ok: false, detail: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  async function tryOpenWorkspace(worktreeId: string | null): Promise<boolean> {
+    if (!worktreeId || !deps.openWorkspace) return false
+    try {
+      const res = await deps.openWorkspace(worktreeId)
+      return res?.opened === true
+    } catch {
+      return false
+    }
+  }
+
+  async function openItem(
+    id: string,
+    mode: 'default' | 'diff' = 'default',
+    optionsOrSignal?: AbortSignal | { signal?: AbortSignal }
+  ): Promise<MemoryOpenHoldoutResult> {
+    const signal = resolveAbortSignal(optionsOrSignal)
+    const item = state.items.find(candidate => candidate.id === id)
+    if (!item) {
+      return { ok: false, opened: false, detail: '未找到目标内存对象' }
+    }
+    if (execution.openItem) {
+      return execution.openItem(item, mode, signal)
+    }
+    const meta = execMeta.get(item.id) ?? {}
+    try {
+      if (item.kind === 'worktree_holdout') {
+        if (!item.worktreeId && !item.worktreePath) {
+          return { ok: false, opened: false, detail: '未找到受保护工作树' }
+        }
+        if (execution.openHoldout) {
+          return execution.openHoldout(item, mode === 'diff' ? 'diff' : 'workspace', signal)
+        }
+        if (mode === 'diff') {
+          if (item.worktreeId) await tryOpenWorkspace(item.worktreeId)
+          if (item.worktreePath && deps.openChangedDiff) {
+            const diff = await deps.openChangedDiff(item.worktreePath)
+            return { ok: diff.ok, opened: diff.ok, detail: diff.detail || '已打开未提交改动 Diff' }
+          }
+          return { ok: false, opened: false, detail: '未配置差异打开适配器' }
+        }
+        if (await tryOpenWorkspace(item.worktreeId)) {
+          return { ok: true, opened: true, detail: '已跳转打开工作树' }
+        }
+        const selector = item.worktreeId || (item.worktreePath ? `path:${item.worktreePath}` : '')
+        const activated = await callActivateWorktree(selector, signal)
+        return {
+          ok: activated.ok,
+          opened: activated.ok,
+          detail: activated.ok ? (activated.detail || '已跳转打开工作树') : (activated.detail || '工作树打开失败')
+        }
+      }
+
+      if (item.kind === 'browser_tab') {
+        const wsOpened = await tryOpenWorkspace(item.worktreeId)
+        const pageId = meta.browserPageId || item.id.replace(/^tab:/, '')
+        const switched = await callSwitchTab(pageId, signal)
+        const ok = switched.ok
+        return {
+          ok,
+          opened: ok || wsOpened,
+          detail: ok
+            ? (switched.detail || '已跳转至目标网页页签')
+            : wsOpened
+              ? '已打开所属工作区，但未能切换至目标页签'
+              : (switched.detail || '切换网页页签失败')
+        }
+      }
+
+      if (item.kind === 'terminal') {
+        const wsOpened = await tryOpenWorkspace(item.worktreeId)
+        const handle = meta.handle || item.id.replace(/^terminal:/, '')
+        const isLiving = meta.verdict !== 'exited'
+        if (isLiving && handle) {
+          const switched = await callSwitchTerminal(handle, signal)
+          if (switched.ok) {
+            return { ok: true, opened: true, detail: switched.detail || '已跳转至目标终端' }
+          }
+          if (wsOpened) {
+            return { ok: true, opened: true, detail: '已打开终端所属工作区' }
+          }
+          if (item.worktreeId) {
+            const activated = await callActivateWorktree(item.worktreeId, signal)
+            if (activated.ok) {
+              return { ok: true, opened: true, detail: activated.detail || '已激活终端所属工作区' }
+            }
+          }
+          return { ok: false, opened: false, detail: switched.detail || '跳转终端失败' }
+        }
+        if (wsOpened) {
+          return { ok: true, opened: true, detail: '终端已退出，已打开所属工作区' }
+        }
+        if (item.worktreeId) {
+          const activated = await callActivateWorktree(item.worktreeId, signal)
+          return {
+            ok: activated.ok,
+            opened: activated.ok,
+            detail: activated.ok ? (activated.detail || '已激活终端所属工作区') : (activated.detail || '终端已退出，未能打开工作区')
+          }
+        }
+        return { ok: false, opened: false, detail: '终端已退出且无关联工作区可跳转' }
+      }
+
+      if (item.kind === 'chat' || item.kind === 'look_around') {
+        const wsOpened = await tryOpenWorkspace(item.worktreeId)
+        let activated = false
+        if (!wsOpened && (item.worktreeId || item.worktreePath)) {
+          const selector = item.worktreeId || `path:${item.worktreePath}`
+          const actRes = await callActivateWorktree(selector, signal)
+          activated = actRes.ok
+        }
+        const sessionId = meta.sessionId || item.id.replace(/^(?:agent|look_around):/, '')
+        let termSwitched = false
+        if (sessionId) {
+          const sw = await callSwitchTerminal(`orca_session_id:${sessionId}`, signal)
+          termSwitched = sw.ok
+        }
+        const ok = wsOpened || activated || termSwitched
+        return {
+          ok,
+          opened: ok,
+          detail: termSwitched
+            ? '已跳转至目标会话'
+            : (wsOpened || activated)
+              ? '已打开会话所属工作区'
+              : '未能打开目标会话窗口'
+        }
+      }
+
+      if (item.kind === 'worker') {
+        const wsOpened = await tryOpenWorkspace(item.worktreeId)
+        let activated = false
+        if (!wsOpened && (item.worktreeId || item.worktreePath)) {
+          const selector = item.worktreeId || `path:${item.worktreePath}`
+          const actRes = await callActivateWorktree(selector, signal)
+          activated = actRes.ok
+        }
+        let termSwitched = false
+        if (meta.terminalHandle && meta.verdict !== 'exited') {
+          const sw = await callSwitchTerminal(meta.terminalHandle, signal)
+          termSwitched = sw.ok
+        }
+        const ok = wsOpened || activated || termSwitched
+        return {
+          ok,
+          opened: ok,
+          detail: termSwitched
+            ? '已跳转至 Worker 终端'
+            : (wsOpened || activated)
+              ? '已打开 Worker 所属工作区'
+              : '未能打开 Worker 窗口'
+        }
+      }
+
+      return { ok: false, opened: false, detail: '不支持的跳转对象类型' }
+    } catch (error) {
+      return { ok: false, opened: false, detail: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
   async function openHoldout(
     id: string,
     mode: 'workspace' | 'diff',
     optionsOrSignal?: AbortSignal | { signal?: AbortSignal }
   ): Promise<MemoryOpenHoldoutResult> {
-    const signal = resolveAbortSignal(optionsOrSignal)
     const item = state.items.find(candidate => candidate.id === id)
     if (!item || item.kind !== 'worktree_holdout' || !item.worktreeId) {
       return { ok: false, opened: false, detail: '未找到受保护工作树' }
     }
-    if (execution.openHoldout) {
-      return execution.openHoldout(item, mode, signal)
-    }
-    try {
-      if (mode === 'diff' && item.worktreePath && deps.openChangedDiff) {
-        const diff = await deps.openChangedDiff(item.worktreePath)
-        return { ok: diff.ok, opened: diff.ok, detail: diff.detail || '已打开未提交改动 Diff' }
-      }
-      const opened = await deps.openWorkspace?.(item.worktreeId)
-      return {
-        ok: opened?.opened === true,
-        opened: opened?.opened === true,
-        detail: opened?.opened ? '已跳转打开工作树' : '工作树打开失败'
-      }
-    } catch (error) {
-      return { ok: false, opened: false, detail: error instanceof Error ? error.message : String(error) }
-    }
+    return openItem(id, mode === 'diff' ? 'diff' : 'default', optionsOrSignal)
   }
 
   function currentSummary(): MemorySummary {
@@ -1718,6 +2270,7 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
     reclaimSmart,
     setPin,
     openHoldout,
+    openItem,
     quickCheck,
     hydrate(raw) {
       storage = normalizeMemoryGovernanceStorage(raw)

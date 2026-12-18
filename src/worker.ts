@@ -353,7 +353,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let guardConfigRevision = 0
   let catalog: KernelCatalog = { agents: [], syncedAt: now(), source: 'cache' }
   let catalogSync: Promise<KernelCatalog> | undefined
-  const runMemoryCli = (args: string[]) => runOrcaJson(kernel.resolveCli(), args, 15_000, signal)
+  const runMemoryCli = (args: string[], reqSignal?: AbortSignal) =>
+    runOrcaJson(kernel.resolveCli(), args, 15_000, reqSignal ? AbortSignal.any([signal, reqSignal]) : signal)
+  const useRealMemoryCli = !deps.memoryAdapter && !deps.memoryExecution
   const backgroundMemoryScanEnabled = deps.enableBackgroundMemoryScan === true ||
     (!deps.files && !deps.kernel && !deps.kernelDeps && !deps.memoryAdapter && !deps.memoryManager)
   const memoryManager = deps.memoryManager ?? createMemoryManager({
@@ -362,6 +364,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     execution: deps.memoryExecution ?? (deps.memoryAdapter ? {
       execute: deps.memoryAdapter.execute,
       openHoldout: deps.memoryAdapter.openHoldout,
+      openItem: deps.memoryAdapter.openItem,
+      switchTab: deps.memoryAdapter.switchTab,
+      switchTerminal: deps.memoryAdapter.switchTerminal,
+      activateWorktree: deps.memoryAdapter.activateWorktree,
       terminateProcessTree: deps.memoryAdapter.terminateProcessTree,
       killPid: deps.memoryAdapter.killPid
     } : undefined),
@@ -371,16 +377,43 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     hostContext: () => ({ activeWorktreeId: focus?.workspaceId ?? null, activeWorkspaceId: focus?.workspaceId ?? null }),
     openWorkspace: async workspaceId => {
       if (!orca.host.has('workspace.open')) return { opened: false }
-      return orca.host.call('workspace.open', { workspaceId }).then(() => ({ opened: true })).catch(() => ({ opened: false }))
+      return orca.host.call('workspace.open', { workspaceId }).then(res => ({ opened: Boolean(res?.opened) })).catch(() => ({ opened: false }))
     },
     openChangedDiff: async worktreePath => {
+      if (!useRealMemoryCli) return { ok: false, detail: '测试环境未注入差异打开适配器' }
       try {
         const payload = await runMemoryCli(['file', 'open-changed', '--mode', 'diff', '--worktree', `path:${worktreePath}`, '--focus', '--json'])
         return { ok: payload.ok !== false, detail: '已打开工作树差异' }
       } catch (error) {
         return { ok: false, detail: error instanceof Error ? error.message : String(error) }
       }
-    }
+    },
+    ...(useRealMemoryCli ? {
+      switchTab: async (browserPageId, reqSignal) => {
+        try {
+          const payload = await runMemoryCli(['tab', 'switch', '--page', browserPageId, '--focus', '--json'], reqSignal)
+          return { ok: payload.ok !== false, detail: payload.ok !== false ? '已跳转至目标网页页签' : '切换网页页签失败' }
+        } catch (error) {
+          return { ok: false, detail: error instanceof Error ? error.message : String(error) }
+        }
+      },
+      switchTerminal: async (handle, reqSignal) => {
+        try {
+          const payload = await runMemoryCli(['terminal', 'switch', '--terminal', handle, '--json'], reqSignal)
+          return { ok: payload.ok !== false, detail: payload.ok !== false ? '已跳转至目标终端' : '切换终端失败' }
+        } catch (error) {
+          return { ok: false, detail: error instanceof Error ? error.message : String(error) }
+        }
+      },
+      activateWorktree: async (selector, reqSignal) => {
+        try {
+          const payload = await runMemoryCli(['worktree', 'activate', '--worktree', selector, '--json'], reqSignal)
+          return { ok: payload.ok !== false, detail: payload.ok !== false ? '已激活目标工作树' : '激活工作树失败' }
+        } catch (error) {
+          return { ok: false, detail: error instanceof Error ? error.message : String(error) }
+        }
+      }
+    } : {})
   })
 
   let history: HostResult<'agent.listSessions'>['sessions'] = []
@@ -2553,6 +2586,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     await hydrate.catch(() => {})
     const reqSignal = AbortSignal.any([signal, requestSignal])
     return memoryManager.openHoldout(input.id.trim(), input.mode === 'diff' ? 'diff' : 'workspace', { signal: reqSignal })
+  })
+
+  bridge.rpc.register('memory.openItem', async (input, { signal: requestSignal }) => {
+    if (!input || typeof input.id !== 'string' || !input.id.trim()) {
+      throw Object.assign(new Error('目标资源 ID 无效'), { code: 'invalid_params' })
+    }
+    await hydrate.catch(() => {})
+    const reqSignal = AbortSignal.any([signal, requestSignal])
+    return memoryManager.openItem(input.id.trim(), input.mode === 'diff' ? 'diff' : 'default', { signal: reqSignal })
   })
 
   function refresh(): { scanning: boolean } {

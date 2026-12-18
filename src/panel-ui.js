@@ -135,6 +135,31 @@ function iconSvg(key, cls = '') {
   return `<svg class="${className}" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`
 }
 
+const AGENT_BRAND_ANTIGRAVITY_URI = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAABYlBMVEVHcEw5iPw2i/IziPztaDo3ifeJwGA6iPhkhug3ifjtVEg6ivgujO00h/8wivRztHQ0iftrgdLrhy41ifA0iPs+mMJNrp7rWEgwifjgryrcVmJ4wXDiUlmPeMCGxWK3w0FhprPZVmJato0pktxVjflCqKqjbqeLxWKQeL/opSZBp6z1Uj3Xuy01ifwwiPg1h/87if8wh/wvivRCiv4vi+8zktxNjPsvjek1ltEwj+Q5nMTwV0BDpK9Rg+hZifJ5e8tMq6C7ZHk+h/k2h/nOW2lXsJBAn7mGdrx1vG9dgd1Jh/SebZ3lU07meDlitoKuZo1kfszdWlOgvlBWk69wgttBhe/Ia14/iOTaZ01Cj87gpSxzfbOHdqeVcaxMh9O7uz90loxwiKFah77GelWfrVdToKGSe4uud2+kcIXlky6Sm22+qENyp37Mh0iHq2pfpo6tmVeuh2LSszGJhonJlkKWi3VeO12PAAAALXRSTlMARBro/o/8f/1lxVMt8q79vAf6/cv6i23YVBo4QcePmg6TzuC5S3QaM6re4bufpM1dAAADxklEQVRYhZ2X+T9iURTAXz2VVIQYxowxY4wxM7wShWwVSrIvlchStopR+P/n3O0t3tqcH933/d5zzj339sFxBjE40dOz3dbxwegbI/z09AEE221tsf9STJyC4IEIYh2t83+aTVEAht+t8l+aRPC4TVJoNYfBi4tms3b6+voIhjw2fG1JcAFRq9WwoJxv2wdB7GMrBcgE5e18Pr8fy7ZSxPgBRKVSe35+fmyUy2VsiMU+WU8A85UKCBpIcAKCbDZrOYURkkDlqfpcbSDDyUl+HxmspjB84HQ6nyCq1epbo3F3d0INVlNwyniIO2RYW0OGbkv8kNOZTnd1ddXr9cvLt5e3WzDEicHanRjGfB3zl5cvL7e39/fxeBwMFmvA/E79LwQIrmSGtX0rwzSUTqd3dtYBv7k5PLyCOEOGXWywUEP3MObXAUcCMBSvzs62qMFKDV0if4ji+rpYLIJhaxcbzPlxzK+uLi5ubBz2AS8z7MbXzGepX+L7+gqFAjLsIcM5TsL8Un9T8oVSqbS3t7dSTFGDqYDxCwtzc8DnmCGVOscGs4MckvjC3OzsbC6XWyqVNsFAFLs/zFog7Y/w+RwyLG1Khs9mLZDx8/PRaDSHFZugoAZjvlvOR6Mzvb29x8fHS0s4CWRInf80FIwp+RlqOMaGoxWkMG5Cv5Kfnp5KJpMJ0QCKlHETfsl5wKeQIJkARYYYQGHEj0j8DOGxAAyZDBja25HAqAlj8v0RHgqFiAAZlrHhyGXUAjUPIYiG5XZQGDWhT1F/iPKCMCk3tOs/rXbF/qGQz+9wu12dvDAZDCbCCSRACpuuwE3nj/C8h/3dFhCCwWA4HIlEkMGhK+iU56/4zI0F4Qwx6AogAbw/4t3KJRsxkBzsOrxXxqvOSm5wa9EQDjpAwHeqV11YgAyR7zqCUfEAfFrLAZZCJKJ9kHapgZoHZReLiHi01jmX2AC/doYu0aBdwyi7QSG9LvvENmiterUnQB50GsLaNTjEG6A/6zwzaBXJTlA9AlLYBGYYUa15WAJJfZ7jBphBvcsAK0BvzHB4BWRACtUKK4A34jnOzwzv9/GzBPQvOw67QA3vNvIyPmDMw2ERQTCsPMkA8NPoDdObISl8NAdFCh46gkZHyMImCEQh/7aX8gPmPLxbzCBl20l+RKwUwIpACrFfbsZr31JVeAVqoJfGy34E9F/bd+GhBgEPg53xGs+YXriYAU0NT/PXeUW0w8EM3Zyr9f3lOTg4fqq1+lm4icDHEd7kBmiFF58mz9n40IDL2r8yqiQCvN/+D+aPcPZ+RgT3AAAAAElFTkSuQmCC'
+
+const AGENT_BRAND_ICONS = {
+  claude: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#D97757" fill-rule="nonzero" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>',
+  codex: '<svg viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/></svg>',
+  antigravity: `<img class="agent-brand-img" src="${AGENT_BRAND_ANTIGRAVITY_URI}" alt="" aria-hidden="true" draggable="false" />`
+}
+
+function normalizeBrandAgent(agent) {
+  const clean = String(agent ?? '').trim().toLowerCase()
+  if (clean === 'claude' || clean === 'claude-code') return 'claude'
+  if (clean === 'codex') return 'codex'
+  if (clean === 'antigravity' || clean === 'agy') return 'antigravity'
+  return ''
+}
+
+function renderAgentBrandBadge(agent, size = 14, extraCls = '') {
+  const key = normalizeBrandAgent(agent)
+  if (!key || !Object.hasOwn(AGENT_BRAND_ICONS, key)) return ''
+  const dim = Math.max(10, Math.round(Number(size) || 14))
+  const label = key === 'antigravity' ? 'Antigravity' : key === 'codex' ? 'Codex' : 'Claude'
+  const cls = `agent-brand-icon agent-brand-${key}${extraCls ? ` ${extraCls}` : ''}`
+  return `<span class="${cls}" data-brand-agent="${key}" style="width:${dim}px;height:${dim}px" title="${label}" aria-hidden="true">${AGENT_BRAND_ICONS[key]}</span>`
+}
+
 function stripEmojiText(text) {
   return String(text ?? '')
     .replace(EMOJI_STRIP_RE, '')
@@ -365,7 +390,13 @@ const state = {
   catalog: null,
   guard: null,
   guardFetchedAt: 0,
-  guardEditorAgent: 'antigravity',
+  guardSelectedAgent: null,
+  get guardEditorAgent() {
+    return this.guardSelectedAgent
+  },
+  set guardEditorAgent(val) {
+    this.guardSelectedAgent = ['antigravity', 'codex', 'claude'].includes(val) ? val : null
+  },
   guardDraftByAgent: {},
   guardDirtyFieldsByAgent: {},
   guardPendingByAgent: {},
@@ -386,7 +417,9 @@ const state = {
   lastRoutesNoticeAt: 0,
   memoryState: null,
   memorySummary: null,
+  memoryCategory: 'all',
   memoryFilter: 'all',
+  memorySort: 'memory_desc',
   memoryBusyAction: ''
 }
 
@@ -1503,9 +1536,15 @@ function renderCockpitCardParts(row, mode = 'overview', idx = 0) {
     `
     : '<div class="cockpit-odo-bar is-empty" aria-hidden="true"></div>'
 
+  const brandKey = normalizeBrandAgent(row?.agent)
+  const clientEmblemHtml = brandKey
+    ? `<span class="cockpit-client-emblem" data-cockpit-client="${brandKey}" title="${esc(GUARD_LABELS[brandKey] || brandKey)}" aria-hidden="true">${renderAgentBrandBadge(brandKey, 14)}</span>`
+    : ''
+
   const bodyHtml = `
     ${headerHtml}
     <div class="cockpit-cluster">
+      ${clientEmblemHtml}
       <div class="cockpit-dial cockpit-dial-tps">${renderTpsGaugeSvg(row, uid)}</div>
       <div class="cockpit-center">
         <div class="cockpit-gear ${gear.cls}">
@@ -2404,20 +2443,125 @@ function mergeGuardRules(map, revision) {
     }
   }
 }
+function getSelectedGuardAgent() {
+  if (GUARD_AGENTS.includes(state.guardSelectedAgent)) return state.guardSelectedAgent
+  if (state.guardSelectedAgent === undefined && GUARD_AGENTS.includes(state.guardEditorAgent)) return state.guardEditorAgent
+  return null
+}
+
+function ensureGuardTabBrandIcons() {
+  for (const button of document.querySelectorAll('#guard-agent-tabs [data-guard-agent]')) {
+    const key = normalizeBrandAgent(button.dataset?.guardAgent)
+    if (!key) continue
+    if (button.querySelector?.('[data-guard-brand]')) continue
+    if (typeof document.createElement !== 'function') continue
+    const brandWrap = document.createElement('span')
+    brandWrap.className = 'guard-agent-brand'
+    if (brandWrap.dataset) brandWrap.dataset.guardBrand = key
+    brandWrap.innerHTML = renderAgentBrandBadge(key, 14)
+    const strong = button.querySelector?.('strong')
+    if (strong && typeof button.insertBefore === 'function' && strong.parentNode === button) {
+      button.insertBefore(brandWrap, strong)
+    } else if (typeof button.appendChild === 'function') {
+      button.appendChild(brandWrap)
+    }
+  }
+}
+
+function ensureGuardCollapsedHint() {
+  const existing = $('[data-guard-collapsed-hint="1"]') || $('[data-guard-collapsed-hint]')
+  if (existing) return existing
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const tabs = $('#guard-agent-tabs')
+  const editor = $('#guard-rule-editor')
+  const parent = tabs?.parentNode || editor?.parentNode
+  if (!parent || typeof parent.insertBefore !== 'function') return null
+  const hint = document.createElement('div')
+  hint.className = 'guard-collapsed-hint'
+  if (hint.dataset) hint.dataset.guardCollapsedHint = '1'
+  hint.textContent = '点击上方任意客户端展开压缩设置，并仅显示该端会话 · 当前显示全部会话'
+  if (editor && editor.parentNode === parent) {
+    parent.insertBefore(hint, editor)
+  } else if (typeof parent.appendChild === 'function') {
+    parent.appendChild(hint)
+  }
+  return hint
+}
+
+function ensureGuardCollapseButton() {
+  const editor = $('#guard-rule-editor')
+  if (!editor || typeof editor.querySelector !== 'function') return null
+  const existing = editor.querySelector('[data-guard-collapse]')
+  if (existing) return existing
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const head = editor.querySelector('.guard-editor-head')
+  if (!head || typeof head.appendChild !== 'function') return null
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'btn btn-ghost btn-xs guard-collapse-btn'
+  if (btn.dataset) btn.dataset.guardCollapse = '1'
+  btn.setAttribute?.('aria-label', '收起设置')
+  btn.innerHTML = `${iconSvg('chevron-up')}<span>收起设置</span>`
+  const toggleLabel = head.querySelector?.('label.toggle')
+  if (toggleLabel && typeof head.insertBefore === 'function' && toggleLabel.parentNode === head) {
+    head.insertBefore(btn, toggleLabel)
+  } else {
+    head.appendChild(btn)
+  }
+  return btn
+}
+
+function selectGuardAgent(agent, options = {}) {
+  const target = agent === null ? null : (GUARD_AGENTS.includes(agent) ? agent : null)
+  if (agent !== null && !target) return
+  const prev = getSelectedGuardAgent()
+  if (prev) void flushGuardRule(prev)
+  const shouldToggle = options.toggle !== false
+  const next = shouldToggle && target !== null && target === prev ? null : target
+  state.guardSelectedAgent = next
+  const editor = $('#guard-rule-editor')
+  if (editor && typeof editor.querySelectorAll === 'function') {
+    for (const element of editor.querySelectorAll('[data-invalid]')) delete element.dataset.invalid
+  }
+  renderGuardTab()
+  if (options.focus && next) {
+    const tabs = $('#guard-agent-tabs')
+    tabs?.querySelector?.(`[data-guard-agent="${next}"]`)?.focus?.()
+  }
+}
+
 function renderGuardEditor() {
   mergeGuardRules(state.guard?.compactRulesByAgent, state.guard?.guardConfigRevision)
-  const agent = state.guardEditorAgent
-  const draft = state.guardDraftByAgent[agent] || GUARD_DEFAULTS[agent]
-  for (const button of document.querySelectorAll('#guard-agent-tabs [data-guard-agent]')) {
+  ensureGuardTabBrandIcons()
+  const collapsedHint = ensureGuardCollapsedHint()
+  ensureGuardCollapseButton()
+  const agent = getSelectedGuardAgent()
+  const tabButtons = Array.from(document.querySelectorAll('#guard-agent-tabs [data-guard-agent]'))
+  tabButtons.forEach((button, idx) => {
     const key = button.dataset.guardAgent, rule = state.guardDraftByAgent[key] || GUARD_DEFAULTS[key]
-    const selected = key === agent
+    const selected = agent !== null && key === agent
     button.setAttribute('aria-selected', String(selected))
-    button.tabIndex = selected ? 0 : -1
-    button.classList.toggle('is-disabled', !rule.enabled)
-    button.querySelector('small').textContent = rule.enabled
-      ? `${rule.idleGateEnabled ? `静默 ${rule.idleGateMinutes}m` : '即时'} · ${rule.maxContextTokens / 1000}k / ${rule.maxTurnsInterval}轮`
-      : '已关'
+    button.classList?.toggle?.('active', selected)
+    button.tabIndex = selected || (agent === null && idx === 0) ? 0 : -1
+    button.classList?.toggle?.('is-disabled', !rule.enabled)
+    const small = button.querySelector?.('small')
+    if (small) {
+      small.textContent = rule.enabled
+        ? `${rule.idleGateEnabled ? `静默 ${rule.idleGateMinutes}m` : '即时'} · ${rule.maxContextTokens / 1000}k / ${rule.maxTurnsInterval}轮`
+        : '已关'
+    }
+  })
+
+  const editor = $('#guard-rule-editor')
+  if (!agent) {
+    editor?.classList?.add?.('hidden')
+    collapsedHint?.classList?.remove?.('hidden')
+    return
   }
+  editor?.classList?.remove?.('hidden')
+  collapsedHint?.classList?.add?.('hidden')
+
+  const draft = state.guardDraftByAgent[agent] || GUARD_DEFAULTS[agent]
   $('#guard-rule-title').textContent = GUARD_LABELS[agent]
   $('#guard-rule-location').textContent = !draft.enabled ? '已关闭' : agent === 'codex' && draft.syncNativeConfig && !draft.idleGateEnabled ? '原生阈值' : draft.action === 'remind' ? '仅提醒' : '自动压缩'
   $('#guard-balanced-summary').textContent = `${GUARD_DEFAULTS[agent].maxContextTokens / 1000}k / ${GUARD_DEFAULTS[agent].maxTurnsInterval}轮`
@@ -2504,25 +2648,30 @@ async function flushGuardRule(agent) {
 }
 function bindGuardEditor() {
   const tabs = $('#guard-agent-tabs'), editor = $('#guard-rule-editor')
-  function selectAgent(agent, focus = false) {
-    if (!GUARD_AGENTS.includes(agent)) return
-    void flushGuardRule(state.guardEditorAgent)
-    state.guardEditorAgent = agent
-    for (const element of editor.querySelectorAll('[data-invalid]')) delete element.dataset.invalid
-    renderGuardEditor()
-    if (focus) tabs.querySelector(`[data-guard-agent="${agent}"]`).focus()
-  }
-  tabs.addEventListener('click', event => { const button = event.target.closest('[data-guard-agent]'); if (button) selectAgent(button.dataset.guardAgent) })
+  ensureGuardTabBrandIcons()
+  ensureGuardCollapsedHint()
+  ensureGuardCollapseButton()
+  tabs.addEventListener('click', event => {
+    const button = event.target?.closest?.('[data-guard-agent]')
+    if (button) selectGuardAgent(button.dataset.guardAgent, { toggle: true })
+  })
   tabs.addEventListener('keydown', event => {
     if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return
     event.preventDefault()
-    const at = GUARD_AGENTS.indexOf(state.guardEditorAgent)
-    selectAgent(GUARD_AGENTS[(at + (event.key === 'ArrowRight' ? 1 : 2)) % 3], true)
+    const current = getSelectedGuardAgent()
+    if (!current) {
+      selectGuardAgent(event.key === 'ArrowRight' ? GUARD_AGENTS[0] : GUARD_AGENTS[GUARD_AGENTS.length - 1], { toggle: false, focus: true })
+      return
+    }
+    const at = GUARD_AGENTS.indexOf(current)
+    selectGuardAgent(GUARD_AGENTS[(at + (event.key === 'ArrowRight' ? 1 : 2)) % 3], { toggle: false, focus: true })
   })
   function readInput(event, immediate = false) {
-    const element = event.target.closest('[data-rule-field]')
+    const agent = getSelectedGuardAgent()
+    if (!agent) return
+    const element = event.target?.closest?.('[data-rule-field]')
     if (!element || element.disabled) return
-    const field = element.dataset.ruleField, agent = state.guardEditorAgent
+    const field = element.dataset.ruleField
     let value = element.type === 'checkbox' ? element.checked : element.value
     if (field in GUARD_RANGES) {
       const scale = ['k', 'seconds'].includes(element.dataset.unit) ? 1000 : 1
@@ -2543,15 +2692,23 @@ function bindGuardEditor() {
   editor.addEventListener('change', event => { readInput(event, true) })
   editor.addEventListener('focusout', event => { readInput(event, true) })
   editor.addEventListener('keydown', event => {
+    const agent = getSelectedGuardAgent()
+    if (!agent) return
     if (event.target.id !== 'guard-rule-context-range' || !event.shiftKey || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return
     event.preventDefault()
-    const agent = state.guardEditorAgent, current = state.guardDraftByAgent[agent].maxContextTokens
+    const current = state.guardDraftByAgent[agent].maxContextTokens
     queueGuardPatch(agent, { maxContextTokens: Math.max(20000, Math.min(1000000, current + (event.key === 'ArrowRight' ? 10000 : -10000))) }, true)
   })
   editor.addEventListener('click', event => {
-    const agent = state.guardEditorAgent, draft = state.guardDraftByAgent[agent] || GUARD_DEFAULTS[agent]
-    const step = event.target.closest('[data-rule-step]'), preset = event.target.closest('[data-guard-preset]')
-    const idlePreset = event.target.closest('[data-idle-preset]')
+    if (event.target?.closest?.('[data-guard-collapse]')) {
+      selectGuardAgent(null, { toggle: false })
+      return
+    }
+    const agent = getSelectedGuardAgent()
+    if (!agent) return
+    const draft = state.guardDraftByAgent[agent] || GUARD_DEFAULTS[agent]
+    const step = event.target?.closest?.('[data-rule-step]'), preset = event.target?.closest?.('[data-guard-preset]')
+    const idlePreset = event.target?.closest?.('[data-idle-preset]')
     if (idlePreset && !idlePreset.disabled) {
       delete $('#guard-rule-idle-minutes').dataset.invalid
       queueGuardPatch(agent, { idleGateMinutes: Number(idlePreset.dataset.idlePreset) }, true)
@@ -2566,10 +2723,13 @@ function bindGuardEditor() {
       queueGuardPatch(agent, { maxContextTokens: values[0], maxTurnsInterval: values[1] }, true)
     }
   })
-  $('#guard-rule-retry').addEventListener('click', () => { void flushGuardRule(state.guardEditorAgent) })
+  $('#guard-rule-retry').addEventListener('click', () => {
+    const agent = getSelectedGuardAgent()
+    if (agent) void flushGuardRule(agent)
+  })
   $('#guard-rule-reset').addEventListener('click', async () => {
-    const agent = state.guardEditorAgent
-    if (state.guardSavingByAgent[agent]) return
+    const agent = getSelectedGuardAgent()
+    if (!agent || state.guardSavingByAgent[agent]) return
     clearTimeout(guardSaveTimers[agent])
     const versions = { ...state.guardLocalSeqByAgent[agent] }
     state.guardSavingByAgent[agent] = true
@@ -2772,29 +2932,48 @@ function renderGuardTab() {
       : `展示运行中与等静默会话，已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
   }
 
-  const online = (g?.onlineSessions || []).filter(row =>
+  const allOnline = (g?.onlineSessions || []).filter(row =>
     row.isActivelyRunning || row.compactStatus === 'waiting_idle' || Boolean(row.idleBlockedReason) ||
     (showWaiting && (row.liveState === 'waiting' || row.liveState === 'blocked'))
   )
+  const selectedAgent = getSelectedGuardAgent()
+  const online = selectedAgent
+    ? allOnline.filter(row => normalizeBrandAgent(row.agent) === selectedAgent)
+    : allOnline
   syncGuardTicker(online)
   const shownWaitingCount = showWaiting
     ? online.filter(row => !row.isActivelyRunning && (row.liveState === 'waiting' || row.liveState === 'blocked')).length
     : 0
-  $('#online-count-badge').textContent = shownWaitingCount > 0
-    ? `活跃 ${online.length}（含 ${shownWaitingCount} 等待）· 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
-    : `活跃 ${online.length} · 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+  if (selectedAgent) {
+    const selectedLabel = GUARD_LABELS[selectedAgent] || selectedAgent
+    $('#online-count-badge').textContent = `仅显示 ${selectedLabel} · ${online.length} 条（全部活跃 ${allOnline.length} · 已隐藏 ${hiddenIdleCount} 个闲置/历史）`
+  } else {
+    $('#online-count-badge').textContent = shownWaitingCount > 0
+      ? `活跃 ${online.length}（含 ${shownWaitingCount} 等待）· 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+      : `活跃 ${online.length} · 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+  }
 
   const waterList = $('#online-waterline-list')
   if (!online.length) {
-    const waitingExtra = !showWaiting && waitingCount > 0
-      ? `（另有 ${waitingCount} 个等待输入会话未展开）`
-      : ''
-    waterList.innerHTML = `
-      <div class="empty-state guard-empty-state">
-        <div class="guard-empty-title">当前无运行中会话</div>
-        <div class="muted-text">已隐藏 ${hiddenIdleCount} 个闲置/历史会话${waitingExtra}；历史会话账单可在「总览」页签查看</div>
-      </div>
-    `
+    if (selectedAgent) {
+      const selectedLabel = GUARD_LABELS[selectedAgent] || selectedAgent
+      waterList.innerHTML = `
+        <div class="empty-state guard-empty-state" data-guard-filtered-empty="${esc(selectedAgent)}">
+          <div class="guard-empty-title">当前无在线 ${esc(selectedLabel)} 会话</div>
+          <div class="muted-text">全部活跃 ${allOnline.length} 条 · 再次点击「${esc(selectedLabel)}」或点击「收起设置」可恢复查看全部 3 端会话</div>
+        </div>
+      `
+    } else {
+      const waitingExtra = !showWaiting && waitingCount > 0
+        ? `（另有 ${waitingCount} 个等待输入会话未展开）`
+        : ''
+      waterList.innerHTML = `
+        <div class="empty-state guard-empty-state">
+          <div class="guard-empty-title">当前无运行中会话</div>
+          <div class="muted-text">已隐藏 ${hiddenIdleCount} 个闲置/历史会话${waitingExtra}；历史会话账单可在「总览」页签查看</div>
+        </div>
+      `
+    }
   } else {
     patchCockpitList(waterList, online, 'guard')
   }
@@ -3444,13 +3623,28 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
 }
 
 const MEMORY_KIND_META = {
-  chat: { label: '对话进程', icon: 'message-square' },
-  terminal: { label: '死终端', icon: 'terminal' },
-  browser_tab: { label: '旧预览页', icon: 'globe' },
-  worker: { label: '已结算 Worker', icon: 'bot' },
-  look_around: { label: '巡检残影', icon: 'eye' },
-  worktree_holdout: { label: '钉子户工作树', icon: 'folder' }
+  chat: { label: '对话会话', icon: 'message-square' },
+  terminal: { label: '终端进程', icon: 'terminal' },
+  browser_tab: { label: '网页页签', icon: 'globe' },
+  worker: { label: '后台 Worker', icon: 'bot' },
+  look_around: { label: '巡检会话', icon: 'eye' },
+  worktree_holdout: { label: '改码工作树', icon: 'folder' }
 }
+
+const MEMORY_CATEGORY_DEFS = [
+  { key: 'all', label: '全部' },
+  { key: 'chat', label: '对话会话' },
+  { key: 'worker', label: '后台 Worker' },
+  { key: 'terminal', label: '终端进程' },
+  { key: 'browser_tab', label: '网页页签' },
+  { key: 'worktree_holdout', label: '改码工作树' }
+]
+
+const MEMORY_SORT_DEFS = [
+  { key: 'memory_desc', label: '按占用度' },
+  { key: 'cpu_desc', label: 'CPU 活跃' },
+  { key: 'reclaim_first', label: '可清理优先' }
+]
 
 const MEMORY_TIER_META = {
   T0: { label: 'T0 即焚', cls: 'pill-ok' },
@@ -3519,12 +3713,101 @@ function ensureMemoryViewContainer() {
   return section
 }
 
+function matchesMemoryCategory(item, category) {
+  if (!category || category === 'all') return true
+  if (category === 'chat') return item?.kind === 'chat' || item?.kind === 'look_around'
+  return item?.kind === category
+}
+
 function filterMemoryItems(items, filter) {
   const list = Array.isArray(items) ? items : []
-  if (filter === 'reclaimable') return list.filter(item => Boolean(item?.canReclaim))
+  if (filter === 'reclaimable') return list.filter(item => item?.canReclaim === true)
   if (filter === 'shielded') return list.filter(item => item?.tier === 'PROTECTED' || (Array.isArray(item?.shields) && item.shields.length > 0))
   if (filter === 'holdout') return list.filter(item => item?.tier === 'T2' || item?.kind === 'worktree_holdout')
   return list
+}
+
+function sortMemoryItems(items, sortBy = 'memory_desc') {
+  const list = [...(Array.isArray(items) ? items : [])]
+  const reclaimRank = (item) => {
+    if (item?.canReclaim) return item.tier === 'T0' ? 3 : 2
+    return item?.tier === 'T2' ? 1 : 0
+  }
+  list.sort((a, b) => {
+    const aMem = Number(a?.memoryBytes) || 0
+    const bMem = Number(b?.memoryBytes) || 0
+    const aCpu = Number(a?.cpuPct) || 0
+    const bCpu = Number(b?.cpuPct) || 0
+    const aRec = a?.canReclaim ? 1 : 0
+    const bRec = b?.canReclaim ? 1 : 0
+    if (sortBy === 'cpu_desc') {
+      return (bCpu - aCpu) || (bMem - aMem) || (bRec - aRec)
+    }
+    if (sortBy === 'reclaim_first') {
+      return (reclaimRank(b) - reclaimRank(a)) || (bMem - aMem) || (bCpu - aCpu)
+    }
+    return (bMem - aMem) || (bCpu - aCpu) || (bRec - aRec)
+  })
+  return list
+}
+
+function renderOrcaMemorySplitHtml(summary) {
+  const agentBytes = Math.max(0, Number(summary?.orcaAgentBytes) || 0)
+  const rawMain = Math.max(0, Number(summary?.orcaAppMainBytes) || 0)
+  const rawRenderer = Math.max(0, Number(summary?.orcaAppRendererBytes) || 0)
+  const rawOther = Math.max(0, Number(summary?.orcaAppOtherBytes) || 0)
+  const rawTerminal = Math.max(0, Number(summary?.orcaTerminalBytes) || 0)
+  const hasAppSplit = (rawMain + rawRenderer + rawOther) > 0
+  const rendererBytes = hasAppSplit ? rawRenderer : Math.max(0, Number(summary?.orcaAppBytes) || 0)
+  const mainBytes = hasAppSplit ? rawMain : 0
+  const otherTermBytes = rawOther + rawTerminal
+  const segments = [
+    { key: 'agent', label: 'Agent 会话', bytes: agentBytes, color: '#8b5cf6', tip: `Agent 进程树实占 ${fmtBytes(agentBytes)}` },
+    { key: 'renderer', label: '界面与网页渲染', bytes: rendererBytes, color: '#38bdf8', tip: `Orca UI 与浏览器渲染进程 ${fmtBytes(rendererBytes)}` },
+    { key: 'main', label: '主进程', bytes: mainBytes, color: '#10b981', tip: `Orca 主进程 ${fmtBytes(mainBytes)}` },
+    {
+      key: 'other_terminal',
+      label: '终端与辅助服务',
+      bytes: otherTermBytes,
+      color: '#f59e0b',
+      tip: `GPU/网络/辅助 ${fmtBytes(rawOther)} · 托管终端 ${fmtBytes(rawTerminal)}`
+    }
+  ]
+  const segTotal = segments.reduce((sum, seg) => sum + seg.bytes, 0)
+  const pctDenom = Math.max(Number(summary?.orcaTotalBytes) || 0, segTotal, 1)
+  const barHtml = segTotal > 0
+    ? segments.filter(seg => seg.bytes > 0).map(seg => {
+        const widthPct = (seg.bytes / segTotal) * 100
+        return `<span class="memory-split-seg" data-memory-seg="${seg.key}" style="width:${widthPct.toFixed(2)}%;background:${seg.color}" title="${esc(seg.tip)}"></span>`
+      }).join('')
+    : `<span class="memory-split-seg" style="width:100%;background:var(--border)"></span>`
+
+  const legendHtml = segments.map(seg => {
+    const sharePct = segTotal > 0 ? Math.round((seg.bytes / pctDenom) * 100) : 0
+    return `
+      <div class="memory-split-cell" data-memory-legend="${seg.key}" title="${esc(seg.tip)}">
+        <div class="memory-split-cell-top">
+          <span class="memory-split-dot" style="background:${seg.color}"></span>
+          <span class="memory-split-name">${esc(seg.label)}</span>
+        </div>
+        <div class="memory-split-cell-val mono">
+          <strong>${esc(fmtBytes(seg.bytes))}</strong>
+          <span>${sharePct}%</span>
+        </div>
+      </div>
+    `
+  }).join('')
+
+  return `
+    <div class="memory-orca-split" data-memory-breakdown="1">
+      <div class="memory-split-head">
+        <span>Orca 总占用四段构成</span>
+        <strong class="mono">${esc(fmtBytes(summary?.orcaTotalBytes || segTotal))}</strong>
+      </div>
+      <div class="memory-split-bar" aria-label="Orca 总占用四段比例条">${barHtml}</div>
+      <div class="memory-split-legend">${legendHtml}</div>
+    </div>
+  `
 }
 
 function renderMemoryItemCardHtml(item) {
@@ -3533,8 +3816,11 @@ function renderMemoryItemCardHtml(item) {
   const shields = Array.isArray(item.shields) ? item.shields : []
   const isHoldout = item.kind === 'worktree_holdout' || item.tier === 'T2'
   const isBusy = Boolean(state.memoryBusyAction)
-  const memText = item.memoryBytes > 0 ? fmtBytes(item.memoryBytes) : '—'
+  const isSharedBrowser = item.kind === 'browser_tab' && !(Number(item.memoryBytes) > 0)
+  const memText = Number(item.memoryBytes) > 0 ? fmtBytes(item.memoryBytes) : (isSharedBrowser ? '共享渲染进程' : '—')
   const cpuText = `${Number(item.cpuPct || 0).toFixed(1)}%`
+  const canOpen = item.canOpenWindow === true || isHoldout
+  const openLabel = item.openLabel || (isHoldout ? '跳转工作区' : '跳转窗口')
 
   const shieldsHtml = shields.length
     ? `<div class="memory-shield-list">${shields.map(badge => `
@@ -3552,12 +3838,16 @@ function renderMemoryItemCardHtml(item) {
     ? `<div class="memory-t1-note">保留 100% 聊天记录，发消息自动唤醒</div>`
     : ''
 
+  const titleHtml = canOpen
+    ? `<button type="button" class="memory-item-title-btn" data-memory-open="${esc(item.id)}" data-open-mode="default" title="${esc(openLabel)}: ${esc(item.title)}"><span class="memory-item-title-text">${esc(item.title)}</span><span class="memory-item-open-icon" aria-hidden="true">${iconSvg('arrow-up-right')}</span></button>`
+    : `<div class="memory-item-title" title="${esc(item.title)}">${esc(item.title)}</div>`
+
   let actionsHtml = ''
   if (isHoldout) {
     actionsHtml = `
       <div class="memory-item-actions">
-        <button type="button" class="btn btn-secondary btn-xs" data-memory-holdout="${esc(item.id)}" data-holdout-mode="workspace" ${isBusy ? 'disabled' : ''}>${iconSvg('folder')}<span>跳转工作区</span></button>
-        <button type="button" class="btn btn-accent-soft btn-xs" data-memory-holdout="${esc(item.id)}" data-holdout-mode="diff" ${isBusy ? 'disabled' : ''}>${iconSvg('diff')}<span>查看未提交 Diff</span></button>
+        <button type="button" class="btn btn-secondary btn-xs" data-memory-open="${esc(item.id)}" data-open-mode="default" ${isBusy ? 'disabled' : ''}>${iconSvg('folder')}<span>${esc(openLabel)}</span></button>
+        <button type="button" class="btn btn-accent-soft btn-xs" data-memory-open="${esc(item.id)}" data-open-mode="diff" ${isBusy ? 'disabled' : ''}>${iconSvg('diff')}<span>查看未提交 Diff</span></button>
       </div>
     `
   } else {
@@ -3575,8 +3865,12 @@ function renderMemoryItemCardHtml(item) {
     const reclaimBusy = state.memoryBusyAction === item.id
     const pinLabel = item.pinned ? '解锁' : '锁定'
     const actionLabel = reclaimBusy ? '处理中…' : (item.actionLabel || (item.tier === 'T1' ? '安全休眠' : '释放'))
+    const openBtnHtml = canOpen
+      ? `<button type="button" class="btn btn-secondary btn-xs memory-open-btn" data-memory-open="${esc(item.id)}" data-open-mode="default" ${isBusy ? 'disabled' : ''}>${iconSvg('arrow-up-right')}<span>${esc(openLabel)}</span></button>`
+      : ''
     actionsHtml = `
       <div class="memory-item-actions">
+        ${openBtnHtml}
         <button type="button" class="btn btn-ghost btn-xs memory-pin-btn ${item.pinned ? 'is-pinned' : ''}" data-memory-pin="${esc(item.id)}" aria-pressed="${item.pinned ? 'true' : 'false'}" title="${item.pinned ? '解除锁定，允许参与回收' : '锁定对象，挂入免死金牌'}" ${isBusy ? 'disabled' : ''}>${iconSvg(item.pinned ? 'unlock' : 'lock')}<span>${pinLabel}</span></button>
         <button type="button" class="btn ${reclaimCls} btn-xs" data-memory-reclaim="${esc(item.id)}" title="${esc(reclaimTitle)}" ${(!item.canReclaim || isBusy) ? 'disabled' : ''}>${item.tier === 'T1' && item.canReclaim ? iconSvg('moon') : ''}<span>${esc(actionLabel)}</span></button>
       </div>
@@ -3589,14 +3883,14 @@ function renderMemoryItemCardHtml(item) {
         <div class="memory-item-badges">
           <span class="pill pill-compact ${tierMeta.cls}">${esc(tierMeta.label)}</span>
           <span class="pill pill-compact pill-muted">${iconSvg(kindMeta.icon)}<span>${esc(kindMeta.label)}</span></span>
-          ${item.agent ? `<span class="pill pill-compact pill-info mono">${esc(item.agent)}</span>` : ''}
+          ${item.agent ? `<span class="pill pill-compact pill-info mono memory-agent-pill">${renderAgentBrandBadge(item.agent, 12)}<span>${esc(item.agent)}</span></span>` : ''}
         </div>
         <div class="memory-item-stats mono">
-          <span class="memory-stat-mem">${esc(memText)}</span>
+          <span class="memory-stat-mem ${isSharedBrowser ? 'is-shared' : ''}">${esc(memText)}</span>
           <span class="memory-stat-cpu">CPU ${esc(cpuText)}</span>
         </div>
       </div>
-      <div class="memory-item-title" title="${esc(item.title)}">${esc(item.title)}</div>
+      ${titleHtml}
       ${item.subtitle ? `<div class="memory-item-subtitle mono" title="${esc(item.subtitle)}">${esc(item.subtitle)}</div>` : ''}
       ${item.reason ? `<div class="memory-item-reason">${esc(item.reason)}</div>` : ''}
       ${t1NoteHtml}
@@ -3615,6 +3909,10 @@ function renderMemoryViewHtml() {
     hostUsagePct: 0,
     orcaTotalBytes: 0,
     orcaAppBytes: 0,
+    orcaAppMainBytes: 0,
+    orcaAppRendererBytes: 0,
+    orcaAppOtherBytes: 0,
+    orcaTerminalBytes: 0,
     orcaAgentBytes: 0,
     reclaimableBytes: 0,
     t0Count: 0,
@@ -3645,25 +3943,56 @@ function renderMemoryViewHtml() {
       ? `<span class="pill pill-danger">${iconSvg('alert-triangle')}<span>高压弹性回收中</span></span>`
       : `<span class="pill pill-ok">${iconSvg('check')}<span>正常巡航</span></span>`
 
-  const reclaimableItems = filterMemoryItems(items, 'reclaimable')
-  const shieldedItems = filterMemoryItems(items, 'shielded')
-  const holdoutItems = filterMemoryItems(items, 'holdout')
-  const filteredItems = filterMemoryItems(items, state.memoryFilter)
-  const smartCount = reclaimableItems.length || ((Number(summary.t0Count) || 0) + (Number(summary.t1Count) || 0))
+  const activeCategory = state.memoryCategory || 'all'
+  const activeFilter = state.memoryFilter || 'all'
+  const activeSort = state.memorySort || 'memory_desc'
+
+  const categoryItems = items.filter(item => matchesMemoryCategory(item, activeCategory))
+  const reclaimableAll = filterMemoryItems(items, 'reclaimable')
+  const reclaimableInCat = filterMemoryItems(categoryItems, 'reclaimable')
+  const shieldedInCat = filterMemoryItems(categoryItems, 'shielded')
+  const filteredItems = sortMemoryItems(filterMemoryItems(categoryItems, activeFilter), activeSort)
+  const smartCount = Array.isArray(memState?.items)
+    ? reclaimableAll.length
+    : ((Number(summary.t0Count) || 0) + (Number(summary.t1Count) || 0))
   const isBusy = Boolean(state.memoryBusyAction) || Boolean(summary.scanning)
 
-  const filterDefs = [
-    ['all', '全部', items.length],
-    ['reclaimable', '可回收', reclaimableItems.length],
-    ['shielded', '免死金牌', shieldedItems.length],
-    ['holdout', '钉子户体检', holdoutItems.length]
+  const categoryPillsHtml = MEMORY_CATEGORY_DEFS.map(cat => {
+    const matched = items.filter(item => matchesMemoryCategory(item, cat.key))
+    const sumBytes = matched.reduce((sum, item) => sum + (Number(item?.memoryBytes) || 0), 0)
+    const active = activeCategory === cat.key
+    return `
+      <button type="button" class="memory-cat-pill ${active ? 'active' : ''}" data-memory-category="${cat.key}" aria-pressed="${active ? 'true' : 'false'}">
+        <span>${esc(cat.label)}</span>
+        <span class="memory-cat-count mono">${matched.length}</span>
+        ${sumBytes > 0 ? `<span class="memory-cat-mem mono">${esc(fmtBytes(sumBytes))}</span>` : ''}
+      </button>
+    `
+  }).join('')
+
+  const statusDefs = [
+    ['all', '全部', categoryItems.length],
+    ['reclaimable', '可清理', reclaimableInCat.length],
+    ['shielded', '免死保护', shieldedInCat.length]
   ]
-  const filtersHtml = filterDefs.map(([key, label, count]) => `
-    <button type="button" class="chip-btn memory-filter-btn ${state.memoryFilter === key ? 'active' : ''}" data-memory-filter="${key}" aria-pressed="${state.memoryFilter === key ? 'true' : 'false'}">
-      <span class="memory-filter-label">${esc(label)}</span>
-      <span class="memory-filter-count mono">${count}</span>
-    </button>
-  `).join('')
+  const statusFiltersHtml = statusDefs.map(([key, label, count]) => {
+    const active = activeFilter === key
+    return `
+      <button type="button" class="chip-btn memory-filter-btn ${active ? 'active' : ''}" data-memory-status="${key}" data-memory-filter="${key}" aria-pressed="${active ? 'true' : 'false'}">
+        <span class="memory-filter-label">${esc(label)}</span>
+        <span class="memory-filter-count mono">${count}</span>
+      </button>
+    `
+  }).join('')
+
+  const sortButtonsHtml = MEMORY_SORT_DEFS.map(opt => {
+    const active = activeSort === opt.key
+    return `
+      <button type="button" class="chip-btn memory-sort-btn ${active ? 'active' : ''}" data-memory-sort="${opt.key}" aria-pressed="${active ? 'true' : 'false'}">
+        <span>${esc(opt.label)}</span>
+      </button>
+    `
+  }).join('')
 
   const itemsHtml = filteredItems.length
     ? filteredItems.map(renderMemoryItemCardHtml).join('')
@@ -3725,6 +4054,7 @@ function renderMemoryViewHtml() {
           </div>
         </div>
       </div>
+      ${renderOrcaMemorySplitHtml(summary)}
       <div class="memory-action-bar">
         <button type="button" class="btn btn-primary btn-xs" data-memory-action="reclaim-smart" ${(isBusy || smartCount <= 0) ? 'disabled' : ''}>${iconSvg('zap')}<span>${state.memoryBusyAction === 'smart' ? '减负中…' : '一键智能减负'}</span></button>
         <button type="button" class="btn btn-secondary btn-xs" data-memory-action="refresh" ${isBusy ? 'disabled' : ''}>${iconSvg('refresh')}<span>${state.memoryBusyAction === 'refresh' || summary.scanning ? '扫描中…' : '立即重扫'}</span></button>
@@ -3732,8 +4062,18 @@ function renderMemoryViewHtml() {
       </div>
     </div>
 
-    <div class="memory-filter-bar" role="group" aria-label="内存对象分类筛选">
-      ${filtersHtml}
+    <div class="memory-controls-stack">
+      <div class="memory-category-bar" role="group" aria-label="内存对象类型筛选">
+        ${categoryPillsHtml}
+      </div>
+      <div class="memory-subbar">
+        <div class="memory-status-bar memory-filter-bar" role="group" aria-label="内存对象状态筛选">
+          ${statusFiltersHtml}
+        </div>
+        <div class="memory-sort-bar" role="group" aria-label="内存对象排序">
+          ${sortButtonsHtml}
+        </div>
+      </div>
     </div>
 
     <div class="memory-item-list" data-memory-item-list="1">
@@ -3878,6 +4218,17 @@ async function handleMemoryOpenHoldout(id, mode) {
   }
 }
 
+async function handleMemoryOpenItem(id, mode = 'default') {
+  if (!id || typeof orca === 'undefined' || !orca?.plugin?.request) return
+  const safeMode = mode === 'diff' ? 'diff' : 'default'
+  try {
+    const res = await orca.plugin.request('memory.openItem', { id, mode: safeMode })
+    showToast(res?.detail || (safeMode === 'diff' ? '已打开未提交 Diff' : '已跳转至目标窗口'), res?.ok ? 'ok' : 'warn')
+  } catch (err) {
+    showToast(`跳转窗口失败: ${err?.message || err}`, 'err')
+  }
+}
+
 function bindMemoryView(view) {
   if (!view || typeof view.addEventListener !== 'function' || view.dataset?.memoryBound === '1') return
   if (view.dataset) view.dataset.memoryBound = '1'
@@ -3890,13 +4241,36 @@ function bindMemoryView(view) {
       else if (action === 'open-settings') setSettingsOpen(true)
       return
     }
-    const filterBtn = e.target?.closest?.('[data-memory-filter]')
-    if (filterBtn) {
-      const nextFilter = filterBtn.dataset?.memoryFilter || 'all'
+    const catBtn = e.target?.closest?.('[data-memory-category]')
+    if (catBtn) {
+      const nextCat = catBtn.dataset?.memoryCategory || 'all'
+      if (state.memoryCategory !== nextCat) {
+        state.memoryCategory = nextCat
+        renderMemoryTab()
+      }
+      return
+    }
+    const statusBtn = e.target?.closest?.('[data-memory-status], [data-memory-filter]')
+    if (statusBtn) {
+      const nextFilter = statusBtn.dataset?.memoryStatus || statusBtn.dataset?.memoryFilter || 'all'
       if (state.memoryFilter !== nextFilter) {
         state.memoryFilter = nextFilter
         renderMemoryTab()
       }
+      return
+    }
+    const sortBtn = e.target?.closest?.('[data-memory-sort]')
+    if (sortBtn) {
+      const nextSort = sortBtn.dataset?.memorySort || 'memory_desc'
+      if (state.memorySort !== nextSort) {
+        state.memorySort = nextSort
+        renderMemoryTab()
+      }
+      return
+    }
+    const openBtn = e.target?.closest?.('[data-memory-open]')
+    if (openBtn) {
+      void handleMemoryOpenItem(openBtn.dataset?.memoryOpen, openBtn.dataset?.openMode)
       return
     }
     const pinBtn = e.target?.closest?.('[data-memory-pin]')
@@ -3921,12 +4295,16 @@ function ensureSettingsNavButton() {
   const nav = $('.panel-nav')
   if (!nav) return null
   const existing = nav.querySelector?.('[data-action="toggle-settings"]') || $('[data-action="toggle-settings"]')
-  if (existing) return existing
+  if (existing) {
+    if (existing.dataset && !existing.dataset.navSettings) existing.dataset.navSettings = '1'
+    return existing
+  }
   if (typeof nav.appendChild !== 'function') return null
   const btn = document.createElement('button')
   btn.type = 'button'
   btn.className = 'btn btn-secondary nav-settings-btn'
   btn.dataset.action = 'toggle-settings'
+  btn.dataset.navSettings = '1'
   btn.setAttribute('aria-label', '全局设置')
   btn.setAttribute('aria-pressed', String(state.settingsOpen))
   btn.title = '全局设置'

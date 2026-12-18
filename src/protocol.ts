@@ -328,6 +328,8 @@ export type MemoryCandidateItem = {
   canReclaim: boolean
   canHibernatePid: boolean
   attributionAmbiguous: boolean
+  canOpenWindow: boolean
+  openLabel: string
   actionLabel: string
   reason: string
   updatedAt: number | null
@@ -349,6 +351,10 @@ export type MemorySummary = {
   hostUsagePct: number
   orcaTotalBytes: number
   orcaAppBytes: number
+  orcaAppMainBytes: number
+  orcaAppRendererBytes: number
+  orcaAppOtherBytes: number
+  orcaTerminalBytes: number
   orcaAgentBytes: number
   reclaimableBytes: number
   t0Count: number
@@ -775,6 +781,7 @@ declare module 'orca' {
     'memory.reclaimSmart': { input: { includeT1?: boolean } | undefined; output: MemoryReclaimResult }
     'memory.setPin': { input: { id: string; pinned: boolean }; output: MemoryGovernanceState }
     'memory.openHoldout': { input: { id: string; mode: 'workspace' | 'diff' }; output: MemoryOpenHoldoutResult }
+    'memory.openItem': { input: { id: string; mode?: 'default' | 'diff' }; output: MemoryOpenHoldoutResult }
   }
   interface PluginPanelEvents {
     'dispatch.changed': { revision: number }

@@ -5,6 +5,67 @@ import { readFile } from 'node:fs/promises'
 import { DEFAULT_COMPACT_RULES_BY_AGENT } from '../src/compact-rules.ts'
 import { defaultPrompts, defaultRoutingRules, normalizeInjections } from '../src/orchestration.mjs'
 
+const DEFAULT_GLOBAL_SETTINGS = {
+  tpsYellowMin: 40,
+  tpsGreenMin: 90,
+  tpsBlueMin: 150,
+  tpsRainbowMin: 300,
+  tpsGaugeMax: 480,
+  contextRedlinePct: 85,
+  refetchHotMultiplier: 100,
+  activePollSec: 5,
+  idlePollSec: 30,
+  historyWindowDays: 30,
+  overviewPageSize: 10,
+  freezeWhenHidden: true,
+  lowPowerRender: true,
+  compactCooldownMinutes: 3,
+  compactCooldownTurns: 8,
+  minTurnsContextFloorK: 50,
+  bootDormantSkipHours: 2,
+  guardShowWaiting: false,
+  agyAutoRetryOnZeroSecFail: true
+}
+
+function clampGlobalInt(value, fallback, min, max) {
+  const num = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : Math.round(fallback)
+  return Math.min(max, Math.max(min, num))
+}
+
+function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const fb = fallback && typeof fallback === 'object' ? fallback : DEFAULT_GLOBAL_SETTINGS
+  const baseInt = key => (typeof fb[key] === 'number' && Number.isFinite(fb[key]) ? fb[key] : DEFAULT_GLOBAL_SETTINGS[key])
+  const baseBool = key => (typeof fb[key] === 'boolean' ? fb[key] : DEFAULT_GLOBAL_SETTINGS[key])
+  const pickBool = key => (typeof source[key] === 'boolean' ? source[key] : baseBool(key))
+  const tpsYellowMin = clampGlobalInt(source.tpsYellowMin, baseInt('tpsYellowMin'), 5, 1500)
+  const tpsGreenMin = clampGlobalInt(source.tpsGreenMin, baseInt('tpsGreenMin'), tpsYellowMin + 5, 2980)
+  const tpsBlueMin = clampGlobalInt(source.tpsBlueMin, baseInt('tpsBlueMin'), tpsGreenMin + 5, 2985)
+  const tpsRainbowMin = clampGlobalInt(source.tpsRainbowMin, baseInt('tpsRainbowMin'), tpsBlueMin + 5, 2990)
+  const tpsGaugeMax = clampGlobalInt(source.tpsGaugeMax, baseInt('tpsGaugeMax'), tpsRainbowMin + 10, 3000)
+  return {
+    tpsYellowMin,
+    tpsGreenMin,
+    tpsBlueMin,
+    tpsRainbowMin,
+    tpsGaugeMax,
+    contextRedlinePct: clampGlobalInt(source.contextRedlinePct, baseInt('contextRedlinePct'), 50, 98),
+    refetchHotMultiplier: clampGlobalInt(source.refetchHotMultiplier, baseInt('refetchHotMultiplier'), 6, 500),
+    activePollSec: clampGlobalInt(source.activePollSec, baseInt('activePollSec'), 2, 30),
+    idlePollSec: clampGlobalInt(source.idlePollSec, baseInt('idlePollSec'), 10, 180),
+    historyWindowDays: clampGlobalInt(source.historyWindowDays, baseInt('historyWindowDays'), 0, 365),
+    overviewPageSize: clampGlobalInt(source.overviewPageSize, baseInt('overviewPageSize'), 5, 50),
+    freezeWhenHidden: pickBool('freezeWhenHidden'),
+    lowPowerRender: pickBool('lowPowerRender'),
+    compactCooldownMinutes: clampGlobalInt(source.compactCooldownMinutes, baseInt('compactCooldownMinutes'), 1, 60),
+    compactCooldownTurns: clampGlobalInt(source.compactCooldownTurns, baseInt('compactCooldownTurns'), 1, 100),
+    minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
+    bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
+    guardShowWaiting: pickBool('guardShowWaiting'),
+    agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail')
+  }
+}
+
 const config = {
   autoCompactEnabled: true, guardShowWaiting: false, syncCodexAutoCompactLimit: true,
   maxContextTokens: 800000, maxTurnsInterval: 200, compactCommand: '/compact',
@@ -12,12 +73,19 @@ const config = {
   ...normalizeInjections(undefined, undefined, defaultPrompts),
   compactRulesByAgent: structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT), guardConfigRevision: 1
 }
+let globalSettings = { ...DEFAULT_GLOBAL_SETTINGS }
+let globalSettingsRevision = 1
+let settingsOpen = false
+let windowVisible = true
 const calls = []
 const clients = new Set()
 let revision = 1
 const lastAgentReplyAt = Date.now() - 12_000
 function emit(name, value) {
   for (const client of clients) client.write(`event: ${name}\ndata: ${JSON.stringify(value)}\n\n`)
+}
+function statePayload() {
+  return { revision, guardRevision: revision, scanning: false, globalSettings, globalSettingsRevision }
 }
 function botSyncStatus() {
   return { syncedBots: config.botInjection.enabled ? 3 : 0, totalBots: 3, watching: true, lastError: null }
@@ -157,7 +225,8 @@ function guard() {
   return { config, compactRulesByAgent: config.compactRulesByAgent, guardConfigRevision: revision,
     codexEngineSync: { requested, enabled: nativeEnabled, synced: nativeEnabled, configuredLimit: nativeEnabled ? codex.maxContextTokens : null, ...(yielded ? { yielded: true } : {}),
       configPath: 'C:/Users/这是一段很长的用户目录名称/包含长路径和中文的隔离布局验证/.codex/config.toml' },
-    onlineSessions, hiddenIdleCount: 3, waitingCount: 0, compactDailyStat: { day: '2026-12-17', autoOk: 2, manualRemind: 0 }, compactLogs: [], scanning: false }
+    onlineSessions, hiddenIdleCount: 3, waitingCount: 0, compactDailyStat: { day: '2026-12-17', autoOk: 2, manualRemind: 0 }, compactLogs: [], scanning: false,
+    globalSettings, globalSettingsRevision }
 }
 function request(name, input) {
   calls.push({ name, input })
@@ -194,7 +263,10 @@ function request(name, input) {
       if (input?.sortBy === 'current_context') return right.currentContext - left.currentContext || byTotal || byRecent
       return input?.sortBy === 'total_tokens' ? byTotal || byRecent : byRecent
     })
-    const pageSize = 24
+    const pageSize = Math.min(100, Math.max(5, Number.isSafeInteger(input?.pageSize) && input.pageSize > 0 ? input.pageSize : globalSettings.overviewPageSize))
+    const maxPage = Math.max(0, Math.ceil(sessions.length / pageSize) - 1)
+    const page = Math.min(Math.max(0, Number.isSafeInteger(input?.page) ? input.page : 0), maxPage)
+    const pagedSessions = sessions.slice(page * pageSize, (page + 1) * pageSize)
     const summary = {
       sessionCount: rows.length,
       onlineCount: rows.filter(r => r.running).length,
@@ -204,7 +276,44 @@ function request(name, input) {
       globalOccupancy: FIXTURE_PROFILES.codex.occupancyBreakdown,
       depthCounts: { deep_long: 3, over_threshold: 1, medium_normal: 1 }
     }
-    return { sessions, totalMatches: sessions.length, page: 0, pageSize, scanning: false, summary }
+    return { globalSettings, globalSettingsRevision, sessions: pagedSessions, totalMatches: sessions.length, page, pageSize, scanning: false, summary }
+  }
+  if (name === 'settings.get') return { globalSettings, globalSettingsRevision }
+  if (name === 'settings.patch') {
+    const patch = input?.patch
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw Object.assign(new Error('全局设置载荷无效'), { code: 'invalid_params' })
+    }
+    const prev = globalSettings
+    globalSettings = normalizeGlobalSettings({ ...globalSettings, ...patch }, globalSettings)
+    globalSettingsRevision++
+    if (prev.guardShowWaiting !== globalSettings.guardShowWaiting) {
+      config.guardShowWaiting = globalSettings.guardShowWaiting
+      emit('dispatch.config.changed', config)
+    }
+    emit('settings.changed', { globalSettings, globalSettingsRevision })
+    emit('state', statePayload())
+    return { globalSettings, globalSettingsRevision }
+  }
+  if (name === 'settings.reset') {
+    const prev = globalSettings
+    globalSettings = { ...DEFAULT_GLOBAL_SETTINGS }
+    globalSettingsRevision++
+    if (prev.guardShowWaiting !== globalSettings.guardShowWaiting) {
+      config.guardShowWaiting = globalSettings.guardShowWaiting
+      emit('dispatch.config.changed', config)
+    }
+    emit('settings.changed', { globalSettings, globalSettingsRevision })
+    emit('state', statePayload())
+    return { globalSettings, globalSettingsRevision }
+  }
+  if (name === 'window.resetLayout') {
+    const mode = input?.mode ?? 'all'
+    return { ok: true, mode, compactBounds: { x: 2988, y: 740, w: 480, h: 820 }, visible: windowVisible, settingsOpen }
+  }
+  if (name === 'window.setSettingsOpen') {
+    settingsOpen = Boolean(input?.open)
+    return { ok: true, settingsOpen, visible: windowVisible }
   }
   if (name === 'kernel.getModels') return { agents: [], syncedAt: Date.now(), source: 'fixture', syncing: false }
   if (name === 'dispatch.botSync.get') return botSyncStatus()
@@ -223,7 +332,16 @@ function request(name, input) {
     return { agent: input.agent, rule: config.compactRulesByAgent[input.agent], compactRulesByAgent: config.compactRulesByAgent, guardConfigRevision: revision, mutationId: input.mutationId, codexEngineSync: guard().codexEngineSync }
   }
   if (name === 'guard.setEnabled') { config.autoCompactEnabled = input.enabled; return { autoCompactEnabled: input.enabled } }
-  if (name === 'guard.preferences.patch') { config.guardShowWaiting = input.guardShowWaiting; return { guardShowWaiting: config.guardShowWaiting } }
+  if (name === 'guard.preferences.patch') {
+    config.guardShowWaiting = Boolean(input.guardShowWaiting)
+    if (globalSettings.guardShowWaiting !== config.guardShowWaiting) {
+      globalSettings = normalizeGlobalSettings({ ...globalSettings, guardShowWaiting: config.guardShowWaiting }, globalSettings)
+      globalSettingsRevision++
+      emit('settings.changed', { globalSettings, globalSettingsRevision })
+      emit('state', statePayload())
+    }
+    return { guardShowWaiting: config.guardShowWaiting }
+  }
   if (name === 'dispatch.config.save') {
     if (input?.config?.compactCommand !== undefined) config.compactCommand = input.config.compactCommand
     if (input?.config?.agentRoutesIngestMode !== undefined) config.agentRoutesIngestMode = input.config.agentRoutesIngestMode
@@ -233,15 +351,43 @@ function request(name, input) {
   }
   return { ok: true }
 }
-const shim = `if (document.documentElement && document.documentElement.classList) { document.documentElement.classList.add('dark'); document.documentElement.classList.remove('light'); }\nconst events = new EventSource('/events'); const handlers = new Map(); window.orca = {plugin:{async request(name,input){const r=await fetch('/rpc',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name,input})});const v=await r.json();if(v.error)throw Object.assign(new Error(v.error.message),{code:v.error.code});return v.output},on(name,fn){if(!handlers.has(name)){handlers.set(name,new Set());events.addEventListener(name,e=>{for(const h of handlers.get(name))h(JSON.parse(e.data))})}handlers.get(name).add(fn);return{dispose(){handlers.get(name).delete(fn)}}}},on(){}}; window.guardFixture = {async calls(){return (await fetch('/calls')).json()}, emitStorm(){return fetch('/storm',{method:'POST'})}};`
+const shim = `if (document.documentElement && document.documentElement.classList) { document.documentElement.classList.add('dark'); document.documentElement.classList.remove('light'); }\nconst events = new EventSource('/events'); const handlers = new Map(); window.orca = {plugin:{async request(name,input){const r=await fetch('/rpc',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name,input})});const v=await r.json();if(v.error)throw Object.assign(new Error(v.error.message),{code:v.error.code});return v.output},on(name,fn){if(!handlers.has(name)){handlers.set(name,new Set());events.addEventListener(name,e=>{for(const h of handlers.get(name))h(JSON.parse(e.data))})}handlers.get(name).add(fn);return{dispose(){handlers.get(name).delete(fn)}}}},on(){}}; window.guardFixture = {async calls(){return (await fetch('/calls')).json()}, emitStorm(){return fetch('/storm',{method:'POST'})}, toggleSettings(open){return fetch('/toggle-settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(open===undefined?{}:{open})}).then(r=>r.json())}, setVisibility(visible){return fetch('/visibility',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(visible===undefined?{}:{visible})}).then(r=>r.json())}};`
 const server = createServer(async (req, res) => {
   try {
-    const path = new URL(req.url, 'http://localhost').pathname
+    const parsedUrl = new URL(req.url, 'http://localhost')
+    const path = parsedUrl.pathname
     if (path === '/events') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }); res.write(': ready\n\n'); clients.add(res); res.on('close', () => clients.delete(res)); return
     }
     if (path === '/calls') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(calls)); return }
-    if (path === '/storm') { emit('guard.changed', { revision }); emit('dispatch.config.changed', config); res.end('{}'); return }
+    if (path === '/storm') { emit('guard.changed', { revision }); emit('dispatch.config.changed', config); emit('state', statePayload()); res.end('{}'); return }
+    if (path === '/toggle-settings') {
+      let body = ''; for await (const chunk of req) body += chunk
+      let payload = {}
+      try { if (body.trim()) payload = JSON.parse(body) } catch {}
+      const openParam = parsedUrl.searchParams.get('open')
+      if (typeof payload.open === 'boolean') settingsOpen = payload.open
+      else if (openParam === 'true' || openParam === 'false') settingsOpen = openParam === 'true'
+      else settingsOpen = !settingsOpen
+      emit('ui', { type: 'ui', event: 'settings-toggle', open: settingsOpen })
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ ok: true, open: settingsOpen }))
+      return
+    }
+    if (path === '/visibility') {
+      let body = ''; for await (const chunk of req) body += chunk
+      let payload = {}
+      try { if (body.trim()) payload = JSON.parse(body) } catch {}
+      const visParam = parsedUrl.searchParams.get('visible')
+      if (typeof payload.visible === 'boolean') windowVisible = payload.visible
+      else if (visParam === 'true' || visParam === 'false') windowVisible = visParam === 'true'
+      else windowVisible = !windowVisible
+      emit('ui', { type: 'ui', event: 'visibility', visible: windowVisible })
+      if (windowVisible) emit('state', statePayload())
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ ok: true, visible: windowVisible }))
+      return
+    }
     if (path === '/rpc') {
       let body = ''; for await (const chunk of req) body += chunk
       const { name, input } = JSON.parse(body)

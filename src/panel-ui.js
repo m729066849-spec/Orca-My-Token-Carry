@@ -216,6 +216,111 @@ const DEFAULT_RULES = [
   { id: 'multimodal-review', icon: 'eye', taskName: '多模态与全局审校', taskDesc: '视觉审校、多模态核查与全局把关', primary: { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'high' }, fallbacks: [{ agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }], enabled: true }
 ]
 
+const DEFAULT_GLOBAL_SETTINGS = {
+  tpsYellowMin: 40,
+  tpsGreenMin: 90,
+  tpsBlueMin: 150,
+  tpsRainbowMin: 300,
+  tpsGaugeMax: 480,
+  contextRedlinePct: 85,
+  refetchHotMultiplier: 100,
+  activePollSec: 5,
+  idlePollSec: 30,
+  historyWindowDays: 30,
+  overviewPageSize: 10,
+  freezeWhenHidden: true,
+  lowPowerRender: true,
+  compactCooldownMinutes: 3,
+  compactCooldownTurns: 8,
+  minTurnsContextFloorK: 50,
+  bootDormantSkipHours: 2,
+  guardShowWaiting: false,
+  agyAutoRetryOnZeroSecFail: true
+}
+
+const TPS_PRESETS = {
+  standard: {
+    label: '标准默认 (40/90/150/300/480)',
+    values: { tpsYellowMin: 40, tpsGreenMin: 90, tpsBlueMin: 150, tpsRainbowMin: 300, tpsGaugeMax: 480 }
+  },
+  fast: {
+    label: '高速中转 (80/180/280/450/680)',
+    values: { tpsYellowMin: 80, tpsGreenMin: 180, tpsBlueMin: 280, tpsRainbowMin: 450, tpsGaugeMax: 680 }
+  },
+  reasoning: {
+    label: '重推理模型 (25/60/105/180/300)',
+    values: { tpsYellowMin: 25, tpsGreenMin: 60, tpsBlueMin: 105, tpsRainbowMin: 180, tpsGaugeMax: 300 }
+  }
+}
+
+const SETTINGS_NUMERIC_RANGES = {
+  tpsYellowMin: [5, 1500],
+  tpsGreenMin: [10, 2980],
+  tpsBlueMin: [15, 2985],
+  tpsRainbowMin: [20, 2990],
+  tpsGaugeMax: [30, 3000],
+  contextRedlinePct: [50, 98],
+  refetchHotMultiplier: [6, 500],
+  activePollSec: [2, 30],
+  idlePollSec: [10, 180],
+  historyWindowDays: [0, 365],
+  overviewPageSize: [5, 50],
+  compactCooldownMinutes: [1, 60],
+  compactCooldownTurns: [1, 100],
+  minTurnsContextFloorK: [10, 500],
+  bootDormantSkipHours: [1, 48]
+}
+
+const TPS_THRESHOLD_FIELDS = ['tpsYellowMin', 'tpsGreenMin', 'tpsBlueMin', 'tpsRainbowMin', 'tpsGaugeMax']
+const COCKPIT_SETTING_KEYS = [
+  'tpsYellowMin', 'tpsGreenMin', 'tpsBlueMin', 'tpsRainbowMin', 'tpsGaugeMax',
+  'contextRedlinePct', 'refetchHotMultiplier', 'lowPowerRender'
+]
+
+function clampGlobalInt(value, fallback, min, max) {
+  const num = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : Math.round(fallback)
+  return Math.min(max, Math.max(min, num))
+}
+
+function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const fb = fallback && typeof fallback === 'object' ? fallback : DEFAULT_GLOBAL_SETTINGS
+  const baseInt = (key) => {
+    const val = fb[key]
+    return typeof val === 'number' && Number.isFinite(val) ? val : DEFAULT_GLOBAL_SETTINGS[key]
+  }
+  const baseBool = (key) => (typeof fb[key] === 'boolean' ? fb[key] : DEFAULT_GLOBAL_SETTINGS[key])
+  const pickBool = (key) => (typeof source[key] === 'boolean' ? source[key] : baseBool(key))
+
+  const tpsYellowMin = clampGlobalInt(source.tpsYellowMin, baseInt('tpsYellowMin'), 5, 1500)
+  const tpsGreenMin = clampGlobalInt(source.tpsGreenMin, baseInt('tpsGreenMin'), tpsYellowMin + 5, 2980)
+  const tpsBlueMin = clampGlobalInt(source.tpsBlueMin, baseInt('tpsBlueMin'), tpsGreenMin + 5, 2985)
+  const tpsRainbowMin = clampGlobalInt(source.tpsRainbowMin, baseInt('tpsRainbowMin'), tpsBlueMin + 5, 2990)
+  const tpsGaugeMax = clampGlobalInt(source.tpsGaugeMax, baseInt('tpsGaugeMax'), tpsRainbowMin + 10, 3000)
+
+  return {
+    tpsYellowMin,
+    tpsGreenMin,
+    tpsBlueMin,
+    tpsRainbowMin,
+    tpsGaugeMax,
+    contextRedlinePct: clampGlobalInt(source.contextRedlinePct, baseInt('contextRedlinePct'), 50, 98),
+    refetchHotMultiplier: clampGlobalInt(source.refetchHotMultiplier, baseInt('refetchHotMultiplier'), 6, 500),
+    activePollSec: clampGlobalInt(source.activePollSec, baseInt('activePollSec'), 2, 30),
+    idlePollSec: clampGlobalInt(source.idlePollSec, baseInt('idlePollSec'), 10, 180),
+    historyWindowDays: clampGlobalInt(source.historyWindowDays, baseInt('historyWindowDays'), 0, 365),
+    overviewPageSize: clampGlobalInt(source.overviewPageSize, baseInt('overviewPageSize'), 5, 50),
+    freezeWhenHidden: pickBool('freezeWhenHidden'),
+    lowPowerRender: pickBool('lowPowerRender'),
+    compactCooldownMinutes: clampGlobalInt(source.compactCooldownMinutes, baseInt('compactCooldownMinutes'), 1, 60),
+    compactCooldownTurns: clampGlobalInt(source.compactCooldownTurns, baseInt('compactCooldownTurns'), 1, 100),
+    minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
+    bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
+    guardShowWaiting: pickBool('guardShowWaiting'),
+    agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail')
+  }
+}
+
 const state = {
   activeTab: 'anatomy',
   query: { search: '', depthTier: '', taskCategory: '', dominantOccupancy: '', page: 0, sortBy: 'recent' },
@@ -223,6 +328,17 @@ const state = {
   overviewPool: [],
   config: createDefaultConfig(),
   draftConfig: createDefaultConfig(),
+  globalSettings: { ...DEFAULT_GLOBAL_SETTINGS },
+  globalSettingsRevision: 0,
+  settingsOpen: false,
+  settingsDraft: { ...DEFAULT_GLOBAL_SETTINGS },
+  settingsDirtyFields: {},
+  settingsPending: {},
+  settingsSaving: false,
+  settingsLocalSeq: {},
+  settingsError: '',
+  settingsPreviewTps: 185,
+  windowVisible: true,
   routingDirty: false,
   expandedRouteIds: new Set(),
   knownRouteIds: new Set(),
@@ -255,6 +371,8 @@ const state = {
 let toastTimer = null
 let searchTimer = null
 let reloadTimer = null
+let settingsSaveTimer = null
+let settingsMutationSeq = 0
 
 const $ = (sel) => document.querySelector(sel)
 
@@ -626,6 +744,8 @@ function renderOverview() {
           const liveCls = row.running ? (row.liveState || 'done') : ''
           const domMeta = OCC_META[row.dominantOccupancy] || OCC_META.prompt_system
           const multText = row.refetchMultiplier > 0 ? `×${row.refetchMultiplier.toFixed(1)}` : '—'
+          const hotMult = Number(state.globalSettings?.refetchHotMultiplier) || DEFAULT_GLOBAL_SETTINGS.refetchHotMultiplier
+          const warmMult = Math.max(6, Math.round(hotMult * 0.5))
           return `
             <div class="overview-top-row">
               <div class="overview-top-left">
@@ -635,7 +755,7 @@ function renderOverview() {
               </div>
               <div class="overview-top-metrics">
                 <span class="overview-dom-icon" title="${esc(domMeta.label)}">${iconSvg(domMeta.icon)}</span>
-                <span class="${row.refetchMultiplier >= 12 ? 'metric-v hot' : row.refetchMultiplier >= 6 ? 'metric-v warm' : ''}">${multText}</span>
+                <span class="${row.refetchMultiplier >= hotMult ? 'metric-v hot' : row.refetchMultiplier >= warmMult ? 'metric-v warm' : ''}">${multText}</span>
                 <span>${fmtTokens(row.totalTokens)}</span>
               </div>
             </div>
@@ -727,6 +847,13 @@ function renderTpsDrawer(row) {
   </div>`
 }
 
+function isPanelFrozen() {
+  if (state.globalSettings?.freezeWhenHidden === false) return false
+  if (state.windowVisible === false) return true
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return true
+  return false
+}
+
 function clearTpsTicker() {
   if (tpsTicker !== undefined && typeof clearInterval === 'function') clearInterval(tpsTicker)
   tpsTicker = undefined
@@ -734,7 +861,7 @@ function clearTpsTicker() {
 
 function syncTpsTicker() {
   clearTpsTicker()
-  if ((state.activeTab !== 'anatomy' && state.activeTab !== 'guard') || typeof setInterval !== 'function') return
+  if (state.settingsOpen || isPanelFrozen() || (state.activeTab !== 'anatomy' && state.activeTab !== 'guard') || typeof setInterval !== 'function') return
   const list = $(state.activeTab === 'anatomy' ? '#session-list' : '#online-waterline-list')
   const readNodes = () => list?.querySelectorAll?.('[data-tps-elapsed]')
   const initial = readNodes()
@@ -776,28 +903,39 @@ function finitePositive(value) {
   return Number.isFinite(num) && num > 0 ? num : null
 }
 
-function classifyTpsZone(tps) {
+function getActiveCockpitSettings(settings) {
+  return normalizeGlobalSettings(settings || state.globalSettings, DEFAULT_GLOBAL_SETTINGS)
+}
+
+function classifyTpsZone(tps, settings) {
   const v = finitePositive(tps)
   if (v === null) return TPS_IDLE_ZONE
-  if (v < 40) return TPS_ZONES[0]
-  if (v < 90) return TPS_ZONES[1]
-  if (v < 150) return TPS_ZONES[2]
-  if (v < 300) return TPS_ZONES[3]
+  const cfg = getActiveCockpitSettings(settings)
+  if (v < cfg.tpsYellowMin) return TPS_ZONES[0]
+  if (v < cfg.tpsGreenMin) return TPS_ZONES[1]
+  if (v < cfg.tpsBlueMin) return TPS_ZONES[2]
+  if (v < cfg.tpsRainbowMin) return TPS_ZONES[3]
   return TPS_ZONES[4]
 }
 
-function mapTpsToRatio(tps) {
+function mapTpsToRatio(tps, settings) {
   const v = finitePositive(tps)
   if (v === null) return 0
-  if (v < 40) return (v / 40) * 0.2
-  if (v < 90) return 0.2 + ((v - 40) / 50) * 0.2
-  if (v < 150) return 0.4 + ((v - 90) / 60) * 0.2
-  if (v < 300) return 0.6 + ((v - 150) / 150) * 0.2
-  return Math.min(1, 0.8 + ((v - 300) / 180) * 0.2)
+  const cfg = getActiveCockpitSettings(settings)
+  const t1 = cfg.tpsYellowMin
+  const t2 = cfg.tpsGreenMin
+  const t3 = cfg.tpsBlueMin
+  const t4 = cfg.tpsRainbowMin
+  const t5 = cfg.tpsGaugeMax
+  if (v < t1) return (v / t1) * 0.2
+  if (v < t2) return 0.2 + ((v - t1) / (t2 - t1)) * 0.2
+  if (v < t3) return 0.4 + ((v - t2) / (t3 - t2)) * 0.2
+  if (v < t4) return 0.6 + ((v - t3) / (t4 - t3)) * 0.2
+  return Math.min(1, 0.8 + ((v - t4) / (t5 - t4)) * 0.2)
 }
 
-function mapTpsToDeg(tps) {
-  return COCKPIT_START_DEG + mapTpsToRatio(tps) * COCKPIT_SPAN_DEG
+function mapTpsToDeg(tps, settings) {
+  return COCKPIT_START_DEG + mapTpsToRatio(tps, settings) * COCKPIT_SPAN_DEG
 }
 
 function polarXY(cx, cy, r, deg) {
@@ -868,14 +1006,15 @@ function formatGaugeTpsValue(value) {
   return v >= 100 ? String(Math.round(v)) : v.toFixed(1)
 }
 
-function renderTpsGaugeSvg(row, uid) {
+function renderTpsGaugeSvg(row, uid, settings) {
+  const cfg = getActiveCockpitSettings(settings)
   const isWorking = row?.liveState === 'working'
   const effTps = finitePositive(row?.effectiveTps)
   const lastTps = finitePositive(row?.lastHopTps)
   const primaryTps = isWorking ? (lastTps ?? effTps) : (effTps ?? lastTps)
-  const zone = classifyTpsZone(primaryTps)
-  const ratio = mapTpsToRatio(primaryTps)
-  const needleDeg = mapTpsToDeg(primaryTps)
+  const zone = classifyTpsZone(primaryTps, cfg)
+  const ratio = mapTpsToRatio(primaryTps, cfg)
+  const needleDeg = mapTpsToDeg(primaryTps, cfg)
   const activeStroke = zone.isRainbow ? `url(#${uid}-tps-rainbow)` : zone.color
   const sweepFill = zone.isRainbow ? `url(#${uid}-tps-rainbow)` : `url(#${uid}-tps-sweep)`
 
@@ -903,7 +1042,14 @@ function renderTpsGaugeSvg(row, uid) {
     ticksHtml += `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${stroke}" stroke-width="${major ? '1.15' : '0.65'}" stroke-linecap="round"/>`
   }
 
-  const scaleLabels = ['0', '40', '90', '150', '300', '300+']
+  const scaleLabels = [
+    '0',
+    String(cfg.tpsYellowMin),
+    String(cfg.tpsGreenMin),
+    String(cfg.tpsBlueMin),
+    String(cfg.tpsRainbowMin),
+    String(cfg.tpsGaugeMax)
+  ]
   const labelsHtml = scaleLabels.map((lbl, idx) => {
     const deg = COCKPIT_START_DEG + idx * 48
     const pt = polarXY(COCKPIT_CX, COCKPIT_CY, 32.3, deg)
@@ -911,7 +1057,7 @@ function renderTpsGaugeSvg(row, uid) {
   }).join('')
 
   const avgDiamondHtml = isWorking && effTps !== null
-    ? `<polygon class="cockpit-avg-diamond" points="${describeDiamondMarker(COCKPIT_CX, COCKPIT_CY, 47.6, mapTpsToDeg(effTps), 2.5)}" fill="#f8fafc" stroke="#090a0e" stroke-width="0.6"/>`
+    ? `<polygon class="cockpit-avg-diamond" points="${describeDiamondMarker(COCKPIT_CX, COCKPIT_CY, 47.6, mapTpsToDeg(effTps, cfg), 2.5)}" fill="#f8fafc" stroke="#090a0e" stroke-width="0.6"/>`
     : ''
 
   const precTag = row?.tpsPrecision === 'estimated' ? '~EST' : row?.tpsPrecision === 'measured' ? 'MS' : '--'
@@ -959,7 +1105,19 @@ function renderTpsGaugeSvg(row, uid) {
   `
 }
 
-function renderContextGaugeSvg(row, uid) {
+function renderContextGaugeSvg(row, uid, settings) {
+  const cfg = getActiveCockpitSettings(settings)
+  const redlinePct = cfg.contextRedlinePct
+  const redlineRatio = redlinePct / 100
+  const warnRatio = Math.max(0.35, (redlinePct - 15) / 100)
+  const warnDeg = COCKPIT_START_DEG + warnRatio * COCKPIT_SPAN_DEG
+  const redDeg = COCKPIT_START_DEG + redlineRatio * COCKPIT_SPAN_DEG
+  const dynamicCrownZones = [
+    { id: 'cruise', color: CTX_CROWN_ZONES[0].color, arc: [COCKPIT_START_DEG, warnDeg - 1.5], idx: 0 },
+    { id: 'amber', color: CTX_CROWN_ZONES[1].color, arc: [warnDeg + 1.5, redDeg - 1.5], idx: 1 },
+    { id: 'redline', color: CTX_CROWN_ZONES[2].color, arc: [redDeg + 1.5, 30], idx: 2 }
+  ]
+
   const maxCtx = Number(row?.effectiveRule?.maxContextTokens) || 0
   const currentCtx = Number.isFinite(row?.currentContext) ? Math.max(0, row.currentContext) : 0
   const peakCtx = Number.isFinite(row?.peakContext) ? Math.max(0, row.peakContext) : 0
@@ -973,14 +1131,14 @@ function renderContextGaugeSvg(row, uid) {
     : (currentCtx > 0 && peakCtx > 0 ? Math.min(1, clampedRatio * (peakCtx / currentCtx)) : 0)
   const peakDeg = COCKPIT_START_DEG + peakRatio * COCKPIT_SPAN_DEG
   const tone = row?.waterlineTone
-  const activeIdx = (tone === 'danger' || rawRatio >= 0.85 || row?.needsCompact)
+  const activeIdx = (tone === 'danger' || rawRatio >= redlineRatio || row?.needsCompact)
     ? 2
-    : (tone === 'warning' || rawRatio >= 0.70)
+    : (tone === 'warning' || rawRatio >= warnRatio)
       ? 1
       : (clampedRatio > 0 ? 0 : -1)
-  const activeColor = activeIdx >= 0 ? CTX_CROWN_ZONES[activeIdx].color : '#52525b'
+  const activeColor = activeIdx >= 0 ? dynamicCrownZones[activeIdx].color : '#52525b'
 
-  const crownPaths = CTX_CROWN_ZONES.map(seg => {
+  const crownPaths = dynamicCrownZones.map(seg => {
     const opacity = activeIdx >= seg.idx ? '0.96' : '0.24'
     return `<path d="${describeArc(COCKPIT_CX, COCKPIT_CY, 50, seg.arc[0], seg.arc[1])}" fill="none" stroke="${seg.color}" stroke-width="3.6" stroke-linecap="butt" opacity="${opacity}"/>`
   }).join('')
@@ -993,9 +1151,10 @@ function renderContextGaugeSvg(row, uid) {
     : ''
 
   let ticksHtml = ''
+  const redTickIdx = Math.round(redlineRatio * 20)
   for (let i = 0; i <= 20; i++) {
     const deg = COCKPIT_START_DEG + i * 12
-    const major = i === 0 || i === 10 || i === 17 || i === 20
+    const major = i === 0 || i === 10 || i === redTickIdx || i === 20
     const p1 = polarXY(COCKPIT_CX, COCKPIT_CY, major ? 36.8 : 38.2, deg)
     const p2 = polarXY(COCKPIT_CX, COCKPIT_CY, major ? 41.2 : 40.6, deg)
     const lit = clampedRatio > 0 && deg <= needleDeg + 0.1
@@ -1003,10 +1162,11 @@ function renderContextGaugeSvg(row, uid) {
     ticksHtml += `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${stroke}" stroke-width="${major ? '1.15' : '0.65'}" stroke-linecap="round"/>`
   }
 
+  const midMark = Math.abs(redDeg - (-90)) < 22 ? { deg: -150, text: '25%' } : { deg: -90, text: '50%' }
   const ctxMarks = [
     { deg: -210, text: '0' },
-    { deg: -90, text: '50%' },
-    { deg: -6, text: '85%' },
+    midMark,
+    { deg: redDeg, text: `${redlinePct}%` },
     { deg: 30, text: '限' }
   ]
   const labelsHtml = ctxMarks.map(m => {
@@ -1027,7 +1187,7 @@ function renderContextGaugeSvg(row, uid) {
   const oledBorder = activeIdx >= 0 ? activeColor : 'rgba(255,255,255,0.1)'
 
   return `
-    <svg class="cockpit-svg cockpit-ctx-svg" viewBox="0 0 148 106" role="img" aria-label="上下文红线水位表 ${esc(currentLabel)} ${esc(limitLabel)} ${esc(peakLabel)}">
+    <svg class="cockpit-svg cockpit-ctx-svg" viewBox="0 0 148 106" role="img" aria-label="上下文红线水位表 ${esc(currentLabel)} ${esc(limitLabel)} ${esc(peakLabel)}" data-ctx-redline="${redlinePct}">
       <defs>
         <radialGradient id="${uid}-ctx-bg" cx="50%" cy="42%" r="58%">
           <stop offset="0%" stop-color="#191c24"/>
@@ -1083,6 +1243,7 @@ function getCockpitGearMeta(row) {
 }
 
 function computeCockpitBodySig(row, mode, idx) {
+  const gs = getActiveCockpitSettings(state.globalSettings)
   const maxCtx = Number(row?.effectiveRule?.maxContextTokens) || 0
   const maxTurns = Number(row?.effectiveRule?.maxTurnsInterval) || 0
   const relTime = mode === 'overview' ? fmtRelTime(row?.updatedAt) : ''
@@ -1100,7 +1261,9 @@ function computeCockpitBodySig(row, mode, idx) {
     row?.totalTokens, row?.totalInputTokens, row?.cachedInputTokens, row?.freshInputTokens, row?.totalOutputTokens, row?.hasTokenBreakdown,
     row?.needsCompact, row?.compactStatus, stableStatusDetail, row?.compactCapability,
     row?.effectiveGuardEnabled, row?.effectiveRule?.action, row?.idleGateEnabled, row?.idleRequiredMs, row?.idleBlockedReason,
-    state.sendingCompactKey === row?.key, relTime
+    state.sendingCompactKey === row?.key, relTime,
+    gs.tpsYellowMin, gs.tpsGreenMin, gs.tpsBlueMin, gs.tpsRainbowMin, gs.tpsGaugeMax,
+    gs.contextRedlinePct, gs.refetchHotMultiplier, gs.lowPowerRender
   ])
 }
 
@@ -1130,9 +1293,12 @@ function renderCockpitCardParts(row, mode = 'overview', idx = 0) {
   const gear = getCockpitGearMeta(row)
   const modelShort = row.model ? String(row.model).split('/').at(-1) : '未知模型'
   const openLabel = getOpenSessionLabel(row)
+  const gs = getActiveCockpitSettings(state.globalSettings)
   const multVal = Number(row.refetchMultiplier)
   const multText = Number.isFinite(multVal) && multVal > 0 ? `×${multVal.toFixed(1)}` : '×0'
-  const multCls = multVal >= 12 ? 'hot' : multVal >= 6 ? 'warm' : ''
+  const hotMult = gs.refetchHotMultiplier
+  const warmMult = Math.max(6, Math.round(hotMult * 0.5))
+  const multCls = multVal >= hotMult ? 'hot' : multVal >= warmMult ? 'warm' : ''
 
   let cardAlertCls = ''
   let headerHtml = ''
@@ -2351,7 +2517,7 @@ function clearGuardTicker() {
 
 function syncGuardTicker(rows) {
   clearGuardTicker()
-  if (state.activeTab !== 'guard') return
+  if (state.settingsOpen || isPanelFrozen() || state.activeTab !== 'guard') return
   const waiting = new Map(rows.filter(row => row.compactStatus === 'waiting_idle').map(row => [row.key, row]))
   if (!waiting.size) return
   guardTicker = setInterval(() => {
@@ -2605,6 +2771,9 @@ async function fetchLedger() {
       !query.taskCategory && !query.dominantOccupancy && query.page === 0
     if (sequence !== ledgerFetchSequence) return
     state.ledger = ledger
+    if (ledger?.globalSettings) {
+      mergeGlobalSettings(ledger.globalSettings, ledger.globalSettingsRevision, { skipRefetch: true, skipRenderCockpit: true })
+    }
     if (defaultOverview) state.overviewPool = ledger.sessions || []
     renderTabBadges()
     renderOverview()
@@ -2623,6 +2792,9 @@ async function fetchGuard() {
     if (sequence !== guardFetchSequence || snapshot.guardConfigRevision < state.guardConfigRevision) return
     state.guard = snapshot
     state.guardFetchedAt = Date.now()
+    if (snapshot?.globalSettings) {
+      mergeGlobalSettings(snapshot.globalSettings, snapshot.globalSettingsRevision, { skipRefetch: true, skipRenderCockpit: true })
+    }
     mergeGuardRules(snapshot.compactRulesByAgent, snapshot.guardConfigRevision)
     renderTabBadges()
     renderGuardTab()
@@ -2868,7 +3040,648 @@ async function handleLoadAgentRoutesFile(switchToRouting = false) {
   }
 }
 
+function applyLowPowerClass() {
+  const lowPower = state.globalSettings?.lowPowerRender !== false
+  if (typeof document !== 'undefined') {
+    document.documentElement?.classList?.toggle?.('low-power-render', lowPower)
+  }
+  const app = $('#app')
+  app?.classList?.toggle?.('low-power-render', lowPower)
+}
+
+function setWindowVisible(visible) {
+  const next = Boolean(visible)
+  const prev = state.windowVisible
+  state.windowVisible = next
+  if (isPanelFrozen()) {
+    clearTpsTicker()
+    clearGuardTicker()
+    return
+  }
+  if (!prev && next && !state.settingsOpen) {
+    if (state.activeTab === 'guard') {
+      if (state.guard) renderGuardTab()
+      if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchGuard()
+    } else if (state.activeTab === 'anatomy') {
+      syncTpsTicker()
+      if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchLedger()
+    } else {
+      syncTpsTicker()
+    }
+  }
+}
+
+function getActiveTpsPresetKey(draft) {
+  const cfg = normalizeGlobalSettings(draft)
+  for (const [key, preset] of Object.entries(TPS_PRESETS)) {
+    if (TPS_THRESHOLD_FIELDS.every(field => cfg[field] === preset.values[field])) return key
+  }
+  return ''
+}
+
+function renderSettingsBandBarHtml(draft) {
+  const cfg = normalizeGlobalSettings(draft)
+  const total = Math.max(1, cfg.tpsGaugeMax)
+  const segs = [
+    { cls: 'band-red', label: '低速', span: cfg.tpsYellowMin, range: `0-${cfg.tpsYellowMin}` },
+    { cls: 'band-yellow', label: '标准', span: cfg.tpsGreenMin - cfg.tpsYellowMin, range: `${cfg.tpsYellowMin}-${cfg.tpsGreenMin}` },
+    { cls: 'band-green', label: '流畅', span: cfg.tpsBlueMin - cfg.tpsGreenMin, range: `${cfg.tpsGreenMin}-${cfg.tpsBlueMin}` },
+    { cls: 'band-blue', label: '极速', span: cfg.tpsRainbowMin - cfg.tpsBlueMin, range: `${cfg.tpsBlueMin}-${cfg.tpsRainbowMin}` },
+    { cls: 'band-rainbow', label: '狂暴', span: cfg.tpsGaugeMax - cfg.tpsRainbowMin, range: `${cfg.tpsRainbowMin}-${cfg.tpsGaugeMax}` }
+  ]
+  const bars = segs.map(seg => {
+    const pct = Math.max(8, Number(((seg.span / total) * 100).toFixed(1)))
+    return `<span class="settings-band-seg ${seg.cls}" style="flex:${pct} 1 0%" title="${esc(seg.label)} ${esc(seg.range)} tok/s"></span>`
+  }).join('')
+  const ticks = [0, cfg.tpsYellowMin, cfg.tpsGreenMin, cfg.tpsBlueMin, cfg.tpsRainbowMin, cfg.tpsGaugeMax]
+    .map(v => `<span>${v}</span>`).join('')
+  return `
+    <div class="settings-band-track">${bars}</div>
+    <div class="settings-band-ticks mono">${ticks}</div>
+  `
+}
+
+function renderSettingsPreviewGaugeHtml(draft, previewTps = state.settingsPreviewTps) {
+  const cfg = normalizeGlobalSettings(draft)
+  const tps = Number.isFinite(Number(previewTps)) ? Math.max(0, Number(previewTps)) : 0
+  const previewRow = {
+    liveState: tps > 0 ? 'working' : 'done',
+    effectiveTps: tps > 0 ? Math.max(1, Math.round(tps * 0.85)) : null,
+    lastHopTps: tps > 0 ? tps : null,
+    tpsPrecision: 'measured'
+  }
+  return renderTpsGaugeSvg(previewRow, 'ck-settings-preview', cfg)
+}
+
+function renderSettingsViewHtml(draft = state.settingsDraft) {
+  const cfg = normalizeGlobalSettings(draft)
+  const activePreset = getActiveTpsPresetKey(cfg)
+  const previewTps = Number.isFinite(Number(state.settingsPreviewTps)) ? Math.max(0, Math.min(600, Math.round(Number(state.settingsPreviewTps)))) : 185
+  const previewZone = classifyTpsZone(previewTps, cfg)
+  const dirtyCount = Object.keys(state.settingsDirtyFields || {}).length
+  const statusText = state.settingsError
+    ? `保存失败：${state.settingsError}`
+    : state.settingsSaving
+      ? '正在保存…'
+      : dirtyCount > 0
+        ? '待保存…'
+        : '已保存 · 即改即存'
+
+  const presetBtns = Object.entries(TPS_PRESETS).map(([key, item]) => `
+    <button type="button" class="chip-btn settings-preset-btn" data-settings-preset="${key}" aria-pressed="${activePreset === key ? 'true' : 'false'}">${esc(item.label)}</button>
+  `).join('')
+
+  const segGroup = (field, options) => `
+    <div class="settings-seg-group" role="group" data-settings-seg-group="${field}">
+      ${options.map(([val, label]) => `
+        <button type="button" class="chip-btn settings-seg-btn" data-settings-seg="${field}" data-value="${val}" aria-pressed="${cfg[field] === val ? 'true' : 'false'}">${esc(label)}</button>
+      `).join('')}
+    </div>
+  `
+
+  const numField = (field, label, unit, min, max, extraCls = '') => `
+    <label class="settings-num-field ${extraCls}">
+      <span class="settings-num-label">${esc(label)}</span>
+      <span class="settings-num-input-wrap">
+        <input type="number" class="input mono settings-num-input" data-settings-field="${field}" min="${min}" max="${max}" step="1" value="${cfg[field]}" />
+        <span class="settings-num-unit mono">${esc(unit)}</span>
+      </span>
+    </label>
+  `
+
+  return `
+    <div class="settings-header-bar">
+      <div class="settings-header-left">
+        <button type="button" class="btn btn-secondary btn-xs settings-back-btn" data-settings-back="1" aria-label="返回原页签">${iconSvg('arrow-left')}<span>返回</span></button>
+        <span class="settings-title">全局设置</span>
+      </div>
+      <div class="settings-header-right">
+        <span class="muted-text settings-save-status" data-settings-save-status="1" role="status" aria-live="polite">${esc(statusText)}</span>
+        <button type="button" class="btn btn-ghost btn-xs" data-settings-reset="1">${iconSvg('refresh')}<span>恢复默认</span></button>
+      </div>
+    </div>
+
+    <div class="card settings-card" data-settings-card="cockpit">
+      <div class="settings-card-head">
+        <span class="card-title inline-icon-text">${iconSvg('gauge')}<span>座舱码表与 TPS 五色段分级</span></span>
+      </div>
+      <div class="settings-presets" role="group" aria-label="TPS 五色段快捷预设">${presetBtns}</div>
+      <div class="settings-band-wrap" data-settings-band-bar="1">${renderSettingsBandBarHtml(cfg)}</div>
+      <div class="settings-preview-box">
+        <div class="settings-preview-gauge" data-settings-preview-gauge="1">${renderSettingsPreviewGaugeHtml(cfg, previewTps)}</div>
+        <div class="settings-preview-ctrl">
+          <div class="settings-preview-head">
+            <span class="muted-text">试拨速度预览</span>
+            <strong class="mono settings-preview-readout" data-settings-preview-readout="1">${previewTps} tok/s · ${esc(previewZone.label)}</strong>
+          </div>
+          <input type="range" class="settings-preview-slider" min="0" max="600" step="1" value="${previewTps}" data-settings-preview-slider="1" aria-label="试拨速度码表预览滑杆" />
+          <div class="settings-preview-scale mono muted-text"><span>0</span><span>150</span><span>300</span><span>450</span><span>600 tok/s</span></div>
+        </div>
+      </div>
+      <div class="settings-num-grid">
+        ${numField('tpsYellowMin', '常规黄起点', 'tok/s', 5, 1500)}
+        ${numField('tpsGreenMin', '流畅绿起点', 'tok/s', 10, 2980)}
+        ${numField('tpsBlueMin', '高速蓝起点', 'tok/s', 15, 2985)}
+        ${numField('tpsRainbowMin', '极速彩虹起点', 'tok/s', 20, 2990, 'is-rainbow-field')}
+        ${numField('tpsGaugeMax', '满表刻度上限', 'tok/s', 30, 3000)}
+        ${numField('contextRedlinePct', '上下文红线', '%', 50, 98)}
+        ${numField('refetchHotMultiplier', '重刷倍率警戒', '×', 6, 500)}
+      </div>
+    </div>
+
+    <div class="card settings-card" data-settings-card="perf">
+      <div class="settings-card-head">
+        <span class="card-title inline-icon-text">${iconSvg('cpu')}<span>性能采样与内存减负</span></span>
+      </div>
+      <div class="settings-seg-list">
+        <div class="settings-row">
+          <span class="settings-row-label">活跃轮询间隔</span>
+          ${segGroup('activePollSec', [[2, '2s'], [5, '5s'], [10, '10s']])}
+        </div>
+        <div class="settings-row">
+          <span class="settings-row-label">空闲轮询间隔</span>
+          ${segGroup('idlePollSec', [[30, '30s'], [60, '60s']])}
+        </div>
+        <div class="settings-row">
+          <span class="settings-row-label">历史日志时间窗</span>
+          ${segGroup('historyWindowDays', [[7, '近 7 天'], [30, '近 30 天'], [0, '全部历史']])}
+        </div>
+        <div class="settings-row">
+          <span class="settings-row-label">总览每页条数</span>
+          ${segGroup('overviewPageSize', [[10, '10'], [20, '20'], [50, '50']])}
+        </div>
+      </div>
+      <div class="settings-toggle-list">
+        <div class="switch-row settings-switch-row">
+          <span class="settings-switch-text">
+            <strong>隐藏态冻结推送与定时器</strong>
+            <small class="muted-text">悬浮窗隐藏后暂停 SSE 与前端高频刷新，唤起时立即补齐</small>
+          </span>
+          <label class="toggle sm">
+            <input type="checkbox" data-settings-field="freezeWhenHidden" ${cfg.freezeWhenHidden ? 'checked' : ''} aria-label="隐藏态冻结推送与定时器" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+        <div class="switch-row settings-switch-row">
+          <span class="settings-switch-text">
+            <strong>低功耗渲染</strong>
+            <small class="muted-text">剥离高开销 SVG 高斯光晕合成，保留清晰 1px 描边与色段对比</small>
+          </span>
+          <label class="toggle sm">
+            <input type="checkbox" data-settings-field="lowPowerRender" ${cfg.lowPowerRender ? 'checked' : ''} aria-label="低功耗渲染" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <div class="card settings-card" data-settings-card="guard">
+      <div class="settings-card-head">
+        <span class="card-title inline-icon-text">${iconSvg('shield')}<span>压缩全局护栏、AGY 自愈与窗口重置</span></span>
+      </div>
+      <div class="settings-num-grid">
+        ${numField('compactCooldownMinutes', '压缩冷却时长', '分钟', 1, 60)}
+        ${numField('compactCooldownTurns', '压缩冷却轮数', '轮', 1, 100)}
+        ${numField('minTurnsContextFloorK', '轮数触发下限', 'K', 10, 500)}
+        ${numField('bootDormantSkipHours', '冷启闲置豁免', '小时', 1, 48)}
+      </div>
+      <div class="settings-toggle-list">
+        <div class="switch-row settings-switch-row">
+          <span class="settings-switch-text">
+            <strong>Antigravity 0s 失败自愈</strong>
+            <small class="muted-text">压缩下发 10 秒后仍空闲且上下文未降时自动补发 1 次</small>
+          </span>
+          <label class="toggle sm">
+            <input type="checkbox" data-settings-field="agyAutoRetryOnZeroSecFail" ${cfg.agyAutoRetryOnZeroSecFail ? 'checked' : ''} aria-label="Antigravity 0s 失败自愈" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+        <div class="switch-row settings-switch-row">
+          <span class="settings-switch-text">
+            <strong>包含等待输入会话</strong>
+            <small class="muted-text">与压缩页「包含等待输入会话」开关双向实时同步</small>
+          </span>
+          <label class="toggle sm">
+            <input type="checkbox" data-settings-field="guardShowWaiting" ${cfg.guardShowWaiting ? 'checked' : ''} aria-label="包含等待输入会话" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+      </div>
+      <div class="settings-layout-actions">
+        <button type="button" class="btn btn-secondary btn-xs" data-settings-layout="size">${iconSvg('sliders')}<span>重置默认尺寸 480×820</span></button>
+        <button type="button" class="btn btn-secondary btn-xs" data-settings-layout="position">${iconSvg('compass')}<span>重新贴齐右下角胶囊</span></button>
+      </div>
+    </div>
+  `
+}
+
+function ensureSettingsNavButton() {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const nav = $('.panel-nav')
+  if (!nav) return null
+  const existing = nav.querySelector?.('[data-action="toggle-settings"]') || $('[data-action="toggle-settings"]')
+  if (existing) return existing
+  if (typeof nav.appendChild !== 'function') return null
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'btn btn-secondary nav-settings-btn'
+  btn.dataset.action = 'toggle-settings'
+  btn.setAttribute('aria-label', '全局设置')
+  btn.setAttribute('aria-pressed', String(state.settingsOpen))
+  btn.title = '全局设置'
+  btn.innerHTML = `${iconSvg('settings')}<span class="nav-settings-text">设置</span>`
+  nav.appendChild(btn)
+  return btn
+}
+
+function ensureSettingsViewContainer() {
+  const existing = $('[data-settings-view]')
+  if (existing) return existing
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const mainScroll = $('.main-scroll')
+  if (!mainScroll || typeof mainScroll.appendChild !== 'function') return null
+  const section = document.createElement('section')
+  section.className = 'settings-view hidden'
+  section.dataset.settingsView = '1'
+  section.setAttribute('role', 'region')
+  section.setAttribute('aria-label', '全局设置')
+  mainScroll.appendChild(section)
+  bindSettingsView(section)
+  return section
+}
+
+function syncSettingsDomInPlace(forceAll = false) {
+  const view = $('[data-settings-view]')
+  if (!view || !view.dataset?.settingsMounted) return false
+  const cfg = normalizeGlobalSettings(state.settingsDraft)
+  const activePreset = getActiveTpsPresetKey(cfg)
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+
+  const statusEl = view.querySelector?.('[data-settings-save-status]')
+  if (statusEl) {
+    const dirtyCount = Object.keys(state.settingsDirtyFields || {}).length
+    statusEl.textContent = state.settingsError
+      ? `保存失败：${state.settingsError}`
+      : state.settingsSaving
+        ? '正在保存…'
+        : dirtyCount > 0
+          ? '待保存…'
+          : '已保存 · 即改即存'
+  }
+
+  for (const btn of Array.from(view.querySelectorAll?.('[data-settings-preset]') || [])) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.settingsPreset === activePreset))
+  }
+  for (const btn of Array.from(view.querySelectorAll?.('[data-settings-seg]') || [])) {
+    const field = btn.dataset.settingsSeg
+    const val = Number(btn.dataset.value)
+    btn.setAttribute('aria-pressed', String(cfg[field] === val))
+  }
+  for (const el of Array.from(view.querySelectorAll?.('[data-settings-field]') || [])) {
+    const field = el.dataset.settingsField
+    if (!(field in cfg)) continue
+    if (!forceAll && activeEl === el) continue
+    if (el.type === 'checkbox') {
+      el.checked = Boolean(cfg[field])
+    } else {
+      const nextVal = String(cfg[field])
+      if (el.value !== nextVal) el.value = nextVal
+    }
+  }
+
+  const bandBar = view.querySelector?.('[data-settings-band-bar]')
+  if (bandBar) bandBar.innerHTML = renderSettingsBandBarHtml(cfg)
+  const previewWrap = view.querySelector?.('[data-settings-preview-gauge]')
+  if (previewWrap) previewWrap.innerHTML = renderSettingsPreviewGaugeHtml(cfg, state.settingsPreviewTps)
+  const previewReadout = view.querySelector?.('[data-settings-preview-readout]')
+  if (previewReadout) {
+    const previewTps = Math.max(0, Math.min(600, Math.round(Number(state.settingsPreviewTps) || 0)))
+    const zone = classifyTpsZone(previewTps, cfg)
+    previewReadout.textContent = `${previewTps} tok/s · ${zone.label}`
+  }
+  return true
+}
+
+function renderSettingsView(forceRebuild = false) {
+  const view = ensureSettingsViewContainer()
+  if (!view) return
+  if (!forceRebuild && view.dataset?.settingsMounted && typeof view.querySelector === 'function') {
+    if (syncSettingsDomInPlace(false)) return
+  }
+  view.innerHTML = renderSettingsViewHtml(state.settingsDraft)
+  if (view.dataset) view.dataset.settingsMounted = '1'
+}
+
+function mergeGlobalSettings(nextSettings, revision, options = {}) {
+  if (!nextSettings || typeof nextSettings !== 'object') return
+  if (!options.force && typeof revision === 'number' && revision < state.globalSettingsRevision) return
+  const prev = state.globalSettings || DEFAULT_GLOBAL_SETTINGS
+  const normalized = normalizeGlobalSettings(nextSettings, prev)
+  const cockpitChanged = COCKPIT_SETTING_KEYS.some(key => prev[key] !== normalized[key])
+  const pageSizeChanged = prev.overviewPageSize !== normalized.overviewPageSize
+  const guardWaitingChanged = prev.guardShowWaiting !== normalized.guardShowWaiting
+
+  state.globalSettings = normalized
+  if (typeof revision === 'number' && Number.isFinite(revision)) {
+    state.globalSettingsRevision = revision
+  }
+
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+  const activeField = activeEl?.dataset?.settingsField || ''
+  for (const [key, value] of Object.entries(normalized)) {
+    if (options.forceReset || (!state.settingsDirtyFields[key] && activeField !== key)) {
+      state.settingsDraft[key] = value
+    }
+  }
+
+  applyLowPowerClass()
+
+  if (guardWaitingChanged) {
+    if (state.config) state.config.guardShowWaiting = normalized.guardShowWaiting
+    if (state.draftConfig) state.draftConfig.guardShowWaiting = normalized.guardShowWaiting
+    const waitingEl = $('#cfg-guard-show-waiting')
+    if (waitingEl && activeEl !== waitingEl) waitingEl.checked = normalized.guardShowWaiting
+  }
+
+  if (state.settingsOpen) {
+    if (!syncSettingsDomInPlace(Boolean(options.forceReset))) renderSettingsView(true)
+  }
+
+  if (cockpitChanged && !options.skipRenderCockpit) {
+    if (state.ledger) {
+      renderOverview()
+      renderSessions()
+    }
+    if (state.guard) renderGuardTab()
+  }
+
+  if (pageSizeChanged && !options.skipRefetch && state.ledger && typeof orca !== 'undefined' && orca?.plugin?.request) {
+    state.query.page = 0
+    void fetchLedger()
+  }
+
+  if (!normalized.freezeWhenHidden && state.windowVisible === false) {
+    syncTpsTicker()
+    if (state.activeTab === 'guard' && state.guard) renderGuardTab()
+  } else if (isPanelFrozen()) {
+    clearTpsTicker()
+    clearGuardTicker()
+  }
+}
+
+function queueGlobalSettingsPatch(patch, immediate = false) {
+  if (!patch || typeof patch !== 'object') return
+  const prevDraft = normalizeGlobalSettings(state.settingsDraft)
+  const nextNormalized = normalizeGlobalSettings({ ...prevDraft, ...patch }, prevDraft)
+  const changedKeys = Object.keys(nextNormalized).filter(key => prevDraft[key] !== nextNormalized[key] || Object.hasOwn(patch, key))
+  if (!changedKeys.length) return
+
+  for (const key of changedKeys) {
+    state.settingsDraft[key] = nextNormalized[key]
+    state.settingsPending[key] = nextNormalized[key]
+    state.settingsDirtyFields[key] = true
+    state.settingsLocalSeq[key] = ++settingsMutationSeq
+  }
+  state.settingsError = ''
+  state.globalSettings = { ...nextNormalized }
+  applyLowPowerClass()
+
+  if (Object.hasOwn(patch, 'guardShowWaiting')) {
+    if (state.config) state.config.guardShowWaiting = nextNormalized.guardShowWaiting
+    if (state.draftConfig) state.draftConfig.guardShowWaiting = nextNormalized.guardShowWaiting
+    const waitingEl = $('#cfg-guard-show-waiting')
+    if (waitingEl) waitingEl.checked = nextNormalized.guardShowWaiting
+  }
+
+  if (COCKPIT_SETTING_KEYS.some(key => changedKeys.includes(key))) {
+    if (state.ledger) {
+      renderOverview()
+      renderSessions()
+    }
+    if (state.guard) renderGuardTab()
+  }
+
+  if (!syncSettingsDomInPlace(false) && state.settingsOpen) renderSettingsView(true)
+  clearTimeout(settingsSaveTimer)
+  if (immediate) void flushGlobalSettings()
+  else settingsSaveTimer = setTimeout(() => { void flushGlobalSettings() }, 250)
+}
+
+async function flushGlobalSettings() {
+  clearTimeout(settingsSaveTimer)
+  if (state.settingsSaving) return
+  const pending = state.settingsPending || {}
+  const keys = Object.keys(pending)
+  if (!keys.length) return
+  if (typeof orca === 'undefined' || !orca?.plugin?.request) return
+
+  const patch = { ...pending }
+  const versions = { ...state.settingsLocalSeq }
+  state.settingsPending = {}
+  state.settingsSaving = true
+  syncSettingsDomInPlace(false)
+  let succeeded = false
+  try {
+    const res = await orca.plugin.request('settings.patch', { patch })
+    for (const key of Object.keys(patch)) {
+      if (state.settingsLocalSeq[key] === versions[key]) delete state.settingsDirtyFields[key]
+    }
+    state.settingsError = ''
+    if (res?.globalSettings) {
+      mergeGlobalSettings(res.globalSettings, res.globalSettingsRevision, { skipRefetch: true })
+    }
+    succeeded = true
+  } catch (err) {
+    state.settingsPending = { ...patch, ...state.settingsPending }
+    state.settingsError = err?.message || String(err)
+  } finally {
+    state.settingsSaving = false
+    syncSettingsDomInPlace(false)
+    if (succeeded) {
+      if (Object.keys(state.settingsPending || {}).length) {
+        void flushGlobalSettings()
+      } else {
+        if (Object.hasOwn(patch, 'overviewPageSize')) {
+          state.query.page = 0
+          void fetchLedger()
+        }
+        if (Object.hasOwn(patch, 'guardShowWaiting')) {
+          void fetchGuard()
+        }
+      }
+    }
+  }
+}
+
+async function resetGlobalSettings() {
+  clearTimeout(settingsSaveTimer)
+  state.settingsPending = {}
+  state.settingsSaving = true
+  syncSettingsDomInPlace(false)
+  try {
+    const res = typeof orca !== 'undefined' && orca?.plugin?.request
+      ? await orca.plugin.request('settings.reset')
+      : { globalSettings: { ...DEFAULT_GLOBAL_SETTINGS }, globalSettingsRevision: state.globalSettingsRevision + 1 }
+    state.settingsDirtyFields = {}
+    state.settingsError = ''
+    mergeGlobalSettings(res.globalSettings || DEFAULT_GLOBAL_SETTINGS, res.globalSettingsRevision, { forceReset: true, skipRefetch: true })
+    if (typeof orca !== 'undefined' && orca?.plugin?.request) {
+      state.query.page = 0
+      void Promise.all([fetchLedger(), fetchGuard()])
+    }
+    showToast('已恢复默认全局设置', 'ok')
+  } catch (err) {
+    state.settingsError = err?.message || String(err)
+    showToast(`恢复默认设置失败: ${state.settingsError}`, 'err')
+  } finally {
+    state.settingsSaving = false
+    syncSettingsDomInPlace(true)
+  }
+}
+
+async function handleResetWindowLayout(mode) {
+  if (mode !== 'size' && mode !== 'position' && mode !== 'all') return
+  if (typeof orca === 'undefined' || !orca?.plugin?.request) return
+  try {
+    await orca.plugin.request('window.resetLayout', { mode })
+    showToast(mode === 'size' ? '已重置悬浮窗为默认尺寸 480×820' : '已重新贴齐右下角胶囊位置', 'ok')
+  } catch (err) {
+    showToast(`重置悬浮窗布局失败: ${err?.message || err}`, 'err')
+  }
+}
+
+function setSettingsOpen(open, options = {}) {
+  const next = Boolean(open)
+  const syncHost = options.syncHost !== false
+  const wasOpen = state.settingsOpen
+  if (wasOpen && !next) {
+    void flushGlobalSettings()
+  }
+  state.settingsOpen = next
+
+  const app = $('#app')
+  app?.classList?.toggle?.('settings-open', next)
+
+  const navBtn = ensureSettingsNavButton() || $('[data-action="toggle-settings"]')
+  if (navBtn) {
+    navBtn.classList?.toggle?.('active', next)
+    navBtn.setAttribute?.('aria-pressed', String(next))
+  }
+
+  const view = ensureSettingsViewContainer()
+  if (view) {
+    view.classList?.toggle?.('hidden', !next)
+    view.classList?.toggle?.('active', next)
+  }
+
+  if (next) {
+    clearTpsTicker()
+    clearGuardTicker()
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.classList?.remove?.('active')
+      btn.setAttribute?.('aria-selected', 'false')
+    })
+    document.querySelectorAll('.tab-panel').forEach(panel => {
+      panel.classList?.remove?.('active')
+    })
+    renderSettingsView()
+    const mainScroll = $('.main-scroll')
+    if (mainScroll) mainScroll.scrollTop = 0
+  } else {
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      const active = btn.dataset?.tab === state.activeTab
+      btn.classList?.toggle?.('active', active)
+      btn.setAttribute?.('aria-selected', String(active))
+    })
+    document.querySelectorAll('.tab-panel').forEach(panel => {
+      panel.classList?.toggle?.('active', panel.id === `tab-${state.activeTab}`)
+    })
+    if (state.activeTab === 'guard' && state.guard) renderGuardTab()
+    syncTpsTicker()
+  }
+
+  if (syncHost && typeof orca !== 'undefined' && orca?.plugin?.request) {
+    void Promise.resolve(orca.plugin.request('window.setSettingsOpen', { open: next })).catch(() => {})
+  }
+}
+
+function bindSettingsView(view) {
+  if (!view || typeof view.addEventListener !== 'function' || view.dataset?.settingsBound === '1') return
+  if (view.dataset) view.dataset.settingsBound = '1'
+
+  view.addEventListener('click', (e) => {
+    if (e.target.closest?.('[data-settings-back]')) {
+      setSettingsOpen(false)
+      return
+    }
+    if (e.target.closest?.('[data-settings-reset]')) {
+      void resetGlobalSettings()
+      return
+    }
+    const presetBtn = e.target.closest?.('[data-settings-preset]')
+    if (presetBtn) {
+      const preset = TPS_PRESETS[presetBtn.dataset.settingsPreset]
+      if (preset) {
+        queueGlobalSettingsPatch(preset.values, true)
+        syncSettingsDomInPlace(true)
+      }
+      return
+    }
+    const segBtn = e.target.closest?.('[data-settings-seg]')
+    if (segBtn) {
+      const field = segBtn.dataset.settingsSeg
+      const value = Number(segBtn.dataset.value)
+      if (field && Number.isFinite(value)) {
+        queueGlobalSettingsPatch({ [field]: value }, true)
+      }
+      return
+    }
+    const layoutBtn = e.target.closest?.('[data-settings-layout]')
+    if (layoutBtn) {
+      void handleResetWindowLayout(layoutBtn.dataset.settingsLayout)
+    }
+  })
+
+  const onFieldChange = (e, immediate) => {
+    const slider = e.target.closest?.('[data-settings-preview-slider]')
+    if (slider) {
+      state.settingsPreviewTps = Math.max(0, Math.min(600, Math.round(Number(slider.value) || 0)))
+      syncSettingsDomInPlace(false)
+      return
+    }
+    const input = e.target.closest?.('[data-settings-field]')
+    if (!input) return
+    const field = input.dataset.settingsField
+    if (!field) return
+    if (input.type === 'checkbox') {
+      queueGlobalSettingsPatch({ [field]: input.checked }, true)
+      return
+    }
+    const raw = input.value
+    if (raw === '' || raw === '-') return
+    const num = Number(raw)
+    if (!Number.isFinite(num)) return
+    const range = SETTINGS_NUMERIC_RANGES[field]
+    if (!range) return
+    queueGlobalSettingsPatch({ [field]: Math.round(num) }, immediate)
+    if (immediate) syncSettingsDomInPlace(true)
+  }
+
+  view.addEventListener('input', (e) => onFieldChange(e, false))
+  view.addEventListener('change', (e) => onFieldChange(e, true))
+  view.addEventListener('focusout', (e) => {
+    const input = e.target.closest?.('[data-settings-field]')
+    if (input && input.type !== 'checkbox') {
+      onFieldChange(e, true)
+      syncSettingsDomInPlace(true)
+    }
+  })
+}
+
 function setActiveTab(tab) {
+  if (state.settingsOpen) {
+    setSettingsOpen(false, { syncHost: true })
+  }
   if (state.activeTab === 'guard' && tab !== 'guard') for (const agent of GUARD_AGENTS) void flushGuardRule(agent)
   clearTpsTicker()
   state.activeTab = tab
@@ -2889,10 +3702,26 @@ function setActiveTab(tab) {
 }
 
 function bindEvents() {
+  ensureSettingsNavButton()
+  const existingSettingsView = ensureSettingsViewContainer()
+  if (existingSettingsView) bindSettingsView(existingSettingsView)
+
   // Tabs
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.addEventListener('click', () => setActiveTab(btn.dataset.tab))
   })
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.settingsOpen) {
+        e.preventDefault?.()
+        setSettingsOpen(false)
+      }
+    })
+    document.addEventListener('visibilitychange', () => {
+      setWindowVisible(document.visibilityState !== 'hidden')
+    })
+  }
 
   // Top Agent Routes Detected Banner
   $('#btn-apply-detected-routes').addEventListener('click', () => {
@@ -2903,8 +3732,14 @@ function bindEvents() {
     renderAgentRoutesBanner()
   })
 
-  // Global deep-link & compact button delegation (stopPropagation prevents card drawer toggle)
+  // Global deep-link, settings toggle & compact button delegation (stopPropagation prevents card drawer toggle)
   $('#app').addEventListener('click', (e) => {
+    const settingsBtn = e.target.closest?.('[data-action="toggle-settings"]')
+    if (settingsBtn) {
+      e.stopPropagation?.()
+      setSettingsOpen(!state.settingsOpen)
+      return
+    }
     const link = e.target.closest('[data-open-session]')
     if (link) {
       e.stopPropagation()
@@ -3336,6 +4171,9 @@ function bindEvents() {
       const saved = await orca.plugin.request('guard.preferences.patch', { guardShowWaiting: element.checked })
       state.config.guardShowWaiting = saved.guardShowWaiting
       state.draftConfig.guardShowWaiting = saved.guardShowWaiting
+      state.globalSettings.guardShowWaiting = saved.guardShowWaiting
+      state.settingsDraft.guardShowWaiting = saved.guardShowWaiting
+      if (state.settingsOpen) syncSettingsDomInPlace(false)
       await fetchGuard()
     } catch (error) { showToast(`保存展示偏好失败: ${error.message}`, 'err') }
     finally { element.disabled = false }
@@ -3362,9 +4200,32 @@ function subscribeWorker() {
 
   orca.plugin.on('dispatch.changed', scheduleReload)
   orca.plugin.on('guard.changed', scheduleReload)
+  orca.plugin.on('state', (payload) => {
+    if (payload?.globalSettings) {
+      mergeGlobalSettings(payload.globalSettings, payload.globalSettingsRevision)
+    }
+  })
+  orca.plugin.on('settings.changed', (payload) => {
+    if (payload?.globalSettings) {
+      mergeGlobalSettings(payload.globalSettings, payload.globalSettingsRevision)
+    }
+  })
+  orca.plugin.on('ui', (payload) => {
+    if (!payload || typeof payload !== 'object') return
+    if (payload.event === 'settings-toggle') {
+      setSettingsOpen(Boolean(payload.open))
+    } else if (payload.event === 'visibility') {
+      setWindowVisible(Boolean(payload.visible))
+    }
+  })
   orca.plugin.on('dispatch.config.changed', (cfg) => {
     mergeGuardRules(cfg.compactRulesByAgent, cfg.guardConfigRevision)
     state.config = cfg
+    if (typeof cfg.guardShowWaiting === 'boolean' && !state.settingsDirtyFields.guardShowWaiting) {
+      state.globalSettings.guardShowWaiting = cfg.guardShowWaiting
+      state.settingsDraft.guardShowWaiting = cfg.guardShowWaiting
+      if (state.settingsOpen) syncSettingsDomInPlace(false)
+    }
     if (!state.routingDirty) {
       state.draftConfig = structuredClone(cfg)
       renderRoutingTab()
@@ -3406,6 +4267,7 @@ function lockDarkTheme() {
 
 async function boot() {
   lockDarkTheme()
+  applyLowPowerClass()
   window.addEventListener('pagehide', clearGuardTicker)
   window.addEventListener('pagehide', clearTpsTicker)
   window.addEventListener('pageshow', event => {
@@ -3417,11 +4279,18 @@ async function boot() {
   initFilterOptions()
   bindEvents()
   subscribeWorker()
-  await Promise.all([fetchConfigAndModels(), fetchLedger(), fetchGuard(),
+  await Promise.all([
+    orca.plugin.request('settings.get').then(res => {
+      if (res?.globalSettings) mergeGlobalSettings(res.globalSettings, res.globalSettingsRevision, { skipRefetch: true })
+    }).catch(() => {}),
+    fetchConfigAndModels(),
+    fetchLedger(),
+    fetchGuard(),
     orca.plugin.request('dispatch.botSync.get').then(status => {
       state.botSync ??= status
       renderInjections()
-    }).catch(() => {})])
+    }).catch(() => {})
+  ])
 }
 
 lockDarkTheme()

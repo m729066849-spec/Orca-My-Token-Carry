@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { readFile, readdir } from 'node:fs/promises'
+import { existsSync, statSync, type Dirent } from 'node:fs'
+import { readFile, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { env, execPath, platform } from 'node:process'
@@ -16,7 +16,7 @@ export type KernelBridge = {
   fetchCatalog(base: KernelCatalog, signal?: AbortSignal, onProgress?: (partial: KernelCatalog) => void): Promise<KernelCatalog>
   listLiveAgents(signal?: AbortSignal): Promise<LiveAgentInfo[]>
   listBotChats(signal?: AbortSignal): Promise<Map<string, BotChatInfo>>
-  readInjectionScopeIndex(orcaDataDir?: string): InjectionScopeIndex
+  readInjectionScopeIndex(orcaDataDir?: string, options?: { force?: boolean }): InjectionScopeIndex
   lookupTerminalIdentitySync(terminalId: string, orcaDataDir?: string): TerminalIdentity
   botChatsOpen(orcaSessionId: string, botName: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }>
   sendChatMessage(orcaSessionId: string, text: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }>
@@ -417,8 +417,41 @@ function workerIdentity(originRef: unknown, creatorSessionId: unknown, botCreato
   return { kind, ...(typeof creatorSessionId === 'string' ? { creatorSessionId } : {}) }
 }
 
-export function readInjectionScopeIndex(orcaDataDir?: string): InjectionScopeIndex {
-  return readOrchestrationDatabase(orcaDataDir, database => {
+const scopeIndexCache = new Map<string, { fingerprint: string; index: InjectionScopeIndex }>()
+const botFoldersCache = new Map<string, { fingerprint: string; folders: Map<string, { name: unknown; path: string }> }>()
+
+function statStampSync(path: string): string {
+  try {
+    const info = statSync(path)
+    return `${info.mtimeMs}:${info.size}:${info.ctimeMs}`
+  } catch {
+    return 'missing'
+  }
+}
+
+function sqliteFingerprint(dbPath: string): string {
+  return `${statStampSync(dbPath)}|${statStampSync(`${dbPath}-wal`)}`
+}
+
+export function readInjectionScopeIndex(orcaDataDir?: string, options?: { force?: boolean }): InjectionScopeIndex {
+  const dataDir = orcaDataDir ?? (env.ORCA_USER_DATA_PATH || (env.APPDATA && join(env.APPDATA, 'orca')))
+  if (!dataDir) return { byTerminal: new Map(), botSessionIds: new Set() }
+
+  const dbPath = join(dataDir, 'orchestration.db')
+  const fp = sqliteFingerprint(dbPath)
+  const cached = scopeIndexCache.get(dataDir)
+  if (!options?.force && cached && cached.fingerprint === fp) {
+    return {
+      byTerminal: new Map(cached.index.byTerminal),
+      botSessionIds: new Set(cached.index.botSessionIds)
+    }
+  }
+  if (!options?.force && fp === 'missing|missing') {
+    return { byTerminal: new Map(), botSessionIds: new Set() }
+  }
+
+  const fallbackIndex: InjectionScopeIndex = { byTerminal: new Map(), botSessionIds: new Set() }
+  const fresh = readOrchestrationDatabase(dataDir, database => {
     const botSessionIds = new Set<string>()
     const byTerminal = new Map<string, TerminalIdentity>()
     for (const { session_id } of database.prepare('SELECT session_id FROM bot_conversation_acts_for').iterate()) {
@@ -460,7 +493,17 @@ export function readInjectionScopeIndex(orcaDataDir?: string): InjectionScopeInd
     }
     for (const [handle, { identity }] of terminals) byTerminal.set(handle, identity)
     return { byTerminal, botSessionIds }
-  }, { byTerminal: new Map(), botSessionIds: new Set() })
+  }, fallbackIndex)
+
+  if (scopeIndexCache.size >= 16 && !scopeIndexCache.has(dataDir)) {
+    const oldest = scopeIndexCache.keys().next().value
+    if (oldest !== undefined) scopeIndexCache.delete(oldest)
+  }
+  scopeIndexCache.set(dataDir, { fingerprint: fp, index: fresh })
+  return {
+    byTerminal: new Map(fresh.byTerminal),
+    botSessionIds: new Set(fresh.botSessionIds)
+  }
 }
 
 export function lookupTerminalIdentitySync(terminalId: string, orcaDataDir?: string): TerminalIdentity {
@@ -606,14 +649,36 @@ export function parseLiveAgentsPayload(payload: unknown): LiveAgentInfo[] {
 
 async function readBotFolders(home: string): Promise<Map<string, { name: unknown; path: string }>> {
   const root = join(home, '.orca', 'bots')
-  const dirs = await readdir(root, { withFileTypes: true }).catch(() => [])
+  const rootStat = await stat(root).catch(() => undefined)
+  if (!rootStat?.isDirectory()) {
+    botFoldersCache.delete(home)
+    return new Map()
+  }
+  const dirs = (await readdir(root, { withFileTypes: true }).catch(() => []) as Dirent[]).filter((dir: Dirent) => dir.isDirectory())
+  dirs.sort((a: Dirent, b: Dirent) => a.name.localeCompare(b.name))
+  const stamps = await Promise.all(dirs.map(async (dir: Dirent) => {
+    const file = join(root, dir.name, 'bot.json')
+    const s = await stat(file).catch(() => undefined)
+    return `${dir.name}:${s ? `${s.mtimeMs}:${s.size}` : 'missing'}`
+  }))
+  const fingerprint = `${rootStat.mtimeMs}|${stamps.join('|')}`
+  const cached = botFoldersCache.get(home)
+  if (cached && cached.fingerprint === fingerprint) {
+    return new Map(cached.folders)
+  }
+
   const folders = new Map<string, { name: unknown; path: string }>()
-  await Promise.all(dirs.filter(dir => dir.isDirectory()).map(async dir => {
+  await Promise.all(dirs.map(async (dir: Dirent) => {
     const path = join(root, dir.name)
     const bot = await readJsonFile(join(path, 'bot.json'))
     if (typeof bot.id === 'string') folders.set(bot.id, { name: bot.name, path })
   }))
-  return folders
+  if (botFoldersCache.size >= 8 && !botFoldersCache.has(home)) {
+    const oldest = botFoldersCache.keys().next().value
+    if (oldest !== undefined) botFoldersCache.delete(oldest)
+  }
+  botFoldersCache.set(home, { fingerprint, folders })
+  return new Map(folders)
 }
 
 function botResult(payload: unknown): Record<string, unknown> {

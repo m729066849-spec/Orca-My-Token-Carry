@@ -71,15 +71,33 @@ function rpcError(code: string) {
   return Object.assign(new Error(code), { code })
 }
 
-const disconnectCodes = new Set(['ECONNRESET', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE', 'ABORT_ERR'])
+const disconnectCodes = new Set([
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_WRITE_AFTER_END',
+  'ABORT_ERR'
+])
+
+function isDisconnectError(error?: unknown, depth = 0): boolean {
+  if (!error || depth > 4) return false
+  if (typeof error === 'string') return /^(?:aborted|premature close|socket hang up)$/i.test(error.trim())
+  const cause = error as NodeJS.ErrnoException & { cause?: unknown; stack?: string }
+  if (disconnectCodes.has(cause.code ?? '')) return true
+  if (typeof cause.message === 'string' && /\b(?:aborted|premature close|socket hang up)\b/i.test(cause.message)) return true
+  if (typeof cause.stack === 'string' && (cause.stack.includes('abortIncoming') || cause.stack.includes('socketOnClose'))) return true
+  return isDisconnectError(cause.cause, depth + 1)
+}
 
 function clientDisconnected(req: IncomingMessage, res: ServerResponse, error?: unknown): boolean {
-  const cause = error as NodeJS.ErrnoException | undefined
   return req.aborted || (req.destroyed && !req.complete) || res.destroyed ||
-    cause?.message === 'aborted' || disconnectCodes.has(cause?.code ?? '')
+    (res.closed && !res.writableFinished) || Boolean(req.socket?.destroyed) || isDisconnectError(error)
 }
 
 export type FloatingBounds = { x: number; y: number; w: number; h: number }
+export type FloatingLayoutResetMode = 'size' | 'position' | 'all'
 export type FloatingWindowPrefs = {
   topmost: boolean
   compactBounds: FloatingBounds | null
@@ -92,12 +110,14 @@ export type FloatingWindowSnapshot = FloatingWindowPrefs & {
   hwnd: string | null
   visible: boolean
   iconic: boolean
+  settingsOpen?: boolean
 }
 export type FloatingControllerEvent =
   | { type: 'state'; snapshot: FloatingWindowSnapshot }
   | { type: 'connection'; connected: boolean }
   | { type: 'command'; cmd: 'refresh' }
   | { type: 'command'; cmd: 'topmost'; topmost: boolean; snapshot: FloatingWindowSnapshot }
+  | { type: 'command'; cmd: 'settings-toggle'; open: boolean; snapshot: FloatingWindowSnapshot }
   | { type: 'placement'; snapshot: FloatingWindowSnapshot }
 
 export type FloatingWindowController = {
@@ -109,6 +129,8 @@ export type FloatingWindowController = {
   move(x: number, y: number): Promise<FloatingWindowSnapshot>
   getState(): Promise<FloatingWindowSnapshot>
   restore(prefs: FloatingWindowPrefs): Promise<FloatingWindowSnapshot>
+  resetLayout?(mode?: FloatingLayoutResetMode): Promise<FloatingWindowSnapshot>
+  setSettingsOpen?(open: boolean): Promise<FloatingWindowSnapshot>
   onEvent(listener: (event: FloatingControllerEvent) => void): () => void
   dispose(): Promise<void>
 }
@@ -120,13 +142,15 @@ declare module 'orca' {
     'window.minimize': { output: FloatingWindowSnapshot }
     'window.close': { output: FloatingWindowSnapshot }
     'window.move': { input: { x: number; y: number }; output: FloatingWindowSnapshot }
+    'window.resetLayout': { input: { mode?: FloatingLayoutResetMode } | undefined; output: FloatingWindowSnapshot }
+    'window.setSettingsOpen': { input: { open: boolean }; output: FloatingWindowSnapshot }
   }
   interface PluginPanelEvents {
     'window.state.changed': FloatingWindowSnapshot
   }
 }
 
-const EMPTY_WINDOW = { connected: false, hwnd: null, visible: false, iconic: false }
+const EMPTY_WINDOW = { connected: false, hwnd: null, visible: false, iconic: false, settingsOpen: false }
 
 export function normalizeBounds(raw: unknown, heightVersion = 0, resizedByUser = false): FloatingBounds | null {
   if (!raw || typeof raw !== 'object') return null
@@ -145,6 +169,33 @@ export function floatingPrefs(raw: unknown): FloatingWindowPrefs {
     heightVersion: Math.max(3, Number.isSafeInteger(value.heightVersion) ? value.heightVersion! : 3),
     ...(value.resizedByUser === true ? { resizedByUser: true } : {}),
     ...(value.positionedByUser === true ? { positionedByUser: true } : {})
+  }
+}
+
+export function resetFloatingPrefs(
+  current: FloatingWindowPrefs,
+  mode: FloatingLayoutResetMode = 'all'
+): FloatingWindowPrefs {
+  if (mode === 'size') {
+    return {
+      topmost: current.topmost,
+      compactBounds: current.compactBounds ? { x: current.compactBounds.x, y: current.compactBounds.y, w: 480, h: 820 } : null,
+      heightVersion: 3,
+      ...(current.positionedByUser === true ? { positionedByUser: true } : {})
+    }
+  }
+  if (mode === 'position') {
+    return {
+      topmost: current.topmost,
+      compactBounds: current.compactBounds,
+      heightVersion: 3,
+      ...(current.resizedByUser === true ? { resizedByUser: true } : {})
+    }
+  }
+  return {
+    topmost: current.topmost,
+    compactBounds: null,
+    heightVersion: 3
   }
 }
 
@@ -248,13 +299,25 @@ const SHIM = `(() => {
 })()`
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  if (res.destroyed || res.writableEnded || res.headersSent) return
   const body = JSON.stringify(payload)
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(body)
 }
 
 function sendText(res: ServerResponse, contentType: string, value: string): void {
+  if (res.destroyed || res.writableEnded || res.headersSent) return
   res.writeHead(200, { 'Content-Type': `${contentType}; charset=utf-8` }).end(value)
 }
+
+const FROZEN_SSE_EVENTS = new Set([
+  'state',
+  'dispatch.changed',
+  'guard.changed',
+  'dispatch.config.changed',
+  'dispatch.botSync.changed',
+  'kernel.models.changed',
+  'settings.changed'
+])
 
 export function createFloatingHttpServer(options: {
   assetDir?: string
@@ -264,6 +327,7 @@ export function createFloatingHttpServer(options: {
   rpc: RpcRegistry
   events: EventFanout
   getWindowState(): FloatingWindowSnapshot
+  shouldFreezeSse?: () => boolean
   signal?: AbortSignal
 }) {
   const instanceTag = randomBytes(8).toString('hex')
@@ -272,6 +336,7 @@ export function createFloatingHttpServer(options: {
   const sessions = new Map<string, number>()
   const clients = new Map<ServerResponse, ReturnType<typeof setInterval>>()
   const sockets = new Set<import('node:net').Socket>()
+  let dirtyWhileFrozen = false
   let origin = ''
   let host = ''
   let closing = false
@@ -457,6 +522,12 @@ export function createFloatingHttpServer(options: {
   }
 
   const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
+    req.on('error', (error: unknown) => {
+      if (!clientDisconnected(req, res, error)) logHttpError(error)
+    })
+    res.on('error', (error: unknown) => {
+      if (!clientDisconnected(req, res, error)) logHttpError(error)
+    })
     void serve(req, res).catch(error => {
       if (clientDisconnected(req, res, error)) return
       logHttpError(error)
@@ -464,8 +535,19 @@ export function createFloatingHttpServer(options: {
       else sendJson(res, 500, { error: 'internal_error' })
     })
   })
-  server.on('connection', socket => {
+  server.on('clientError', (error: unknown, socket: import('node:net').Socket) => {
+    if (isDisconnectError(error) || socket.destroyed) {
+      socket.destroy()
+      return
+    }
+    if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n')
+    else socket.destroy()
+  })
+  server.on('connection', (socket: import('node:net').Socket) => {
     sockets.add(socket)
+    socket.on('error', (error: unknown) => {
+      if (!isDisconnectError(error) && !socket.destroyed) socket.destroy()
+    })
     socket.once('close', () => sockets.delete(socket))
   })
 
@@ -493,6 +575,10 @@ export function createFloatingHttpServer(options: {
           origin = `http://${host}`
           unsubscribe = options.events.subscribe((event, payload) => {
             if (!/^[\w.-]+$/.test(event)) return
+            if (FROZEN_SSE_EVENTS.has(event) && options.shouldFreezeSse?.()) {
+              dirtyWhileFrozen = true
+              return
+            }
             for (const res of clients.keys()) writeEvent(res, event, payload)
           })
           resolve()
@@ -510,6 +596,11 @@ export function createFloatingHttpServer(options: {
     get sessionCount() { return sessions.size },
     windowState,
     broadcastWindowState,
+    consumeFrozenDirty(): boolean {
+      const dirty = dirtyWhileFrozen
+      dirtyWhileFrozen = false
+      return dirty
+    },
     closeAllSse,
     close(): Promise<void> {
       closing = true
@@ -906,13 +997,14 @@ public sealed class OmtcHostWindow : IDisposable {
   readonly WindowProc procedure, gripProcedure;
   readonly string version;
   readonly string className = "OmtcHostWindow-" + Guid.NewGuid().ToString("N");
+  const int ButtonCount = 5;
   Exception startupError;
   Action pending;
   IntPtr handle, clip, grip, edge;
   OmtcWindow.RECT insets, resizeStart;
   uint dpi = 96, insetsDpi = 96;
   int hover = -1, pressed = -1, resizeHit, resizeStartY, layoutWidth, layoutHeight, layoutTitleHeight;
-  bool sizing, topmost, measuredInsets;
+  bool sizing, topmost, measuredInsets, settingsOpen;
 
   public IntPtr Handle { get { return handle; } }
   public bool HasEdge { get { return OmtcWindow.IsWindow(edge); } }
@@ -1031,6 +1123,12 @@ public sealed class OmtcHostWindow : IDisposable {
     topmost = value;
     InvalidateRect(hwnd, IntPtr.Zero, false);
   }
+  public void SetSettingsOpen(bool value) { OnHost(() => ChangeSettingsOpen(handle, value)); }
+  void ChangeSettingsOpen(IntPtr hwnd, bool value) {
+    if (settingsOpen == value) return;
+    settingsOpen = value;
+    InvalidateRect(hwnd, IntPtr.Zero, false);
+  }
   public void Dispose() {
     OnHost(() => OmtcWindow.DestroyWindow(handle));
     thread.Join();
@@ -1086,7 +1184,7 @@ public sealed class OmtcHostWindow : IDisposable {
   int ButtonAt(IntPtr hwnd, OmtcWindow.POINT point) {
     OmtcWindow.RECT rect;
     OmtcWindow.GetClientRect(hwnd, out rect);
-    int first = rect.Right - 4 * Px(36);
+    int first = rect.Right - ButtonCount * Px(36);
     return point.X >= first && point.X < rect.Right && point.Y >= 0 && point.Y < Px(36) ? (point.X - first) / Px(36) : -1;
   }
 
@@ -1208,10 +1306,15 @@ public sealed class OmtcHostWindow : IDisposable {
         if (clicked >= 0) ReleaseCapture();
         InvalidateRect(hwnd, IntPtr.Zero, false);
         if (clicked != ButtonAt(hwnd, MousePoint(lparam))) return IntPtr.Zero;
-        if (clicked == 0) events.Enqueue("refresh");
-        if (clicked == 1) { ChangeTopmost(hwnd, !topmost); events.Enqueue(topmost ? "topmost-on" : "topmost-off"); }
-        if (clicked == 2) { Hide(); events.Enqueue("minimize"); }
-        if (clicked == 3) { Hide(); events.Enqueue("close"); }
+        if (clicked == 0) {
+          if (!OmtcWindow.IsWindowVisible(hwnd)) OmtcWindow.ShowWindow(hwnd, SW_SHOW);
+          ChangeSettingsOpen(hwnd, !settingsOpen);
+          events.Enqueue(settingsOpen ? "settings-open" : "settings-close");
+        }
+        if (clicked == 1) events.Enqueue("refresh");
+        if (clicked == 2) { ChangeTopmost(hwnd, !topmost); events.Enqueue(topmost ? "topmost-on" : "topmost-off"); }
+        if (clicked == 3) { Hide(); events.Enqueue("minimize"); }
+        if (clicked == 4) { Hide(); events.Enqueue("close"); }
         return IntPtr.Zero;
       case 0x0215:
         if (resizeHit != 0) EndResize(false);
@@ -1284,22 +1387,39 @@ public sealed class OmtcHostWindow : IDisposable {
       var badge = Box(Px(68), Px(9), Px(52), Px(18));
       FillRoundedBox(dc, badge, 6, 0x262626u, 0x212121u);
       Text(dc, badge, version, 11, 0xacacac, 0x825);
-      for (int button = 0; button < 4; button++) {
-        int left = area.Right - (4 - button) * Px(36), x = left + Px(10), y = Px(10);
-        bool active = button == hover || button == pressed || (button == 1 && topmost);
+      for (int button = 0; button < ButtonCount; button++) {
+        int left = area.Right - (ButtonCount - button) * Px(36), x = left + Px(10), y = Px(10);
+        bool active = button == hover || button == pressed || (button == 0 && settingsOpen) || (button == 2 && topmost);
         if (active) {
-          uint bg = pressed == button ? (button == 3 ? 0x404040u : 0x2c2c2cu) :
-            (button == 1 && topmost ? (hover == button ? 0x303030u : 0x262626u) : 0x212121u);
-          Fill(dc, Box(left, 0, Px(36), Px(35)), bg);
+          uint bg = pressed == button ? (button == 4 ? 0x404040u : 0x2c2c2cu) :
+            ((button == 0 && settingsOpen) || (button == 2 && topmost) ? (hover == button ? 0x303030u : 0x262626u) : 0x212121u);
+          if (button == 0) {
+            uint border = settingsOpen ? 0x3a3a3au : bg;
+            FillRoundedBox(dc, Box(left + Px(4), Px(4), Px(28), Px(28)), 6, bg, border);
+          } else {
+            Fill(dc, Box(left, 0, Px(36), Px(35)), bg);
+          }
         }
         var pen = CreatePen(0, Math.Max(1, Px(1)), Color(active ? 0xffffffu : 0xacacacu));
         if (pen != IntPtr.Zero) {
           var old = SelectObject(dc, pen);
           try {
-            if (button == 0) { Stroke(dc, x, y, 13,6, 11,3, 7,2, 3,4, 2,8, 4,12, 8,14, 12,12, 14,9); Stroke(dc, x, y, 14,2, 14,7, 9,7); }
-            if (button == 1) { Stroke(dc, x, y, 4,3, 12,3, 10,5, 10,8, 13,10, 3,10, 6,8, 6,5, 4,3); Stroke(dc, x, y, 8,10, 8,15); }
-            if (button == 2) Stroke(dc, x, y, 2,11, 15,11);
-            if (button == 3) { Stroke(dc, x, y, 3,3, 13,13); Stroke(dc, x, y, 13,3, 3,13); }
+            if (button == 0) {
+              Stroke(dc, x, y, 6,4, 10,4, 12,6, 12,10, 10,12, 6,12, 4,10, 4,6, 6,4);
+              Stroke(dc, x, y, 7,6, 9,6, 10,7, 10,9, 9,10, 7,10, 6,9, 6,7, 7,6);
+              Stroke(dc, x, y, 8,1, 8,4);
+              Stroke(dc, x, y, 8,12, 8,15);
+              Stroke(dc, x, y, 1,8, 4,8);
+              Stroke(dc, x, y, 12,8, 15,8);
+              Stroke(dc, x, y, 3,3, 5,5);
+              Stroke(dc, x, y, 13,3, 11,5);
+              Stroke(dc, x, y, 3,13, 5,11);
+              Stroke(dc, x, y, 13,13, 11,11);
+            }
+            if (button == 1) { Stroke(dc, x, y, 13,6, 11,3, 7,2, 3,4, 2,8, 4,12, 8,14, 12,12, 14,9); Stroke(dc, x, y, 14,2, 14,7, 9,7); }
+            if (button == 2) { Stroke(dc, x, y, 4,3, 12,3, 10,5, 10,8, 13,10, 3,10, 6,8, 6,5, 4,3); Stroke(dc, x, y, 8,10, 8,15); }
+            if (button == 3) Stroke(dc, x, y, 2,11, 15,11);
+            if (button == 4) { Stroke(dc, x, y, 3,3, 13,13); Stroke(dc, x, y, 13,3, 3,13); }
           } finally { SelectObject(dc, old); DeleteObject(pen); }
         }
       }
@@ -1346,6 +1466,7 @@ if (-not [OmtcWindow]::SetProcessDpiAwarenessContext([IntPtr](-4))) {
 $script:hostWindow = $null
 $script:edgeJob = [IntPtr]::Zero
 $script:prefs = $null
+$script:settingsOpen = $false
 $script:edgePath = ''
 $script:title = ''
 $script:version = ''
@@ -1367,6 +1488,7 @@ function Get-Snapshot {
     hwnd = $(if ($window -ne [IntPtr]::Zero) { $window.ToInt64().ToString() } else { $null })
     visible = ($window -ne [IntPtr]::Zero -and [OmtcWindow]::IsWindowVisible($window))
     iconic = $false
+    settingsOpen = [bool]$script:settingsOpen
     topmost = $script:prefs.topmost
     compactBounds = $script:prefs.compactBounds
     heightVersion = $script:prefs.heightVersion
@@ -1421,6 +1543,7 @@ function Destroy-Floating {
   if ($script:edgeJob -ne [IntPtr]::Zero) { [OmtcWindow]::CloseHandle($script:edgeJob) | Out-Null }
   $script:edgeJob = [IntPtr]::Zero
   if ($script:hostWindow) { $script:hostWindow.Dispose(); $script:hostWindow = $null }
+  $script:settingsOpen = $false
 }
 
 function Launch-Window([string]$url) {
@@ -1447,6 +1570,7 @@ function Launch-Window([string]$url) {
     if ($edge -eq [IntPtr]::Zero) { throw 'window_launch_timeout' }
     $script:hostWindow.Attach($edge)
     $script:hostWindow.SetTopmost($script:prefs.topmost)
+    $script:hostWindow.SetSettingsOpen($script:settingsOpen)
     $script:hostWindow.Show()
     Save-Bounds
   } catch {
@@ -1459,6 +1583,7 @@ function Show-Floating([string]$url) {
   if (-not $script:hostWindow -or -not $script:hostWindow.HasEdge) { Launch-Window $url; return }
   $script:hostWindow.Place((Get-Bounds))
   $script:hostWindow.SetTopmost($script:prefs.topmost)
+  $script:hostWindow.SetSettingsOpen($script:settingsOpen)
   $script:hostWindow.Show()
   Save-Bounds
 }
@@ -1467,6 +1592,8 @@ function Read-NativeEvents {
   while ($script:hostWindow -and ($message = $script:hostWindow.TakeEvent())) {
     switch ($message) {
       'refresh' { [Console]::WriteLine('{"event":"command","cmd":"refresh"}') }
+      'settings-open' { $script:settingsOpen = $true }
+      'settings-close' { $script:settingsOpen = $false }
       'topmost-on' { $script:prefs.topmost = $true }
       'topmost-off' { $script:prefs.topmost = $false }
       'move' { $script:prefs | Add-Member -NotePropertyName positionedByUser -NotePropertyValue $true -Force }
@@ -1481,6 +1608,15 @@ function Read-NativeEvents {
       }
     }
     if ($message -eq 'refresh') { continue }
+    if ($message -eq 'settings-open' -or $message -eq 'settings-close') {
+      if ($script:hostWindow -and -not [OmtcWindow]::IsWindowVisible($script:hostWindow.Handle)) {
+        $script:hostWindow.Show()
+      }
+      Save-Bounds
+      $event = @{ event = 'command'; cmd = 'settings-toggle'; open = $script:settingsOpen; state = (Get-Snapshot) }
+      [Console]::WriteLine(($event | ConvertTo-Json -Depth 6 -Compress))
+      continue
+    }
     Save-Bounds
     if ($message -like 'topmost-*') {
       $event = @{ event = 'command'; cmd = 'topmost'; topmost = $script:prefs.topmost; state = (Get-Snapshot) }
@@ -1526,6 +1662,7 @@ try {
           $script:title = $parameters.title
           $script:version = $parameters.version
           $script:prefs = $parameters.prefs
+          $script:settingsOpen = [bool]$parameters.settingsOpen
         }
         'toggle' {
           if ($window -ne [IntPtr]::Zero -and $script:hostWindow.HasEdge -and [OmtcWindow]::IsWindowVisible($window) -and
@@ -1556,6 +1693,18 @@ try {
             $script:hostWindow.Place((Get-Bounds))
             Save-Bounds
           }
+        }
+        'resetLayout' {
+          $script:prefs = $parameters.prefs
+          if ($script:hostWindow) {
+            $script:hostWindow.SetTopmost($script:prefs.topmost)
+            $script:hostWindow.Place((Get-Bounds))
+            Save-Bounds
+          }
+        }
+        'setSettingsOpen' {
+          $script:settingsOpen = [bool]$parameters.open
+          if ($script:hostWindow) { $script:hostWindow.SetSettingsOpen($script:settingsOpen) }
         }
         'destroy' { Destroy-Floating }
         'quit' { return }
@@ -1606,7 +1755,15 @@ export async function edgeBinary(env = process.env): Promise<string> {
   throw rpcError('edge_not_found')
 }
 
-type ControllerReply = { id: number; state?: FloatingWindowSnapshot; error?: string; event?: string; cmd?: string; topmost?: boolean }
+type ControllerReply = {
+  id: number
+  state?: FloatingWindowSnapshot
+  error?: string
+  event?: string
+  cmd?: string
+  topmost?: boolean
+  open?: boolean
+}
 
 function connectController(controllerPath: string, profileDir: string, assemblyCachePath: string, onEvent: (reply: ControllerReply) => void, log?: (message: string) => void) {
   const child: ChildProcessWithoutNullStreams = spawn('powershell.exe', [
@@ -1712,7 +1869,14 @@ export function createFloatingWindowController(options: {
   }
 
   function update(next: FloatingWindowSnapshot): FloatingWindowSnapshot {
-    const ordered = { ...floatingPrefs(next), connected: next.connected, hwnd: next.hwnd, visible: next.visible, iconic: next.iconic }
+    const ordered: FloatingWindowSnapshot = {
+      ...floatingPrefs(next),
+      connected: next.connected,
+      hwnd: next.hwnd,
+      visible: next.visible,
+      iconic: next.iconic,
+      settingsOpen: next.settingsOpen === true
+    }
     const changed = JSON.stringify(state) !== JSON.stringify(ordered)
     state = ordered
     if (changed) emit({ type: 'state', snapshot: state })
@@ -1736,6 +1900,9 @@ export function createFloatingWindowController(options: {
       if (reply.event === 'command' && reply.cmd === 'topmost' && typeof reply.topmost === 'boolean') {
         emit({ type: 'command', cmd: 'topmost', topmost: reply.topmost, snapshot })
       }
+      if (reply.event === 'command' && reply.cmd === 'settings-toggle' && typeof reply.open === 'boolean') {
+        emit({ type: 'command', cmd: 'settings-toggle', open: reply.open, snapshot })
+      }
     }, options.log)
     connection = current
     void current.exited.then(() => {
@@ -1748,7 +1915,13 @@ export function createFloatingWindowController(options: {
       if (disposed) throw rpcError('cancelled')
       const manifest = JSON.parse(await readFile(join(dirname(resolvePanelAssetDir()), 'orca-plugin.json'), 'utf8'))
       const version = typeof manifest.version === 'string' ? 'v' + manifest.version : ''
-      update(await current.request('init', { edgePath, title: options.title, version, prefs: floatingPrefs(state) }))
+      update(await current.request('init', {
+        edgePath,
+        title: options.title,
+        version,
+        prefs: floatingPrefs(state),
+        settingsOpen: state.settingsOpen === true
+      }))
       return current
     } catch (error) {
       if (!disposed) current.kill()
@@ -1781,7 +1954,7 @@ export function createFloatingWindowController(options: {
           watchTimer = undefined
           watchWindow()
         })
-    }, 750)
+    }, state.visible ? 750 : 3000)
     watchTimer.unref()
   }
 
@@ -1804,7 +1977,31 @@ export function createFloatingWindowController(options: {
     move: (x, y) => action('move', { x, y }),
     getState: () => run(async () => connection ? update(await connection.request('state')) : state),
     restore: prefs => run(async () => connection
-      ? update(await connection.request('restore', { prefs })) : update({ ...state, ...prefs })),
+      ? update(await connection.request('restore', { prefs }))
+      : update({
+        ...floatingPrefs(prefs),
+        connected: state.connected,
+        hwnd: state.hwnd,
+        visible: state.visible,
+        iconic: state.iconic,
+        settingsOpen: state.settingsOpen
+      })),
+    resetLayout: (mode = 'all') => run(async () => {
+      const nextPrefs = resetFloatingPrefs(floatingPrefs(state), mode)
+      return connection
+        ? update(await connection.request('resetLayout', { prefs: nextPrefs }))
+        : update({
+          ...nextPrefs,
+          connected: state.connected,
+          hwnd: state.hwnd,
+          visible: state.visible,
+          iconic: state.iconic,
+          settingsOpen: state.settingsOpen
+        })
+    }),
+    setSettingsOpen: open => run(async () => connection
+      ? update(await connection.request('setSettingsOpen', { open }))
+      : update({ ...state, settingsOpen: open })),
     onEvent(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }

@@ -78,6 +78,7 @@ export type Measurement = TpsMetrics & {
   hasRecordedTokenUsage?: boolean
   rolloutStart?: string
   claudeMessageUsage?: ReadonlyMap<string, TokenSample>
+  claudeMessagePrefix?: readonly string[]
   tpsHops?: TpsHop[]
   currentContext?: number
   peakContext?: number
@@ -104,7 +105,7 @@ export type LedgerSession = Omit<SessionRow, 'compactCapability' | 'compactStatu
   awaitingAgentReply: boolean
   safePoint: boolean
   fileMtimeMs?: number
-  claudeMessageUsage?: { cwd: string; samples: ReadonlyMap<string, TokenSample> }
+  claudeMessageUsage?: { cwd: string; samples: ReadonlyMap<string, TokenSample>; prefix?: readonly string[] }
 }
 
 type Entry = Record<string, unknown>
@@ -480,16 +481,19 @@ export function evaluateCompactNeed(
   turns: number,
   estimatedTurns: boolean,
   currentContext: number | null,
-  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'>
+  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'> & { minTurnsContextFloor?: number }
 ): { needsCompact: boolean; reason: string | null; waterlineRatio: number } {
+  const floor = typeof config.minTurnsContextFloor === 'number' && Number.isFinite(config.minTurnsContextFloor) && config.minTurnsContextFloor > 0
+    ? config.minTurnsContextFloor
+    : limits.minTurnsContextFloor
   const ctxRatio = currentContext !== null && config.maxContextTokens > 0
     ? currentContext / config.maxContextTokens
     : 0
-  const turnEligible = !estimatedTurns && (currentContext ?? 0) >= limits.minTurnsContextFloor
+  const turnEligible = !estimatedTurns && (currentContext ?? 0) >= floor
   const turnRatio = turnEligible && config.maxTurnsInterval > 0
     ? turns / config.maxTurnsInterval
     : 0
-  const displayTurnRatio = config.maxTurnsInterval > 0 ? (turns / config.maxTurnsInterval) * ((currentContext ?? 0) >= limits.minTurnsContextFloor ? 1 : 0.65) : 0
+  const displayTurnRatio = config.maxTurnsInterval > 0 ? (turns / config.maxTurnsInterval) * ((currentContext ?? 0) >= floor ? 1 : 0.65) : 0
   const waterlineRatio = Number(Math.max(ctxRatio, displayTurnRatio).toFixed(3))
 
   if (currentContext !== null && currentContext >= config.maxContextTokens) {
@@ -502,7 +506,7 @@ export function evaluateCompactNeed(
   if (turnEligible && turns >= config.maxTurnsInterval) {
     return {
       needsCompact: true,
-      reason: `已连续 ${turns} 轮（且上下文 ${Math.round((currentContext ?? 0) / 1000)}k ≥ 50k）`,
+      reason: `已连续 ${turns} 轮（且上下文 ${Math.round((currentContext ?? 0) / 1000)}k ≥ ${Math.round(floor / 1000)}k）`,
       waterlineRatio: Math.max(1, waterlineRatio)
     }
   }
@@ -1306,12 +1310,19 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
       }
       if (agent === 'claude') {
         const messageUsage = new Map<string, TokenSample>()
+        const prefix: string[] = []
         for (const sample of claudeUsage.values()) {
           applySample(snapshot, sample)
           snapshot.peakContext = Math.max(snapshot.peakContext ?? 0, sample.input)
-          if (sample.messageId && sample.messageId.length >= 12) messageUsage.set(sample.messageId, sample)
+          if (sample.messageId && sample.messageId.length >= 12) {
+            messageUsage.set(sample.messageId, sample)
+            if (prefix.length < 8) prefix.push(sample.messageId)
+          }
         }
-        if (messageUsage.size) snapshot.claudeMessageUsage = messageUsage
+        if (messageUsage.size) {
+          snapshot.claudeMessageUsage = messageUsage
+          if (prefix.length) snapshot.claudeMessagePrefix = prefix
+        }
       }
       snapshot.currentContext = lastRequestTokens
       if (lastRequestTokens !== undefined) snapshot.peakContext = Math.max(peakRequestTokens, snapshot.peakContext ?? 0)
@@ -1431,7 +1442,7 @@ export function assembleLedger(
   measured: Iterable<Measurement>,
   indexes: Iterable<Measurement>,
   liveAgents: LiveAgentInfo[],
-  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'> & { compactRulesByAgent?: CompactRulesByAgent },
+  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'> & { compactRulesByAgent?: CompactRulesByAgent; minTurnsContextFloor?: number },
   links?: Map<string, SessionLink>,
   botChats?: Map<string, BotChatInfo>
 ): LedgerSession[] {
@@ -1585,7 +1596,10 @@ export function assembleLedger(
     })
 
     const effectiveRule = config.compactRulesByAgent ? getRuleForAgent(config.compactRulesByAgent, agent) : null
-    const compactEval = evaluateCompactNeed(turns, estimatedTurns, currentContext, effectiveRule ?? config)
+    const compactEval = evaluateCompactNeed(turns, estimatedTurns, currentContext, {
+      ...(effectiveRule ?? config),
+      minTurnsContextFloor: config.minTurnsContextFloor
+    })
     const depthTier = classifyDepthTier(turns, currentContext, peakContext, compactEval.needsCompact)
 
     const orcaSessionId = link?.orcaSessionId ?? bot?.id ?? live?.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live?.paneKey)
@@ -1652,7 +1666,13 @@ export function assembleLedger(
       activeHopStartedAt: measurement?.activeHopStartedAt ?? null,
       activeHopIndex: measurement?.activeHopIndex ?? null,
       ...(measurement?.claudeMessageUsage
-        ? { claudeMessageUsage: { cwd: measurement.cwd ? workspacePath(measurement.cwd) : '__missing_cwd__', samples: measurement.claudeMessageUsage } }
+        ? {
+          claudeMessageUsage: {
+            cwd: measurement.cwd ? workspacePath(measurement.cwd) : '__missing_cwd__',
+            samples: measurement.claudeMessageUsage,
+            ...(measurement.claudeMessagePrefix ? { prefix: measurement.claudeMessagePrefix } : {})
+          }
+        }
         : {}),
       refetchMultiplier,
       toolOutputBytes,
@@ -1669,6 +1689,46 @@ export function assembleLedger(
   }
 
   return ledger.sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+const claudeCwdDedupeCache = new Map<string, { refs: readonly ReadonlyMap<string, TokenSample>[]; dup: TokenSample }>()
+
+function computeClaudeCwdDuplicates(group: readonly ReadonlyMap<string, TokenSample>[]): TokenSample {
+  let dupInput = 0
+  let dupTotal = 0
+  let dupCached = 0
+  const base = group[0]
+  if (group.length === 2) {
+    for (const [messageId, sample] of group[1]) {
+      const prior = base.get(messageId)
+      if (!prior) continue
+      const dup = sample.total > prior.total ? prior : sample
+      dupInput += dup.input
+      dupTotal += dup.total
+      dupCached += dup.cached
+    }
+    return tokenSample(dupInput, dupTotal, dupCached)
+  }
+
+  const overrides = new Map<string, TokenSample>()
+  for (let i = 1; i < group.length; i++) {
+    for (const [messageId, sample] of group[i]) {
+      const prior = overrides.get(messageId) ?? base.get(messageId)
+      if (!prior) {
+        overrides.set(messageId, sample)
+      } else if (sample.total > prior.total) {
+        overrides.set(messageId, sample)
+        dupInput += prior.input
+        dupTotal += prior.total
+        dupCached += prior.cached
+      } else {
+        dupInput += sample.input
+        dupTotal += sample.total
+        dupCached += sample.cached
+      }
+    }
+  }
+  return tokenSample(dupInput, dupTotal, dupCached)
 }
 
 export function summarize(sessions: LedgerSession[]): Summary {
@@ -1692,8 +1752,10 @@ export function summarize(sessions: LedgerSession[]): Summary {
   let cachedInputTokens = 0
   let freshInputTokens = 0
   let totalOutputTokens = 0
-  let duplicates = tokenSample(0, 0, 0)
-  const claudeUsageByCwd = new Map<string, Map<string, TokenSample>>()
+  let dupInput = 0
+  let dupTotal = 0
+  let dupCached = 0
+  const claudeGroups = new Map<string, ReadonlyMap<string, TokenSample>[]>()
 
   for (const row of sessions) {
     depthCounts[row.depthTier]++
@@ -1705,20 +1767,12 @@ export function summarize(sessions: LedgerSession[]): Summary {
     totalOutputTokens += row.totalOutputTokens ?? (row.hasTokenBreakdown === false ? 0 : row.totalTokens - row.totalInputTokens)
     const usage = row.claudeMessageUsage
     if (usage) {
-      let seen = claudeUsageByCwd.get(usage.cwd)
-      if (!seen) {
-        seen = new Map()
-        claudeUsageByCwd.set(usage.cwd, seen)
+      let group = claudeGroups.get(usage.cwd)
+      if (!group) {
+        group = []
+        claudeGroups.set(usage.cwd, group)
       }
-      for (const [messageId, sample] of usage.samples) {
-        const prior = seen.get(messageId)
-        if (!prior || sample.total > prior.total) {
-          seen.set(messageId, sample)
-          if (prior) duplicates = addSamples(duplicates, prior)
-        } else {
-          duplicates = addSamples(duplicates, sample)
-        }
-      }
+      group.push(usage.samples)
     }
     if (row.running) onlineCount++
     if (row.needsCompact) overThresholdCount++
@@ -1731,6 +1785,26 @@ export function summarize(sessions: LedgerSession[]): Summary {
     }
   }
 
+  for (const [cwd, group] of claudeGroups) {
+    if (group.length <= 1) continue
+    const cached = claudeCwdDedupeCache.get(cwd)
+    let dup: TokenSample
+    if (cached && cached.refs.length === group.length && cached.refs.every((ref, i) => ref === group[i])) {
+      dup = cached.dup
+    } else {
+      dup = computeClaudeCwdDuplicates(group)
+      if (claudeCwdDedupeCache.size >= 256 && !claudeCwdDedupeCache.has(cwd)) {
+        const oldest = claudeCwdDedupeCache.keys().next().value
+        if (oldest !== undefined) claudeCwdDedupeCache.delete(oldest)
+      }
+      claudeCwdDedupeCache.set(cwd, { refs: group, dup })
+    }
+    dupInput += dup.input
+    dupTotal += dup.total
+    dupCached += dup.cached
+  }
+
+  const duplicates = tokenSample(dupInput, dupTotal, dupCached)
   const { items: globalOccupancy } = buildOccupancyBreakdown(globalBytes, globalTokens)
 
   // Keep depthTiers referenced so order stays guaranteed

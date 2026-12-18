@@ -2,7 +2,7 @@ import { createHook } from 'node:async_hooks'
 import { readdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { link, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { get as httpGet, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -38,6 +38,7 @@ import {
 } from './kernel'
 import {
   DEFAULT_COMPACT_RULES_BY_AGENT,
+  DEFAULT_GLOBAL_SETTINGS,
   canonicalModelStem,
   compileOrchestrationPrompt,
   configDefaults,
@@ -48,11 +49,13 @@ import {
   limits,
   matchImportedRouteTarget,
   migrateRoutingRule,
+  normalizeGlobalSettings,
   normalizePrompts,
   occupancyCategories,
   RULE_MARKER,
   stripModelRouteGroupPrefix,
   type CallerIdentityKind,
+  type GlobalSettings,
   type KernelCatalog,
   type OccupancyCategory,
   type SessionSortBy
@@ -62,8 +65,8 @@ import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCo
 import { planCompact } from './compact-channel'
 import {
   CONTROLLER_SCRIPT, createFloatingHttpServer, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
-  initialFloatingState, resolvePanelAssetDir, within,
-  type FloatingBounds, type FloatingControllerEvent, type FloatingWindowController, type FloatingWindowSnapshot
+  initialFloatingState, resetFloatingPrefs, resolvePanelAssetDir, within,
+  type FloatingBounds, type FloatingControllerEvent, type FloatingLayoutResetMode, type FloatingWindowController, type FloatingWindowSnapshot
 } from './floating-window'
 import { readSessionLinks, type SessionLink } from './session-links'
 import * as main from './worker'
@@ -254,6 +257,12 @@ function fakeFloatingController() {
     },
     async getState() { return state },
     async restore(prefs) { return update(prefs) },
+    async resetLayout(mode: FloatingLayoutResetMode = 'all') {
+      const nextPrefs = resetFloatingPrefs(floatingPrefs(state), mode)
+      if (mode === 'size' || mode === 'all') rect = { ...rect, w: 480, h: 820 }
+      return update(nextPrefs)
+    },
+    async setSettingsOpen(open: boolean) { return update({ settingsOpen: open }) },
     onEvent(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
@@ -290,6 +299,7 @@ async function createFixture(options?: {
   floating?: FloatingWindowController
   panelBridge?: ReturnType<typeof createPanelBridge>
   skipPanelRequests?: boolean
+  agyRetryDelayMs?: number
 }) {
   const rawList = options?.raw ?? []
   const historyRows = [...rawList.map(row => history(row.id, { agent: row.agent, title: row.title ?? row.id })), ...(options?.extraHistory ?? [])]
@@ -365,7 +375,8 @@ async function createFixture(options?: {
         codexConfigPath,
         floating: options?.floating ?? fakeFloatingController().controller,
         floatingHttpPort: 0,
-        panelBridge: bridge
+        panelBridge: bridge,
+        agyRetryDelayMs: options?.agyRetryDelayMs
       })
     },
     deactivate: cleanup
@@ -419,7 +430,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.6.0')
+  assert.equal(manifest.version, '0.6.1')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -768,7 +779,10 @@ test('all worker RPCs and events work when the Orca panel mirror throws', async 
     for (const name of [
       'dispatch.get', 'dispatch.config.get', 'dispatch.config.save', 'dispatch.injections.patch', 'dispatch.botSync.get', 'dispatch.openSession', 'routes.export',
       'routes.import', 'analysis.preparePrompt', 'analysis.loadRoutesFile', 'kernel.getModels', 'kernel.refreshModels',
-      'guard.getState', 'guard.setEnabled', 'guard.rules.patch', 'guard.rules.reset', 'guard.preferences.patch', 'session.sendCompact', 'dispatch.refresh', 'window.getState', 'window.setTopmost', 'window.minimize', 'window.close', 'window.move'
+      'guard.getState', 'guard.setEnabled', 'guard.rules.patch', 'guard.rules.reset', 'guard.preferences.patch',
+      'settings.get', 'settings.patch', 'settings.reset',
+      'session.sendCompact', 'dispatch.refresh', 'window.getState', 'window.setTopmost', 'window.minimize', 'window.close', 'window.move',
+      'window.resetLayout', 'window.setSettingsOpen'
     ]) assert.ok(bridge.rpc.has(name), name)
     const signal = new AbortController().signal
     const result = await bridge.rpc.invoke('dispatch.get', {}, signal)
@@ -4824,4 +4838,560 @@ test('v0.6.0 waiting_idle keeps stable cockpit signature and patches countdown n
 
   api.patchCockpitList(list, [{ ...tickedWaiting, compactStatus: 'dispatched', idleBlockedReason: null }], 'guard')
   assert.equal(bodyEl.innerHtmlWrites, 2, 'state transition must trigger redraw')
+})
+
+test('v0.6.1 normalizeGlobalSettings clamps bounds and monotonic TPS gaps; settings RPCs persist, sync guardShowWaiting, and drive dispatch.get pageSize', async () => {
+  const clamped = normalizeGlobalSettings({
+    tpsYellowMin: 2,
+    tpsGreenMin: 1,
+    tpsBlueMin: 1,
+    tpsRainbowMin: 1,
+    tpsGaugeMax: 1,
+    contextRedlinePct: 120,
+    refetchHotMultiplier: 1,
+    activePollSec: 999,
+    idlePollSec: 1,
+    historyWindowDays: -5,
+    overviewPageSize: 99,
+    freezeWhenHidden: 'bad' as unknown as boolean,
+    lowPowerRender: false,
+    compactCooldownMinutes: 0,
+    compactCooldownTurns: 999,
+    minTurnsContextFloorK: 5,
+    bootDormantSkipHours: 100,
+    guardShowWaiting: true,
+    agyAutoRetryOnZeroSecFail: false
+  })
+  assert.deepEqual(clamped, {
+    tpsYellowMin: 5,
+    tpsGreenMin: 10,
+    tpsBlueMin: 15,
+    tpsRainbowMin: 20,
+    tpsGaugeMax: 30,
+    contextRedlinePct: 98,
+    refetchHotMultiplier: 6,
+    activePollSec: 30,
+    idlePollSec: 10,
+    historyWindowDays: 0,
+    overviewPageSize: 50,
+    freezeWhenHidden: true,
+    lowPowerRender: false,
+    compactCooldownMinutes: 1,
+    compactCooldownTurns: 100,
+    minTurnsContextFloorK: 10,
+    bootDormantSkipHours: 48,
+    guardShowWaiting: true,
+    agyAutoRetryOnZeroSecFail: false
+  })
+
+  const monotonic = normalizeGlobalSettings({
+    tpsYellowMin: 200,
+    tpsGreenMin: 100,
+    tpsBlueMin: 100,
+    tpsRainbowMin: 100,
+    tpsGaugeMax: 100
+  })
+  assert.equal(monotonic.tpsYellowMin, 200)
+  assert.equal(monotonic.tpsGreenMin, 205)
+  assert.equal(monotonic.tpsBlueMin, 210)
+  assert.equal(monotonic.tpsRainbowMin, 215)
+  assert.equal(monotonic.tpsGaugeMax, 225)
+  assert.deepEqual(normalizeGlobalSettings(null), DEFAULT_GLOBAL_SETTINGS)
+
+  const rows = Array.from({ length: 15 }, (_, idx) =>
+    measured(`page-${idx}`, { updatedAt: 10_000 + idx * 100, lastAgentReplyAt: 10_000 + idx * 100 })
+  )
+  const first = await createFixture({ raw: rows })
+  let savedStorage: Record<string, JsonValue>
+  try {
+    const initial = await first.worker.request('settings.get')
+    assert.deepEqual(initial.globalSettings, DEFAULT_GLOBAL_SETTINGS)
+    const defaultPage = await first.worker.request('dispatch.get', {})
+    assert.equal(defaultPage.pageSize, 10)
+    assert.equal(defaultPage.sessions.length, 10)
+    assert.equal(defaultPage.totalMatches, 15)
+
+    await assert.rejects(
+      first.worker.request('settings.patch', { patch: null as unknown as Partial<GlobalSettings> }),
+      (err: unknown) => (err as { code?: string })?.code === 'invalid_params'
+    )
+
+    const patched = await first.worker.request('settings.patch', {
+      patch: {
+        tpsYellowMin: 80,
+        tpsGreenMin: 180,
+        tpsBlueMin: 280,
+        tpsRainbowMin: 450,
+        tpsGaugeMax: 680,
+        overviewPageSize: 5,
+        guardShowWaiting: true
+      }
+    })
+    assert.ok(patched.globalSettingsRevision > initial.globalSettingsRevision)
+    assert.equal(patched.globalSettings.tpsRainbowMin, 450)
+    assert.equal(patched.globalSettings.overviewPageSize, 5)
+    assert.equal(patched.globalSettings.guardShowWaiting, true)
+
+    const guardState = await first.worker.request('guard.getState')
+    assert.equal(guardState.config.guardShowWaiting, true)
+    assert.equal(guardState.globalSettings.guardShowWaiting, true)
+    assert.equal(first.host.data().settings.guardShowWaiting, true)
+
+    const smallPage = await first.worker.request('dispatch.get', {})
+    assert.equal(smallPage.pageSize, 5)
+    assert.equal(smallPage.sessions.length, 5)
+    assert.equal(smallPage.globalSettings.tpsGaugeMax, 680)
+
+    await first.worker.request('guard.preferences.patch', { guardShowWaiting: false })
+    const afterPref = await first.worker.request('settings.get')
+    assert.equal(afterPref.globalSettings.guardShowWaiting, false)
+    assert.ok(afterPref.globalSettingsRevision > patched.globalSettingsRevision)
+
+    savedStorage = structuredClone(first.host.data().storage) as Record<string, JsonValue>
+
+    const reset = await first.worker.request('settings.reset')
+    assert.deepEqual(reset.globalSettings, DEFAULT_GLOBAL_SETTINGS)
+    assert.ok(reset.globalSettingsRevision > afterPref.globalSettingsRevision)
+    const afterResetPage = await first.worker.request('dispatch.get', {})
+    assert.equal(afterResetPage.pageSize, 10)
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const restarted = await createFixture({ raw: rows, storage: savedStorage })
+  try {
+    const persisted = await restarted.worker.request('settings.get')
+    assert.equal(persisted.globalSettings.tpsRainbowMin, 450)
+    assert.equal(persisted.globalSettings.overviewPageSize, 5)
+    assert.equal(persisted.globalSettings.guardShowWaiting, false)
+    const page = await restarted.worker.request('dispatch.get', {})
+    assert.equal(page.pageSize, 5)
+    assert.equal(page.sessions.length, 5)
+  } finally {
+    await restarted.worker.deactivate()
+  }
+})
+
+test('v0.6.1 scanIntervalMs 2/3-arg modes, historyWindowDays physical disk truncation with pinned exemption, and SW_HIDE SSE freeze/resume', async () => {
+  const safe = { running: true, liveState: 'done', safePoint: true } as Parameters<typeof main.scanIntervalMs>[0][number]
+  assert.equal(main.scanIntervalMs([], true), 500)
+  assert.equal(main.scanIntervalMs([], false), 30_000)
+  assert.equal(main.scanIntervalMs([{ ...safe, liveState: 'working' }], false), 2000)
+  assert.equal(main.scanIntervalMs([], true, { activeMs: 5000, idleMs: 60_000 }), 500)
+  assert.equal(main.scanIntervalMs([safe], false, { activeMs: 5000, idleMs: 60_000 }), 60_000)
+  assert.equal(main.scanIntervalMs([{ ...safe, liveState: 'working' }], false, { activeMs: 5000, idleMs: 60_000 }), 5000)
+  assert.equal(main.scanIntervalMs([{ ...safe, safePoint: false }], false, { activeMs: 5000, idleMs: 60_000 }), 5000)
+  assert.equal(main.scanIntervalMs([{ ...safe, liveState: 'working' }], false, { activeMs: 0, idleMs: -1 }), 2000)
+  assert.equal(main.scanIntervalMs([safe], false, { activeMs: 0, idleMs: -1 }), 30_000)
+
+  const home = await mkdtemp(join(tmpdir(), 'omtc-v061-window-'))
+  try {
+    const projectDir = join(home, '.claude', 'projects', 'demo')
+    await mkdir(projectDir, { recursive: true })
+    const makeTranscript = (id: string) => [
+      JSON.stringify({ type: 'user', uuid: `u-${id}`, sessionId: id, message: { content: `session ${id}` } }),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: id,
+        message: {
+          id: `m-${id}`,
+          model: 'claude-opus-4-6',
+          usage: { input_tokens: 1200, output_tokens: 240 },
+          content: [{ type: 'text', text: 'done' }]
+        }
+      })
+    ].join('\n') + '\n'
+
+    const nowSec = Date.now() / 1000
+    const recentPath = join(projectDir, 'recent.jsonl')
+    const oldColdPath = join(projectDir, 'old-cold.jsonl')
+    const oldPinnedPath = join(projectDir, 'old-pinned.jsonl')
+    await Promise.all([
+      writeFile(recentPath, makeTranscript('recent')),
+      writeFile(oldColdPath, makeTranscript('old-cold')),
+      writeFile(oldPinnedPath, makeTranscript('old-pinned'))
+    ])
+    await utimes(recentPath, nowSec - 2 * 86_400, nowSec - 2 * 86_400)
+    await utimes(oldColdPath, nowSec - 45 * 86_400, nowSec - 45 * 86_400)
+    await utimes(oldPinnedPath, nowSec - 45 * 86_400, nowSec - 45 * 86_400)
+
+    const auditor = createFileAudit({ home, orcaHome: join(home, 'orca') })
+    const signal = new AbortController().signal
+    let latestRawIds: string[] = []
+    const cutoff30d = Date.now() - 30 * 86_400_000
+    await auditor.scan(signal, snap => {
+      latestRawIds = [...snap.raw].map(item => item.id).sort()
+    }, { cutoffMs: cutoff30d, pinnedSessionIds: new Set(['old-pinned']) })
+    assert.deepEqual(latestRawIds, ['old-pinned', 'recent'])
+
+    await auditor.scan(signal, snap => {
+      latestRawIds = [...snap.raw].map(item => item.id).sort()
+    }, { cutoffMs: 0 })
+    assert.deepEqual(latestRawIds, ['old-cold', 'old-pinned', 'recent'])
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+
+  // Synthetic fixture sessions (legacy timestamps) must not be dropped by default historyWindowDays
+  const synthetic = await createFixture({ raw: [measured('synthetic-keep', { updatedAt: 1000 })] })
+  try {
+    const page = await synthetic.worker.request('dispatch.get', {})
+    assert.equal(page.sessions.some(row => row.sessionId === 'synthetic-keep'), true)
+  } finally {
+    await synthetic.worker.deactivate()
+  }
+
+  // SW_HIDE freezes SSE broadcast and visible: true resumes with state + dirty catch-up
+  const fake = fakeFloatingController()
+  const { worker, runtime, bridge } = await createFixture({ floating: fake.controller })
+  let stream: Awaited<ReturnType<typeof readEventStream>> | undefined
+  try {
+    await worker.command('dispatch.toggleFloating')
+    await worker.request('window.getState')
+    const cookie = await floatingCookie(runtime.floatingHttp)
+    stream = await readEventStream(runtime.floatingHttp, cookie)
+    assert.equal(await stream.next(), 'event: ready\ndata: {}')
+    assert.match(await stream.next(), /^event: window\.state\.changed/)
+
+    await worker.request('window.minimize')
+    const hideEvents: string[] = []
+    for (let i = 0; i < 6; i++) {
+      const evt = await stream.next()
+      hideEvents.push(evt)
+      if (evt.includes('"event":"visibility"') && evt.includes('"visible":false')) break
+    }
+    assert.ok(hideEvents.some(evt => evt.startsWith('event: ui\n') && evt.includes('"visible":false')))
+
+    // Emit frozen events while hidden, then an unfrozen ui sentinel
+    bridge.events.emit('dispatch.changed', { revision: 901 })
+    await worker.request('settings.patch', { patch: { overviewPageSize: 20 } })
+    bridge.events.emit('ui', { type: 'ui', event: 'settings-toggle', open: true })
+    const nextWhileHidden = await stream.next()
+    assert.match(nextWhileHidden, /^event: ui\ndata: \{"type":"ui","event":"settings-toggle","open":true\}$/)
+
+    // Show window again -> must receive visible:true, state, and dirty catch-up dispatch.changed + guard.changed
+    await worker.command('dispatch.toggleFloating')
+    const resumeEvents: string[] = []
+    for (let i = 0; i < 12; i++) {
+      const evt = await stream.next()
+      resumeEvents.push(evt)
+      const hasVis = resumeEvents.some(e => e.startsWith('event: ui\n') && e.includes('"visible":true'))
+      const hasState = resumeEvents.some(e => e.startsWith('event: state\n'))
+      const hasDispatch = resumeEvents.some(e => e.startsWith('event: dispatch.changed\n'))
+      const hasGuard = resumeEvents.some(e => e.startsWith('event: guard.changed\n'))
+      if (hasVis && hasState && hasDispatch && hasGuard) break
+    }
+    assert.ok(resumeEvents.some(e => e.startsWith('event: ui\n') && e.includes('"visible":true')))
+    assert.ok(resumeEvents.some(e => e.startsWith('event: state\n')))
+    assert.ok(resumeEvents.some(e => e.startsWith('event: dispatch.changed\n')))
+    assert.ok(resumeEvents.some(e => e.startsWith('event: guard.changed\n')))
+  } finally {
+    await stream?.reader.cancel().catch(() => {})
+    await worker.deactivate()
+  }
+})
+
+test('v0.6.1 agyAutoRetryOnZeroSecFail retries once on unchanged idle peak and never retries when dropped, busy, disabled, or repeated', async () => {
+  const rules = immediateTestRules()
+  // Case 1: unchanged idle Antigravity session auto-retries exactly once per wave
+  {
+    let clock = 5_000_000
+    const chatId = 'agy-chat-retry'
+    const native = 'agy-native-retry'
+    const row = measured(native, {
+      agent: 'antigravity',
+      turns: 20,
+      currentContext: 180_000,
+      peakContext: 185_000,
+      updatedAt: clock,
+      lastAgentReplyAt: clock,
+      safePoint: true
+    })
+    const fixture = await createFixture({
+      raw: [row],
+      onScan: () => [row],
+      links: new Map([[native, chatLink(chatId, native)]]),
+      liveAgents: [liveChat(chatId, 'antigravity')],
+      storage: { compactRulesByAgent: rules },
+      now: () => clock,
+      agyRetryDelayMs: 30
+    })
+    try {
+      const event = { workspaceId: 'local', paneKey: 'structured-agent-session-' + chatId, sessionId: native }
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+      clock += 500
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+      assert.equal(fixture.kernel.sentChats.length, 1)
+
+      await waitForFixture(() => fixture.kernel.sentChats.length === 2, 'AGY 0s auto-retry did not trigger')
+      const logs = (await fixture.worker.request('guard.getState')).compactLogs
+      assert.ok(logs.some(item => item.detail.includes('Antigravity 0s 未生效自动补发 /compact')))
+
+      // Same peak must never trigger a second auto-retry loop
+      await fixture.worker.request('session.sendCompact', { key: `antigravity:${native}` })
+      assert.equal(fixture.kernel.sentChats.length, 3)
+      await delay(100)
+      assert.equal(fixture.kernel.sentChats.length, 3)
+    } finally {
+      await fixture.worker.deactivate()
+    }
+  }
+
+  // Case 2: context dropped significantly -> no retry
+  {
+    let clock = 5_100_000
+    const chatId = 'agy-chat-drop'
+    const native = 'agy-native-drop'
+    let currentCtx = 180_000
+    const fixture = await createFixture({
+      raw: [measured(native, { agent: 'antigravity', turns: 20, currentContext: currentCtx, peakContext: 185_000, updatedAt: clock, lastAgentReplyAt: clock, safePoint: true })],
+      onScan: () => [measured(native, { agent: 'antigravity', turns: 20, currentContext: currentCtx, peakContext: 185_000, updatedAt: clock, lastAgentReplyAt: clock, safePoint: true })],
+      links: new Map([[native, chatLink(chatId, native)]]),
+      liveAgents: [liveChat(chatId, 'antigravity')],
+      onChatSend: async () => {
+        currentCtx = 55_000
+        return { ok: true, detail: 'ok' }
+      },
+      storage: { compactRulesByAgent: rules },
+      now: () => clock,
+      agyRetryDelayMs: 30
+    })
+    try {
+      const event = { workspaceId: 'local', paneKey: 'structured-agent-session-' + chatId, sessionId: native }
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+      clock += 500
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+      assert.equal(fixture.kernel.sentChats.length, 1)
+      await delay(100)
+      assert.equal(fixture.kernel.sentChats.length, 1)
+    } finally {
+      await fixture.worker.deactivate()
+    }
+  }
+
+  // Case 3: session still actively running -> no retry
+  {
+    let clock = 5_200_000
+    const chatId = 'agy-chat-busy'
+    const native = 'agy-native-busy'
+    const row = measured(native, { agent: 'antigravity', turns: 20, currentContext: 180_000, peakContext: 185_000, updatedAt: clock, lastAgentReplyAt: clock, safePoint: true })
+    const fixture = await createFixture({
+      raw: [row],
+      onScan: () => [row],
+      links: new Map([[native, chatLink(chatId, native)]]),
+      liveAgents: [liveChat(chatId, 'antigravity')],
+      storage: { compactRulesByAgent: rules },
+      now: () => clock,
+      agyRetryDelayMs: 40
+    })
+    try {
+      const event = { workspaceId: 'local', paneKey: 'structured-agent-session-' + chatId, sessionId: native }
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+      clock += 500
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+      assert.equal(fixture.kernel.sentChats.length, 1)
+      clock += 100
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+      await delay(110)
+      assert.equal(fixture.kernel.sentChats.length, 1)
+    } finally {
+      await fixture.worker.deactivate()
+    }
+  }
+
+  // Case 4: agyAutoRetryOnZeroSecFail disabled -> no retry
+  {
+    let clock = 5_300_000
+    const chatId = 'agy-chat-off'
+    const native = 'agy-native-off'
+    const row = measured(native, { agent: 'antigravity', turns: 20, currentContext: 180_000, peakContext: 185_000, updatedAt: clock, lastAgentReplyAt: clock, safePoint: true })
+    const fixture = await createFixture({
+      raw: [row],
+      onScan: () => [row],
+      links: new Map([[native, chatLink(chatId, native)]]),
+      liveAgents: [liveChat(chatId, 'antigravity')],
+      storage: { compactRulesByAgent: rules },
+      now: () => clock,
+      agyRetryDelayMs: 30
+    })
+    try {
+      await fixture.worker.request('settings.patch', { patch: { agyAutoRetryOnZeroSecFail: false } })
+      const event = { workspaceId: 'local', paneKey: 'structured-agent-session-' + chatId, sessionId: native }
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+      clock += 500
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+      assert.equal(fixture.kernel.sentChats.length, 1)
+      await delay(100)
+      assert.equal(fixture.kernel.sentChats.length, 1)
+    } finally {
+      await fixture.worker.deactivate()
+    }
+  }
+})
+
+test('v0.6.1 OmtcHostWindow 5th Settings button, vm sandbox dynamic gauges & settings view, 100 panel.html IDs, zero forbidden tokens and zero Emoji', () => {
+  // 1. Native OmtcHostWindow Settings button contract
+  assert.ok(CONTROLLER_SCRIPT.includes('const int ButtonCount = 5;'))
+  assert.ok(CONTROLLER_SCRIPT.includes('int first = rect.Right - ButtonCount * Px(36);'))
+  assert.ok(CONTROLLER_SCRIPT.includes('if (point.X < Px(132) || ButtonAt(hwnd, point) >= 0) return Result(HTCLIENT);'))
+  assert.ok(CONTROLLER_SCRIPT.includes('if (clicked == 0)'))
+  assert.ok(CONTROLLER_SCRIPT.includes('events.Enqueue(settingsOpen ? "settings-open" : "settings-close");'))
+  assert.ok(CONTROLLER_SCRIPT.includes('if (clicked == 1) events.Enqueue("refresh");'))
+  assert.ok(CONTROLLER_SCRIPT.includes('public void SetSettingsOpen(bool value)'))
+  assert.ok(CONTROLLER_SCRIPT.includes("'resetLayout'"))
+  assert.ok(CONTROLLER_SCRIPT.includes("'setSettingsOpen'"))
+
+  const sized = resetFloatingPrefs({ topmost: false, compactBounds: { x: 100, y: 200, w: 480, h: 640 }, positionedByUser: true, resizedByUser: true, heightVersion: 3 }, 'size')
+  assert.deepEqual(sized, { topmost: false, compactBounds: { x: 100, y: 200, w: 480, h: 820 }, positionedByUser: true, heightVersion: 3 })
+  const positioned = resetFloatingPrefs({ topmost: true, compactBounds: { x: 100, y: 200, w: 480, h: 640 }, positionedByUser: true, resizedByUser: true, heightVersion: 3 }, 'position')
+  assert.deepEqual(positioned, { topmost: true, compactBounds: { x: 100, y: 200, w: 480, h: 640 }, resizedByUser: true, heightVersion: 3 })
+
+  // 2. panel.html static 100 IDs, zero forbidden literal, zero Extended_Pictographic Emoji
+  const panelHtml = readFileSync('src/panel.html', 'utf8')
+  const panelJs = readFileSync('src/panel-ui.js', 'utf8')
+  const staticIds = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
+  assert.equal(staticIds.length, 100)
+  assert.ok(panelHtml.includes('<html lang="zh-CN" class="dark">'))
+  assert.equal(panelJs.includes('window.' + 'state.changed'), false)
+
+  const extendedEmoji = /\p{Extended_Pictographic}/u
+  for (const rel of [
+    'src/panel.html', 'src/panel-ui.js', 'src/panel.css', 'src/protocol.ts',
+    'src/floating-window.ts', 'src/worker.ts', 'test/guard-ui-server.mjs', 'docs/README.md'
+  ]) {
+    const content = readFileSync(rel, 'utf8')
+    assert.equal(extendedEmoji.test(content), false, `Found Extended_Pictographic Emoji in ${rel}`)
+  }
+
+  // 3. Node vm sandbox: dynamic GlobalSettings gauges, [data-settings-view] toggle, and hidden visibility ticker freeze
+  const source = panelJs.replace(/void boot\(\)\s*$/, '')
+  const makeStub = () => {
+    const classes = new Set<string>()
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, (event: unknown) => void>()
+    return {
+      innerHTML: '',
+      textContent: '',
+      className: '',
+      scrollTop: 0,
+      dataset: {} as Record<string, string>,
+      classList: {
+        add: (...names: string[]) => names.forEach(n => classes.add(n)),
+        remove: (...names: string[]) => names.forEach(n => classes.delete(n)),
+        toggle: (name: string, force?: boolean) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name)
+            else classes.add(name)
+          } else if (force) classes.add(name)
+          else classes.delete(name)
+        },
+        contains: (name: string) => classes.has(name)
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, v),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      addEventListener: (k: string, fn: (event: unknown) => void) => listeners.set(k, fn),
+      querySelector: (): unknown => null,
+      querySelectorAll: (): unknown[] => []
+    }
+  }
+  const nodes = new Map<string, ReturnType<typeof makeStub>>()
+  const getEl = (sel: string) => {
+    if (!nodes.has(sel)) nodes.set(sel, makeStub())
+    return nodes.get(sel)!
+  }
+  const rpcCalls: { name: string; input: unknown }[] = []
+  let activeIntervals = 0
+  const api = runInNewContext(
+    source + '\n;({ state, classifyTpsZone, renderTpsGaugeSvg, renderContextGaugeSvg, computeCockpitBodySig, mergeGlobalSettings, setSettingsOpen, setWindowVisible, syncTpsTicker })',
+    {
+      document: {
+        documentElement: makeStub(),
+        visibilityState: 'visible',
+        querySelector: getEl,
+        querySelectorAll: () => []
+      },
+      structuredClone,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => { activeIntervals++; return activeIntervals },
+      clearInterval: () => { if (activeIntervals > 0) activeIntervals-- },
+      orca: {
+        plugin: {
+          async request(name: string, input: unknown) {
+            rpcCalls.push({ name, input: input === undefined ? undefined : JSON.parse(JSON.stringify(input)) })
+            return { ok: true }
+          }
+        }
+      }
+    }
+  )
+
+  const row = {
+    key: 'claude:v061',
+    liveState: 'working',
+    effectiveTps: 310,
+    lastHopTps: 310,
+    tpsPrecision: 'measured',
+    currentContext: 160_000,
+    peakContext: 220_000,
+    effectiveRule: DEFAULT_COMPACT_RULES_BY_AGENT.claude,
+    waterlineRatio: 160_000 / 240_000,
+    waterlineTone: 'success'
+  }
+  assert.equal(api.classifyTpsZone(310).id, 'rainbow')
+  const sigBefore = api.computeCockpitBodySig(row, 'overview', 0)
+
+  api.mergeGlobalSettings({
+    tpsYellowMin: 80,
+    tpsGreenMin: 180,
+    tpsBlueMin: 280,
+    tpsRainbowMin: 450,
+    tpsGaugeMax: 680,
+    contextRedlinePct: 75,
+    refetchHotMultiplier: 25,
+    lowPowerRender: true
+  }, 2, { skipRefetch: true })
+
+  assert.equal(api.classifyTpsZone(310).id, 'blue')
+  assert.equal(api.classifyTpsZone(460).id, 'rainbow')
+  assert.notEqual(api.computeCockpitBodySig(row, 'overview', 0), sigBefore)
+
+  const tpsSvg = api.renderTpsGaugeSvg(row, 'ck-test')
+  for (const mark of ['>80<', '>180<', '>280<', '>450<', '>680<']) {
+    assert.ok(tpsSvg.includes(mark), `Missing dynamic TPS scale label ${mark}`)
+  }
+  const ctxSvg = api.renderContextGaugeSvg(row, 'ck-test')
+  assert.ok(ctxSvg.includes('data-ctx-redline="75"'))
+  assert.ok(ctxSvg.includes('>75%<'))
+  assert.ok(getEl('#app').classList.contains('low-power-render'))
+
+  // Settings view open/close & window.setSettingsOpen sync
+  api.setSettingsOpen(true)
+  const settingsView = getEl('[data-settings-view]')
+  assert.equal(api.state.settingsOpen, true)
+  assert.equal(settingsView.classList.contains('active'), true)
+  assert.equal(settingsView.classList.contains('hidden'), false)
+  assert.match(settingsView.innerHTML, /座舱码表与 TPS 五色段分级/)
+  assert.match(settingsView.innerHTML, /性能采样与内存减负/)
+  assert.match(settingsView.innerHTML, /压缩全局护栏、AGY 自愈与窗口重置/)
+  assert.match(settingsView.innerHTML, /data-settings-preset="fast"/)
+  assert.match(settingsView.innerHTML, /data-settings-preview-slider/)
+  assert.match(settingsView.innerHTML, /data-settings-layout="size"/)
+  assert.match(settingsView.innerHTML, /data-settings-layout="position"/)
+  assert.deepEqual(JSON.parse(JSON.stringify(rpcCalls.at(-1))), { name: 'window.setSettingsOpen', input: { open: true } })
+
+  api.setSettingsOpen(false)
+  assert.equal(api.state.settingsOpen, false)
+  assert.equal(settingsView.classList.contains('hidden'), true)
+  assert.deepEqual(JSON.parse(JSON.stringify(rpcCalls.at(-1))), { name: 'window.setSettingsOpen', input: { open: false } })
+
+  // Visibility freeze stops tickers
+  api.state.activeTab = 'anatomy'
+  getEl('#session-list').querySelectorAll = () => [{ dataset: { tpsElapsed: String(Date.now() - 1000) }, textContent: '' }]
+  api.syncTpsTicker()
+  assert.equal(activeIntervals, 1)
+  api.setWindowVisible(false)
+  assert.equal(activeIntervals, 0)
+  api.setWindowVisible(true)
+  assert.equal(activeIntervals, 1)
 })

@@ -183,6 +183,116 @@ export const injectionScopes = ['bot_only', 'all'] as const
 export type InjectionScope = typeof injectionScopes[number]
 export type CallerIdentityKind = 'bot' | 'bot_worker' | 'harness_worker' | 'harness' | 'harness_tui' | 'unknown'
 
+export type GlobalSettings = {
+  tpsYellowMin: number
+  tpsGreenMin: number
+  tpsBlueMin: number
+  tpsRainbowMin: number
+  tpsGaugeMax: number
+  contextRedlinePct: number
+  refetchHotMultiplier: number
+  activePollSec: number
+  idlePollSec: number
+  historyWindowDays: number
+  overviewPageSize: number
+  freezeWhenHidden: boolean
+  lowPowerRender: boolean
+  compactCooldownMinutes: number
+  compactCooldownTurns: number
+  minTurnsContextFloorK: number
+  bootDormantSkipHours: number
+  guardShowWaiting: boolean
+  agyAutoRetryOnZeroSecFail: boolean
+}
+
+export type GlobalSettingsResult = {
+  globalSettings: GlobalSettings
+  globalSettingsRevision: number
+}
+
+export type StateBroadcastPayload = {
+  revision: number
+  guardRevision: number
+  scanning: boolean
+  globalSettings: GlobalSettings
+  globalSettingsRevision: number
+}
+
+export type UiBroadcastEvent =
+  | { type: 'ui'; event: 'visibility'; visible: boolean }
+  | { type: 'ui'; event: 'settings-toggle'; open: boolean }
+
+export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
+  tpsYellowMin: 40,
+  tpsGreenMin: 90,
+  tpsBlueMin: 150,
+  tpsRainbowMin: 300,
+  tpsGaugeMax: 480,
+  contextRedlinePct: 85,
+  refetchHotMultiplier: 100,
+  activePollSec: 5,
+  idlePollSec: 30,
+  historyWindowDays: 30,
+  overviewPageSize: 10,
+  freezeWhenHidden: true,
+  lowPowerRender: true,
+  compactCooldownMinutes: 3,
+  compactCooldownTurns: 8,
+  minTurnsContextFloorK: 50,
+  bootDormantSkipHours: 2,
+  guardShowWaiting: false,
+  agyAutoRetryOnZeroSecFail: true
+}
+
+function clampGlobalInt(value: unknown, fallback: number, min: number, max: number): number {
+  const num = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : Math.round(fallback)
+  return Math.min(max, Math.max(min, num))
+}
+
+export function normalizeGlobalSettings(
+  raw: unknown,
+  fallback: Partial<GlobalSettings> = DEFAULT_GLOBAL_SETTINGS
+): GlobalSettings {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
+  const fb = fallback && typeof fallback === 'object' ? fallback : {}
+  const baseInt = (key: keyof GlobalSettings): number => {
+    const value = fb[key]
+    return typeof value === 'number' && Number.isFinite(value) ? value : (DEFAULT_GLOBAL_SETTINGS[key] as number)
+  }
+  const baseBool = (key: keyof GlobalSettings): boolean =>
+    typeof fb[key] === 'boolean' ? (fb[key] as boolean) : (DEFAULT_GLOBAL_SETTINGS[key] as boolean)
+  const pickBool = (key: keyof GlobalSettings): boolean =>
+    typeof source[key] === 'boolean' ? (source[key] as boolean) : baseBool(key)
+
+  const tpsYellowMin = clampGlobalInt(source.tpsYellowMin, baseInt('tpsYellowMin'), 5, 1500)
+  const tpsGreenMin = clampGlobalInt(source.tpsGreenMin, baseInt('tpsGreenMin'), tpsYellowMin + 5, 2980)
+  const tpsBlueMin = clampGlobalInt(source.tpsBlueMin, baseInt('tpsBlueMin'), tpsGreenMin + 5, 2985)
+  const tpsRainbowMin = clampGlobalInt(source.tpsRainbowMin, baseInt('tpsRainbowMin'), tpsBlueMin + 5, 2990)
+  const tpsGaugeMax = clampGlobalInt(source.tpsGaugeMax, baseInt('tpsGaugeMax'), tpsRainbowMin + 10, 3000)
+
+  return {
+    tpsYellowMin,
+    tpsGreenMin,
+    tpsBlueMin,
+    tpsRainbowMin,
+    tpsGaugeMax,
+    contextRedlinePct: clampGlobalInt(source.contextRedlinePct, baseInt('contextRedlinePct'), 50, 98),
+    refetchHotMultiplier: clampGlobalInt(source.refetchHotMultiplier, baseInt('refetchHotMultiplier'), 6, 500),
+    activePollSec: clampGlobalInt(source.activePollSec, baseInt('activePollSec'), 2, 30),
+    idlePollSec: clampGlobalInt(source.idlePollSec, baseInt('idlePollSec'), 10, 180),
+    historyWindowDays: clampGlobalInt(source.historyWindowDays, baseInt('historyWindowDays'), 0, 365),
+    overviewPageSize: clampGlobalInt(source.overviewPageSize, baseInt('overviewPageSize'), 5, 50),
+    freezeWhenHidden: pickBool('freezeWhenHidden'),
+    lowPowerRender: pickBool('lowPowerRender'),
+    compactCooldownMinutes: clampGlobalInt(source.compactCooldownMinutes, baseInt('compactCooldownMinutes'), 1, 60),
+    compactCooldownTurns: clampGlobalInt(source.compactCooldownTurns, baseInt('compactCooldownTurns'), 1, 100),
+    minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
+    bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
+    guardShowWaiting: pickBool('guardShowWaiting'),
+    agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail')
+  }
+}
+
 export type DispatchConfig = {
   guardConfigRevision?: number
   compactRulesByAgent?: CompactRulesByAgent
@@ -390,6 +500,8 @@ export type LedgerQuery = {
 }
 
 export type LedgerPage = {
+  globalSettings: GlobalSettings
+  globalSettingsRevision: number
   summary: Summary
   botSync?: BotSyncStatus
   sessions: SessionRow[]
@@ -442,6 +554,8 @@ export type GuardState = {
   compactDailyStat: CompactDailyStat
   compactLogs: CompactLogEntry[]
   scanning: boolean
+  globalSettings: GlobalSettings
+  globalSettingsRevision: number
 }
 
 export type GuardRulesResult = {
@@ -516,6 +630,9 @@ declare module 'orca' {
     'kernel.getModels': { output: KernelCatalog }
     'kernel.refreshModels': { output: KernelCatalog }
     'guard.getState': { output: GuardState }
+    'settings.get': { output: GlobalSettingsResult }
+    'settings.patch': { input: { patch: Partial<GlobalSettings> }; output: GlobalSettingsResult }
+    'settings.reset': { output: GlobalSettingsResult }
     'session.sendCompact': { input: { key: string }; output: CompactActionResult }
   }
   interface PluginPanelEvents {
@@ -527,5 +644,8 @@ declare module 'orca' {
     'dispatch.agentRoutes.detected': AgentRoutesFileResult
     'kernel.models.changed': KernelCatalog
     'guard.changed': { revision: number }
+    'state': StateBroadcastPayload
+    'ui': UiBroadcastEvent
+    'settings.changed': GlobalSettingsResult
   }
 }

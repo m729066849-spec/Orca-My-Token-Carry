@@ -182,6 +182,7 @@ export interface PromptsConfig {
 export const injectionScopes = ['bot_only', 'all'] as const
 export type InjectionScope = typeof injectionScopes[number]
 export type CallerIdentityKind = 'bot' | 'bot_worker' | 'harness_worker' | 'harness' | 'harness_tui' | 'unknown'
+export type AgentKind = CompactAgent
 
 export type GlobalSettings = {
   tpsYellowMin: number
@@ -203,17 +204,23 @@ export type GlobalSettings = {
   bootDormantSkipHours: number
   guardShowWaiting: boolean
   agyAutoRetryOnZeroSecFail: boolean
+  memoryAutoT0Enabled: boolean
+  memoryAutoT1Enabled: boolean
+  memoryAutoT1ThresholdPct: number
+  memoryScanIntervalSec: number
 }
 
 export type GlobalSettingsResult = {
   globalSettings: GlobalSettings
   globalSettingsRevision: number
+  memorySummary?: MemorySummary
 }
 
 export type StateBroadcastPayload = {
   revision: number
   guardRevision: number
   scanning: boolean
+  memorySummary?: MemorySummary
   globalSettings: GlobalSettings
   globalSettingsRevision: number
 }
@@ -241,7 +248,11 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   minTurnsContextFloorK: 50,
   bootDormantSkipHours: 2,
   guardShowWaiting: false,
-  agyAutoRetryOnZeroSecFail: true
+  agyAutoRetryOnZeroSecFail: true,
+  memoryAutoT0Enabled: true,
+  memoryAutoT1Enabled: true,
+  memoryAutoT1ThresholdPct: 85,
+  memoryScanIntervalSec: 90
 }
 
 function clampGlobalInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -289,7 +300,130 @@ export function normalizeGlobalSettings(
     minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
     bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
     guardShowWaiting: pickBool('guardShowWaiting'),
-    agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail')
+    agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail'),
+    memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
+    memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
+    memoryAutoT1ThresholdPct: clampGlobalInt(source.memoryAutoT1ThresholdPct, baseInt('memoryAutoT1ThresholdPct'), 65, 96),
+    memoryScanIntervalSec: clampGlobalInt(source.memoryScanIntervalSec, baseInt('memoryScanIntervalSec'), 45, 300)
+  }
+}
+
+export type MemoryShieldKind = 'active_work' | 'scheduled_wakeup' | 'active_port_or_cpu' | 'unsaved_assets' | 'core_focus_or_pinned'
+export type MemoryShieldBadge = { kind: MemoryShieldKind; label: string; detail: string }
+export type MemoryTier = 'T0' | 'T1' | 'T2' | 'PROTECTED'
+export type MemoryEntityKind = 'chat' | 'terminal' | 'browser_tab' | 'worker' | 'worktree_holdout' | 'look_around'
+export type MemoryCandidateItem = {
+  id: string
+  kind: MemoryEntityKind
+  tier: MemoryTier
+  title: string
+  subtitle: string
+  worktreeId: string | null
+  worktreePath: string | null
+  agent: AgentKind | null
+  memoryBytes: number
+  cpuPct: number
+  pinned: boolean
+  shields: MemoryShieldBadge[]
+  canReclaim: boolean
+  canHibernatePid: boolean
+  attributionAmbiguous: boolean
+  actionLabel: string
+  reason: string
+  updatedAt: number | null
+}
+export type MemoryReclaimHistoryEntry = {
+  id: string
+  at: number
+  trigger: 'manual_one' | 'manual_smart' | 'auto_t0' | 'auto_t1_pressure'
+  targetId: string
+  title: string
+  tier: 'T0' | 'T1'
+  freedBytes: number
+  ok: boolean
+  detail: string
+}
+export type MemorySummary = {
+  hostTotalBytes: number
+  hostUsedBytes: number
+  hostUsagePct: number
+  orcaTotalBytes: number
+  orcaAppBytes: number
+  orcaAgentBytes: number
+  reclaimableBytes: number
+  t0Count: number
+  t0Bytes: number
+  t1Count: number
+  t1Bytes: number
+  t2Count: number
+  shieldedCount: number
+  totalFreedBytes: number
+  lastScanAt: number | null
+  scanning: boolean
+  autoT1ThresholdPct: number
+  pressureActive: boolean
+}
+export type MemoryGovernanceState = {
+  summary: MemorySummary
+  items: MemoryCandidateItem[]
+  history: MemoryReclaimHistoryEntry[]
+  pinnedIds: string[]
+  revision: number
+}
+export type MemoryReclaimResult = {
+  ok: boolean
+  reclaimedCount: number
+  freedBytes: number
+  skippedCount: number
+  entries: MemoryReclaimHistoryEntry[]
+  state: MemoryGovernanceState
+}
+export type MemoryOpenHoldoutResult = {
+  ok: boolean
+  opened: boolean
+  detail: string
+}
+export type MemoryGovernanceStorage = {
+  pinnedIds: string[]
+  totalFreedBytes: number
+  history: MemoryReclaimHistoryEntry[]
+  t1CooldownBySession: Record<string, number>
+}
+
+export function normalizeMemoryGovernanceStorage(raw: unknown): MemoryGovernanceStorage {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
+  const pinnedIds = Array.isArray(source.pinnedIds)
+    ? [...new Set(source.pinnedIds.filter((value): value is string => typeof value === 'string' && value.trim().length > 0))]
+    : []
+  const history = Array.isArray(source.history) ? source.history.flatMap(value => {
+    const item = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+    if (typeof item.id !== 'string' || typeof item.targetId !== 'string' || typeof item.title !== 'string') return []
+    if (item.tier !== 'T0' && item.tier !== 'T1') return []
+    if (item.trigger !== 'manual_one' && item.trigger !== 'manual_smart' && item.trigger !== 'auto_t0' && item.trigger !== 'auto_t1_pressure') return []
+    return [{
+      id: item.id,
+      at: typeof item.at === 'number' && Number.isFinite(item.at) ? item.at : 0,
+      trigger: item.trigger,
+      targetId: item.targetId,
+      title: item.title,
+      tier: item.tier,
+      freedBytes: typeof item.freedBytes === 'number' && Number.isFinite(item.freedBytes) ? Math.max(0, item.freedBytes) : 0,
+      ok: item.ok === true,
+      detail: typeof item.detail === 'string' ? item.detail : ''
+    } as MemoryReclaimHistoryEntry]
+  }).slice(-40) : []
+  const rawCooldowns = source.t1CooldownBySession && typeof source.t1CooldownBySession === 'object' && !Array.isArray(source.t1CooldownBySession)
+    ? source.t1CooldownBySession as Record<string, unknown>
+    : {}
+  const t1CooldownBySession: Record<string, number> = {}
+  for (const [key, value] of Object.entries(rawCooldowns)) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) t1CooldownBySession[key] = value
+  }
+  return {
+    pinnedIds,
+    totalFreedBytes: typeof source.totalFreedBytes === 'number' && Number.isFinite(source.totalFreedBytes) ? Math.max(0, source.totalFreedBytes) : 0,
+    history,
+    t1CooldownBySession
   }
 }
 
@@ -509,6 +643,7 @@ export type LedgerPage = {
   page: number
   pageSize: number
   scanning: boolean
+  memorySummary?: MemorySummary
 }
 
 type CompactAssist = {
@@ -634,6 +769,12 @@ declare module 'orca' {
     'settings.patch': { input: { patch: Partial<GlobalSettings> }; output: GlobalSettingsResult }
     'settings.reset': { output: GlobalSettingsResult }
     'session.sendCompact': { input: { key: string }; output: CompactActionResult }
+    'memory.getState': { input: Record<string, never> | undefined; output: MemoryGovernanceState }
+    'memory.refresh': { input: { force?: boolean } | undefined; output: MemoryGovernanceState }
+    'memory.reclaimOne': { input: { id: string }; output: MemoryReclaimResult }
+    'memory.reclaimSmart': { input: { includeT1?: boolean } | undefined; output: MemoryReclaimResult }
+    'memory.setPin': { input: { id: string; pinned: boolean }; output: MemoryGovernanceState }
+    'memory.openHoldout': { input: { id: string; mode: 'workspace' | 'diff' }; output: MemoryOpenHoldoutResult }
   }
   interface PluginPanelEvents {
     'dispatch.changed': { revision: number }
@@ -647,5 +788,6 @@ declare module 'orca' {
     'state': StateBroadcastPayload
     'ui': UiBroadcastEvent
     'settings.changed': GlobalSettingsResult
+    'memory.changed': MemoryGovernanceState
   }
 }

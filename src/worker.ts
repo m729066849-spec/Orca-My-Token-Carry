@@ -27,7 +27,7 @@ import {
   type FloatingLayoutResetMode, type FloatingWindowController, type FloatingWindowSnapshot
 } from './floating-window'
 import {
-  catalogFromSessions, createKernelBridge, mergeKernelAgents, normalizeCatalog,
+  catalogFromSessions, createKernelBridge, mergeKernelAgents, normalizeCatalog, runOrcaJson,
   type BotChatInfo, type InjectionScopeIndex, type KernelBridge, type KernelDeps, type TerminalIdentity
 } from './kernel'
 import { readSessionLinks, type SessionLink } from './session-links'
@@ -67,6 +67,7 @@ import {
   type SessionRow,
   type StateBroadcastPayload
 } from './protocol'
+import { createMemoryManager, type MemoryCollectorAdapter, type MemoryExecutionAdapter, type MemoryManager } from './memory-manager'
 
 export { RULE_MARKER }
 export type { FloatingBounds, FloatingLayoutResetMode, FloatingWindowController, FloatingWindowPrefs, FloatingWindowSnapshot } from './floating-window'
@@ -90,6 +91,7 @@ const STORAGE_GUARD_ENABLED = 'autoCompactEnabled'
 const STORAGE_COMPACT_RULES = 'compactRulesByAgent'
 const STORAGE_CODEX_MANAGED = 'compactCodexNativeManaged'
 const STORAGE_GLOBAL_SETTINGS = 'globalSettings'
+const STORAGE_MEMORY = 'memoryGovernance'
 const COMPACT_ACCEPTED_DETAIL = '已自动下发 /compact 指令（渠道已接收，当前轮收尾执行）'
 const COMPACT_ASSIST_DETAIL = '请在原生 Chat 输入框粘贴 /compact 并回车执行压缩'
 
@@ -125,6 +127,10 @@ export type WorkerDeps = {
   floatingHttpPort?: number
   panelBridge?: ReturnType<typeof createPanelBridge>
   agyRetryDelayMs?: number
+  memoryManager?: MemoryManager
+  memoryAdapter?: MemoryCollectorAdapter
+  memoryExecution?: MemoryExecutionAdapter
+  enableBackgroundMemoryScan?: boolean
 }
 
 function normalizeRules(raw: unknown): RoutingRule[] {
@@ -347,6 +353,35 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let guardConfigRevision = 0
   let catalog: KernelCatalog = { agents: [], syncedAt: now(), source: 'cache' }
   let catalogSync: Promise<KernelCatalog> | undefined
+  const runMemoryCli = (args: string[]) => runOrcaJson(kernel.resolveCli(), args, 15_000, signal)
+  const backgroundMemoryScanEnabled = deps.enableBackgroundMemoryScan === true ||
+    (!deps.files && !deps.kernel && !deps.kernelDeps && !deps.memoryAdapter && !deps.memoryManager)
+  const memoryManager = deps.memoryManager ?? createMemoryManager({
+    settings: () => globalSettings,
+    collector: deps.memoryAdapter,
+    execution: deps.memoryExecution ?? (deps.memoryAdapter ? {
+      execute: deps.memoryAdapter.execute,
+      openHoldout: deps.memoryAdapter.openHoldout,
+      terminateProcessTree: deps.memoryAdapter.terminateProcessTree,
+      killPid: deps.memoryAdapter.killPid
+    } : undefined),
+    hostMemory: deps.memoryAdapter?.hostMemory,
+    resolveCli: () => kernel.resolveCli(),
+    now,
+    hostContext: () => ({ activeWorktreeId: focus?.workspaceId ?? null, activeWorkspaceId: focus?.workspaceId ?? null }),
+    openWorkspace: async workspaceId => {
+      if (!orca.host.has('workspace.open')) return { opened: false }
+      return orca.host.call('workspace.open', { workspaceId }).then(() => ({ opened: true })).catch(() => ({ opened: false }))
+    },
+    openChangedDiff: async worktreePath => {
+      try {
+        const payload = await runMemoryCli(['file', 'open-changed', '--mode', 'diff', '--worktree', `path:${worktreePath}`, '--focus', '--json'])
+        return { ok: payload.ok !== false, detail: '已打开工作树差异' }
+      } catch (error) {
+        return { ok: false, detail: error instanceof Error ? error.message : String(error) }
+      }
+    }
+  })
 
   let history: HostResult<'agent.listSessions'>['sessions'] = []
   let workspaces: HostResult<'workspace.list'>['workspaces'] = []
@@ -425,6 +460,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const idleArmedAtByAgent: Record<CompactAgent, number> = { claude: workerBootAt, codex: workerBootAt, antigravity: workerBootAt }
   let settingsChangedTimer: ReturnType<typeof setTimeout> | undefined
   let routesFileTimer: ReturnType<typeof setInterval> | undefined
+  let memoryTimer: ReturnType<typeof setInterval> | undefined
+  let memoryBootTimer: ReturnType<typeof setTimeout> | undefined
+  let memoryPersistence = Promise.resolve()
   let lastAgentRoutesMtimeMs = 0
   let unreadableRoutesMtimeMs: number | undefined
   let pendingAgentRoutes: AgentRoutesFileResult | undefined
@@ -475,8 +513,24 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       guardRevision,
       scanning,
       globalSettings,
-      globalSettingsRevision
+      globalSettingsRevision,
+      memorySummary: memoryManager.getSummary()
     }
+  }
+
+  function persistMemory(): void {
+    const payload = memoryManager.snapshotStorage()
+    payload.history = payload.history.slice(-40)
+    memoryPersistence = memoryPersistence.then(() => orca.storage.set(STORAGE_MEMORY, payload as unknown as JsonValue)).catch(error => {
+      if (!signal.aborted) logError('内存治理状态保存', error)
+    })
+  }
+
+  function publishMemory(): void {
+    if (signal.aborted) return
+    const next = memoryManager.getState()
+    bridge.events.emit('memory.changed', next)
+    emitStateBroadcast()
   }
 
   function emitStateBroadcast(): void {
@@ -504,6 +558,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       if (floatingHttp.consumeFrozenDirty()) {
         bridge.events.emit('dispatch.changed', { revision: ++revision })
         bridge.events.emit('guard.changed', { revision: ++guardRevision })
+        bridge.events.emit('memory.changed', memoryManager.getState())
       }
     }
   }
@@ -817,6 +872,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (previous.freezeWhenHidden && !next.freezeWhenHidden && floatingHttp.consumeFrozenDirty()) {
       bridge.events.emit('dispatch.changed', { revision: ++revision })
       bridge.events.emit('guard.changed', { revision: ++guardRevision })
+      bridge.events.emit('memory.changed', memoryManager.getState())
     }
 
     if (previous.historyWindowDays !== next.historyWindowDays) {
@@ -832,9 +888,19 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         }))
       }
     }
+    if (previous.memoryScanIntervalSec !== next.memoryScanIntervalSec ||
+        previous.memoryAutoT0Enabled !== next.memoryAutoT0Enabled ||
+        previous.memoryAutoT1Enabled !== next.memoryAutoT1Enabled ||
+        previous.memoryAutoT1ThresholdPct !== next.memoryAutoT1ThresholdPct ||
+        previous.freezeWhenHidden !== next.freezeWhenHidden) {
+      rescheduleMemoryTimer()
+    }
 
     publish(true)
     bridge.events.emit('settings.changed', { globalSettings, globalSettingsRevision })
+    if (previous.memoryAutoT1ThresholdPct !== next.memoryAutoT1ThresholdPct) {
+      bridge.events.emit('memory.changed', memoryManager.getState())
+    }
     return { globalSettings, globalSettingsRevision }
   }
 
@@ -1643,6 +1709,30 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     scanTimer.unref?.()
   }
 
+  function rescheduleMemoryTimer(): void {
+    clearInterval(memoryTimer)
+    memoryTimer = undefined
+    if (!backgroundMemoryScanEnabled || signal.aborted) return
+    memoryTimer = setInterval(() => {
+      if (signal.aborted) return
+      const quick = memoryManager.quickCheck()
+      const hidden = globalSettings.freezeWhenHidden && Boolean(windowState.hwnd) && !windowState.visible
+      if (hidden && !(quick.pressureActive && globalSettings.memoryAutoT1Enabled)) return
+      void memoryManager.refresh({ force: !hidden, signal }).then(async () => {
+        publishMemory()
+        if (globalSettings.memoryAutoT0Enabled) {
+          await memoryManager.reclaimSmart({ includeT1: false, trigger: 'auto_t0', signal })
+        }
+        if (globalSettings.memoryAutoT1Enabled && memoryManager.quickCheck().pressureActive) {
+          await memoryManager.reclaimSmart({ includeT1: true, trigger: 'auto_t1_pressure', signal })
+        }
+        persistMemory()
+        publishMemory()
+      }).catch(error => { if (!signal.aborted) logError('memory.scan', error) })
+    }, globalSettings.memoryScanIntervalSec * 1000)
+    ;(memoryTimer as unknown as { unref?: () => void }).unref?.()
+  }
+
   function collectPinnedSessionIds(): Set<string> {
     const pinned = new Set<string>()
     const add = (id?: string | null, agent?: string | null) => {
@@ -1979,7 +2069,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const hydrate = queueSettings(async () => {
     const [
       storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime,
-      storedStageFence, storedPrompts, storedInjectionScope, storedWindow, storedGuardEnabled, storedCompactRules, storedManaged, storedBot, storedHarness, storedGlobalSettings
+      storedStageFence, storedPrompts, storedInjectionScope, storedWindow, storedGuardEnabled, storedCompactRules, storedManaged, storedBot, storedHarness, storedGlobalSettings, storedMemory
     ] = await Promise.all([
       orca.settings.get().catch((): Record<string, JsonValue> => ({})),
       orca.storage.get(STORAGE_RULES).catch(() => null),
@@ -1997,7 +2087,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       orca.storage.get(STORAGE_CODEX_MANAGED),
       orca.storage.get(STORAGE_BOT_INJECTION).catch(() => null),
       orca.storage.get(STORAGE_HARNESS_INJECTION).catch(() => null),
-      orca.storage.get(STORAGE_GLOBAL_SETTINGS).catch(() => null)
+      orca.storage.get(STORAGE_GLOBAL_SETTINGS).catch(() => null),
+      orca.storage.get(STORAGE_MEMORY).catch(() => null)
     ])
     if (signal.aborted) return
     const restoredWindow = await floating.restore(floatingPrefs(storedWindow))
@@ -2008,6 +2099,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     cooldowns = normalizeCooldowns(storedCooldowns)
     compactAssistAt = normalizeCooldowns(storedAssistAt)
     compactDailyStat = normalizeCompactDailyStat(storedDailyStat, now())
+    memoryManager.hydrate(storedMemory)
     if (typeof storedMtime === 'number' && Number.isFinite(storedMtime)) lastAgentRoutesMtimeMs = storedMtime
     lastSettingsGuard = storedSettings.autoCompactEnabled
       savedGuardEnabled = typeof storedGuardEnabled === 'boolean' ? storedGuardEnabled : undefined
@@ -2041,6 +2133,21 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (Array.isArray(storedLogs) && storedLogs.length !== compactLogs.length) await persistLogsAndCooldowns()
     if (Array.isArray(storedRules) && storedRules.some(rule => typeof object(rule).agent === 'string')) {
       await orca.storage.set(STORAGE_RULES, config.routingRules as unknown as JsonValue).catch(() => {})
+    }
+    rescheduleMemoryTimer()
+    if (backgroundMemoryScanEnabled && !signal.aborted) {
+      clearTimeout(memoryBootTimer)
+      memoryBootTimer = setTimeout(() => {
+        memoryBootTimer = undefined
+        if (signal.aborted) return
+        void memoryManager.refresh({ signal }).then(() => {
+          persistMemory()
+          publishMemory()
+        }).catch(error => {
+          if (!signal.aborted) logError('memory.bootScan', error)
+        })
+      }, 1500)
+      ;(memoryBootTimer as unknown as { unref?: () => void }).unref?.()
     }
   })
 
@@ -2111,7 +2218,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       totalMatches: filtered.length,
       page,
       pageSize,
-      scanning
+      scanning,
+      memorySummary: memoryManager.getSummary()
     }
   })
 
@@ -2373,6 +2481,80 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return dispatchCompact(row, 'manual', requestSignal)
   })
 
+  bridge.rpc.register('memory.getState', () => {
+    const current = memoryManager.getState()
+    if (current.summary.lastScanAt === null &&
+        (backgroundMemoryScanEnabled || Boolean(deps.memoryAdapter)) &&
+        !current.summary.scanning &&
+        !signal.aborted) {
+      void hydrate.catch(() => {}).then(async () => {
+        if (signal.aborted) return
+        const latest = memoryManager.getState()
+        if (latest.summary.lastScanAt !== null || latest.summary.scanning) return
+        await memoryManager.refresh({ signal })
+        persistMemory()
+        publishMemory()
+      }).catch(error => {
+        if (!signal.aborted) logError('memory.getState.refresh', error)
+      })
+    }
+    return current
+  })
+
+  bridge.rpc.register('memory.refresh', async (input, { signal: requestSignal }) => {
+    await hydrate.catch(() => {})
+    const reqSignal = AbortSignal.any([signal, requestSignal])
+    await memoryManager.refresh({ force: input?.force !== false, signal: reqSignal })
+    persistMemory()
+    publishMemory()
+    return memoryManager.getState()
+  })
+
+  bridge.rpc.register('memory.reclaimOne', async (input, { signal: requestSignal }) => {
+    if (!input || typeof input.id !== 'string' || !input.id.trim()) {
+      throw Object.assign(new Error('目标资源 ID 无效'), { code: 'invalid_params' })
+    }
+    await hydrate.catch(() => {})
+    const reqSignal = AbortSignal.any([signal, requestSignal])
+    const res = await memoryManager.reclaimOne(input.id.trim(), { signal: reqSignal })
+    persistMemory()
+    publishMemory()
+    return res
+  })
+
+  bridge.rpc.register('memory.reclaimSmart', async (input, { signal: requestSignal }) => {
+    await hydrate.catch(() => {})
+    const reqSignal = AbortSignal.any([signal, requestSignal])
+    const res = await memoryManager.reclaimSmart({
+      includeT1: input?.includeT1 !== false,
+      trigger: 'manual_smart',
+      signal: reqSignal
+    })
+    persistMemory()
+    publishMemory()
+    return res
+  })
+
+  bridge.rpc.register('memory.setPin', async input => {
+    if (!input || typeof input.id !== 'string' || !input.id.trim()) {
+      throw Object.assign(new Error('目标资源 ID 无效'), { code: 'invalid_params' })
+    }
+    await hydrate.catch(() => {})
+    const next = memoryManager.setPin(input.id.trim(), Boolean(input.pinned))
+    persistMemory()
+    publishMemory()
+    return next
+  })
+
+  bridge.rpc.register('memory.openHoldout', async (input, { signal: requestSignal }) => {
+    if (!input || typeof input.id !== 'string' || !input.id.trim()) {
+      throw Object.assign(new Error('目标工作树 ID 无效'), { code: 'invalid_params' })
+    }
+    await hydrate.catch(() => {})
+    const reqSignal = AbortSignal.any([signal, requestSignal])
+    return memoryManager.openHoldout(input.id.trim(), input.mode === 'diff' ? 'diff' : 'workspace', { signal: reqSignal })
+  })
+
   function refresh(): { scanning: boolean } {
     void refreshHost(true).catch(error => {
       if (!signal.aborted) logError('dispatch.refresh host', error)
@@ -2476,7 +2658,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             clearTimeout(scanTimer)
             clearTimeout(idleTimer)
             clearTimeout(settingsChangedTimer)
+            clearTimeout(memoryBootTimer)
+            memoryBootTimer = undefined
             clearInterval(routesFileTimer)
+            clearInterval(memoryTimer)
+            memoryTimer = undefined
+            memoryManager.dispose?.()
             for (const timer of agyRetryTimers.values()) clearTimeout(timer)
             agyRetryTimers.clear()
           }

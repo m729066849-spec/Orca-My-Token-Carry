@@ -50,6 +50,7 @@ import {
   matchImportedRouteTarget,
   migrateRoutingRule,
   normalizeGlobalSettings,
+  normalizeMemoryGovernanceStorage,
   normalizePrompts,
   occupancyCategories,
   RULE_MARKER,
@@ -57,9 +58,23 @@ import {
   type CallerIdentityKind,
   type GlobalSettings,
   type KernelCatalog,
+  type MemoryGovernanceState,
+  type MemorySummary,
   type OccupancyCategory,
   type SessionSortBy
 } from './protocol'
+import {
+  attributeAgentProcessTree,
+  createMemoryManager,
+  HARD_PROCESS_BLACKLIST,
+  normalizeCodexSessionRecords,
+  safeProcessTreePids,
+  type MemoryCollectorAdapter,
+  type MemoryCollectorSnapshot,
+  type MemoryExecutionAdapter,
+  type MemoryManager,
+  type ProcessSnapshotRow
+} from './memory-manager'
 import { createBotSync } from './bot-injection'
 import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { planCompact } from './compact-channel'
@@ -300,6 +315,10 @@ async function createFixture(options?: {
   panelBridge?: ReturnType<typeof createPanelBridge>
   skipPanelRequests?: boolean
   agyRetryDelayMs?: number
+  memoryAdapter?: MemoryCollectorAdapter
+  memoryExecution?: MemoryExecutionAdapter
+  memoryManager?: MemoryManager
+  enableBackgroundMemoryScan?: boolean
 }) {
   const rawList = options?.raw ?? []
   const historyRows = [...rawList.map(row => history(row.id, { agent: row.agent, title: row.title ?? row.id })), ...(options?.extraHistory ?? [])]
@@ -342,6 +361,17 @@ async function createFixture(options?: {
   })
 
   const kernel = createMockKernel(options)
+  const defaultHostMemory = () => ({
+    totalBytes: 34_359_738_368,
+    usedBytes: 25_769_803_776,
+    usagePct: 75
+  })
+  const memoryAdapter: MemoryCollectorAdapter | undefined = options?.memoryManager
+    ? options?.memoryAdapter
+    : {
+        ...options?.memoryAdapter,
+        hostMemory: options?.memoryAdapter?.hostMemory ?? defaultHostMemory
+      }
   const analysisHome = await mkdtemp(join(tmpdir(), 'omcz-worker-'))
   const orcaBotsDir = join(analysisHome, 'bots')
   await mkdir(orcaBotsDir)
@@ -376,7 +406,11 @@ async function createFixture(options?: {
         floating: options?.floating ?? fakeFloatingController().controller,
         floatingHttpPort: 0,
         panelBridge: bridge,
-        agyRetryDelayMs: options?.agyRetryDelayMs
+        agyRetryDelayMs: options?.agyRetryDelayMs,
+        memoryAdapter,
+        memoryExecution: options?.memoryExecution,
+        memoryManager: options?.memoryManager,
+        enableBackgroundMemoryScan: options?.enableBackgroundMemoryScan
       })
     },
     deactivate: cleanup
@@ -430,7 +464,7 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.6.1')
+  assert.equal(manifest.version, '0.7.0')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -781,6 +815,7 @@ test('all worker RPCs and events work when the Orca panel mirror throws', async 
       'routes.import', 'analysis.preparePrompt', 'analysis.loadRoutesFile', 'kernel.getModels', 'kernel.refreshModels',
       'guard.getState', 'guard.setEnabled', 'guard.rules.patch', 'guard.rules.reset', 'guard.preferences.patch',
       'settings.get', 'settings.patch', 'settings.reset',
+      'memory.getState', 'memory.refresh', 'memory.reclaimOne', 'memory.reclaimSmart', 'memory.setPin', 'memory.openHoldout',
       'session.sendCompact', 'dispatch.refresh', 'window.getState', 'window.setTopmost', 'window.minimize', 'window.close', 'window.move',
       'window.resetLayout', 'window.setSettingsOpen'
     ]) assert.ok(bridge.rpc.has(name), name)
@@ -4881,7 +4916,11 @@ test('v0.6.1 normalizeGlobalSettings clamps bounds and monotonic TPS gaps; setti
     minTurnsContextFloorK: 10,
     bootDormantSkipHours: 48,
     guardShowWaiting: true,
-    agyAutoRetryOnZeroSecFail: false
+    agyAutoRetryOnZeroSecFail: false,
+    memoryAutoT0Enabled: true,
+    memoryAutoT1Enabled: true,
+    memoryAutoT1ThresholdPct: 85,
+    memoryScanIntervalSec: 90
   })
 
   const monotonic = normalizeGlobalSettings({
@@ -5394,4 +5433,946 @@ test('v0.6.1 OmtcHostWindow 5th Settings button, vm sandbox dynamic gauges & set
   assert.equal(activeIntervals, 0)
   api.setWindowVisible(true)
   assert.equal(activeIntervals, 1)
+})
+
+test('v0.7.0 GlobalSettings memory fields defaults/bounds clamping and memoryGovernance storage reload', async () => {
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryAutoT0Enabled, true)
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryAutoT1Enabled, true)
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryAutoT1ThresholdPct, 85)
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryScanIntervalSec, 90)
+
+  const low = normalizeGlobalSettings({
+    memoryAutoT0Enabled: false,
+    memoryAutoT1Enabled: false,
+    memoryAutoT1ThresholdPct: 12,
+    memoryScanIntervalSec: 10
+  })
+  assert.equal(low.memoryAutoT0Enabled, false)
+  assert.equal(low.memoryAutoT1Enabled, false)
+  assert.equal(low.memoryAutoT1ThresholdPct, 65)
+  assert.equal(low.memoryScanIntervalSec, 45)
+
+  const high = normalizeGlobalSettings({
+    memoryAutoT1ThresholdPct: 140,
+    memoryScanIntervalSec: 999
+  })
+  assert.equal(high.memoryAutoT1ThresholdPct, 96)
+  assert.equal(high.memoryScanIntervalSec, 300)
+
+  const normalizedStorage = normalizeMemoryGovernanceStorage({
+    pinnedIds: ['agent:a', 'agent:a', '', 123, 'terminal:b'],
+    totalFreedBytes: -50,
+    history: [
+      ...Array.from({ length: 45 }, (_, idx) => ({
+        id: `h-${idx}`,
+        at: 1000 + idx,
+        trigger: 'auto_t0',
+        targetId: `tab:p-${idx}`,
+        title: `preview ${idx}`,
+        tier: 'T0',
+        freedBytes: 1024,
+        ok: true,
+        detail: 'ok'
+      })),
+      { id: 'bad', targetId: 'x', title: 'bad', tier: 'T2', trigger: 'auto_t0' }
+    ],
+    t1CooldownBySession: { 'agent:ok': 999999, 'agent:bad': -1 }
+  })
+  assert.deepEqual(normalizedStorage.pinnedIds, ['agent:a', 'terminal:b'])
+  assert.equal(normalizedStorage.totalFreedBytes, 0)
+  assert.equal(normalizedStorage.history.length, 40)
+  assert.equal(normalizedStorage.history[0].id, 'h-5')
+  assert.deepEqual(normalizedStorage.t1CooldownBySession, { 'agent:ok': 999999 })
+
+  const sampleSnapshot: MemoryCollectorSnapshot = {
+    diagnostics: { totalMemory: 4_000_000_000, app: { memory: 2_500_000_000 }, agentProcesses: { memory: 1_500_000_000 } },
+    terminals: { terminals: [{ handle: 'dead-1', title: 'dead-shell', verdict: 'exited', state: 'exited', tabId: 'tab-1', memoryBytes: 50_000_000 }] },
+    tabs: { tabs: [
+      { browserPageId: 'p-old', title: 'Old Preview', url: 'file:///C:/Users/u/chat-scratch/a.html', worktreeId: 'wt-1', generation: 1, active: false, memoryBytes: 120_000_000 },
+      { browserPageId: 'p-new', title: 'New Preview', url: 'file:///C:/Users/u/chat-scratch/b.html', worktreeId: 'wt-1', generation: 2, active: false, memoryBytes: 120_000_000 }
+    ] }
+  }
+  const sharedStorage: Record<string, JsonValue> = {}
+  const memoryAdapter: MemoryCollectorAdapter = {
+    async collect() { return sampleSnapshot },
+    async execute(item) { return { ok: true, freedBytes: item.memoryBytes, detail: `mock reclaimed ${item.id}` } },
+    hostMemory: () => ({ totalBytes: 32_000_000_000, usedBytes: 24_000_000_000, usagePct: 75 })
+  }
+
+  const first = await createFixture({ memoryAdapter })
+  try {
+    const patched = await first.worker.request('settings.patch', {
+      patch: {
+        memoryAutoT0Enabled: false,
+        memoryAutoT1Enabled: true,
+        memoryAutoT1ThresholdPct: 80,
+        memoryScanIntervalSec: 120
+      }
+    })
+    assert.equal(patched.globalSettings.memoryAutoT0Enabled, false)
+    assert.equal(patched.globalSettings.memoryAutoT1ThresholdPct, 80)
+    assert.equal(patched.globalSettings.memoryScanIntervalSec, 120)
+
+    await first.worker.request('memory.refresh', { force: true })
+    const pinned = await first.worker.request('memory.setPin', { id: 'terminal:dead-1', pinned: true })
+    assert.deepEqual(pinned.pinnedIds, ['terminal:dead-1'])
+    const reclaimed = await first.worker.request('memory.reclaimOne', { id: 'tab:p-old' })
+    assert.equal(reclaimed.ok, true)
+    assert.equal(reclaimed.freedBytes, 120_000_000)
+
+    await delay(30)
+    const persistedRaw = structuredClone(first.host.data().storage) as Record<string, JsonValue>
+    sharedStorage.globalSettings = persistedRaw.globalSettings
+    sharedStorage.memoryGovernance = persistedRaw.memoryGovernance
+    assert.ok(sharedStorage.memoryGovernance && typeof sharedStorage.memoryGovernance === 'object')
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const second = await createFixture({ storage: sharedStorage, memoryAdapter })
+  try {
+    const reloadedSettings = await second.worker.request('settings.get')
+    assert.equal(reloadedSettings.globalSettings.memoryAutoT0Enabled, false)
+    assert.equal(reloadedSettings.globalSettings.memoryAutoT1ThresholdPct, 80)
+    assert.equal(reloadedSettings.globalSettings.memoryScanIntervalSec, 120)
+
+    const reloadedMem = await second.worker.request('memory.getState', undefined)
+    assert.deepEqual(reloadedMem.pinnedIds, ['terminal:dead-1'])
+    assert.equal(reloadedMem.summary.totalFreedBytes, 120_000_000)
+    assert.equal(reloadedMem.history.length, 1)
+    assert.equal(reloadedMem.history[0].targetId, 'tab:p-old')
+  } finally {
+    await second.worker.deactivate()
+  }
+})
+
+test('v0.7.0 normalizeCodexSessionRecords, attributeAgentProcessTree (agy/claude/codex fail-closed) and safeProcessTreePids', () => {
+  const normalized = normalizeCodexSessionRecords([
+    {
+      session_id: 'codex-live-1',
+      record_json: JSON.stringify({
+        provider: 'codex',
+        lastRunPlacement: { agent: { pid: 4001, processStartTimeMs: 1_700_000_000_000 } }
+      })
+    },
+    {
+      session_id: 'codex-released',
+      record_json: JSON.stringify({
+        provider: 'codex',
+        lease: { claimStatus: 'released', ownerProcess: { pid: 4002, processStartTimeMs: 1_700_000_000_000 } }
+      })
+    },
+    {
+      session_id: 'claude-ignored',
+      record_json: JSON.stringify({ provider: 'claude', lastRunPlacement: { agent: { pid: 4003, processStartTimeMs: 1_700_000_000_000 } } })
+    },
+    { session_id: 'broken-json', record_json: '{bad json' }
+  ])
+  assert.equal(normalized.length, 2)
+  assert.equal(normalized[0].sessionId, 'codex-live-1')
+  assert.equal(normalized[0].pid, 4001)
+  assert.equal(normalized[0].rootExited, false)
+  assert.equal(normalized[1].sessionId, 'codex-released')
+  assert.equal(normalized[1].rootExited, true)
+
+  const agySid = 'agy-session-alpha'
+  const agyHash = createHash('sha256').update(agySid).digest('hex').slice(0, 32)
+  const claudeSid = 'claude-session-beta'
+  const claudeHash = createHash('sha256').update(claudeSid).digest('hex').slice(0, 32)
+
+  const processes: ProcessSnapshotRow[] = [
+    { processId: 100, parentProcessId: 4, name: 'orca.exe', commandLine: 'orca.exe', creationTimeMs: 1_699_999_000_000 },
+    { processId: 200, parentProcessId: 100, name: 'node.exe', commandLine: 'worker.js', creationTimeMs: 1_699_999_500_000 },
+    { processId: 3001, parentProcessId: 100, name: 'agy.exe', commandLine: `C:\\Users\\u\\AppData\\Roaming\\orca\\agy-sessions/${agyHash}\\run`, creationTimeMs: 1_700_000_000_000 },
+    { processId: 3002, parentProcessId: 3001, name: 'node.exe', commandLine: 'mcp-helper.js', creationTimeMs: 1_700_000_001_000 },
+    { processId: 3101, parentProcessId: 100, name: 'claude.exe', commandLine: `C:\\Users\\u\\AppData\\Roaming\\orca\\chat-scratch\\${claudeHash}\\session`, creationTimeMs: 1_700_000_000_000 },
+    { processId: 3102, parentProcessId: 3101, name: 'claude.exe', commandLine: `claude.exe rg chat-scratch\\${claudeHash}`, creationTimeMs: 1_700_000_002_000 },
+    { processId: 4001, parentProcessId: 100, name: 'codex.exe', commandLine: 'codex.exe app-server', creationTimeMs: 1_700_000_000_500 },
+    { processId: 4005, parentProcessId: 4001, name: 'pwsh.exe', commandLine: 'pwsh -NoProfile', creationTimeMs: 1_700_000_001_000 },
+    { processId: 4010, parentProcessId: 100, name: 'node.exe', commandLine: 'reused-pid-not-codex', creationTimeMs: 1_700_000_000_000 },
+    { processId: 4020, parentProcessId: 100, name: 'codex.exe', commandLine: 'codex.exe drift', creationTimeMs: 1_700_000_010_000 }
+  ]
+
+  const agyAttr = attributeAgentProcessTree(processes, agySid, 'antigravity')
+  assert.equal(agyAttr.canHibernatePid, true)
+  assert.equal(agyAttr.attributionAmbiguous, false)
+  assert.equal(agyAttr.rootPid, 3001)
+  assert.deepEqual(agyAttr.descendantPids, [3002])
+
+  // claude.exe child `rg` shares hash in cmdline but has parent claude.exe -> must NOT be counted as second root
+  const claudeAttr = attributeAgentProcessTree(processes, claudeSid, 'claude')
+  assert.equal(claudeAttr.canHibernatePid, true)
+  assert.equal(claudeAttr.attributionAmbiguous, false)
+  assert.equal(claudeAttr.rootPid, 3101)
+  assert.deepEqual(claudeAttr.descendantPids, [3102])
+
+  // Codex 4-way fail-closed checks
+  const codexOk = attributeAgentProcessTree(processes, 'codex-live-1', 'codex', undefined, [
+    { sessionId: 'codex-live-1', provider: 'codex', pid: 4001, processStartTimeMs: 1_700_000_000_000, rootExited: false }
+  ])
+  assert.equal(codexOk.canHibernatePid, true)
+  assert.equal(codexOk.rootPid, 4001)
+  assert.deepEqual(codexOk.descendantPids, [4005])
+
+  const codexExited = attributeAgentProcessTree(processes, 'codex-exited', 'codex', undefined, [
+    { sessionId: 'codex-exited', provider: 'codex', pid: 4001, processStartTimeMs: 1_700_000_000_000, rootExited: true }
+  ])
+  assert.equal(codexExited.canHibernatePid, false)
+  assert.equal(codexExited.attributionAmbiguous, true)
+
+  const codexPidCollision = attributeAgentProcessTree(processes, 'codex-a', 'codex', undefined, [
+    { sessionId: 'codex-a', provider: 'codex', pid: 4001, processStartTimeMs: 1_700_000_000_000, rootExited: false },
+    { sessionId: 'codex-b', provider: 'codex', pid: 4001, processStartTimeMs: 1_700_000_000_000, rootExited: false }
+  ])
+  assert.equal(codexPidCollision.canHibernatePid, false)
+  assert.equal(codexPidCollision.attributionAmbiguous, true)
+
+  const codexTimeDrift = attributeAgentProcessTree(processes, 'codex-drift', 'codex', undefined, [
+    { sessionId: 'codex-drift', provider: 'codex', pid: 4020, processStartTimeMs: 1_700_000_000_000, rootExited: false }
+  ])
+  assert.equal(codexTimeDrift.canHibernatePid, false)
+  assert.equal(codexTimeDrift.attributionAmbiguous, true)
+
+  const codexWrongName = attributeAgentProcessTree(processes, 'codex-wrong-name', 'codex', undefined, [
+    { sessionId: 'codex-wrong-name', provider: 'codex', pid: 4010, processStartTimeMs: 1_700_000_000_000, rootExited: false }
+  ])
+  assert.equal(codexWrongName.canHibernatePid, false)
+  assert.equal(codexWrongName.attributionAmbiguous, true)
+
+  // safeProcessTreePids checks
+  assert.equal(HARD_PROCESS_BLACKLIST.has('orca.exe'), true)
+  const treeWithChild: ProcessSnapshotRow[] = [
+    ...processes,
+    { processId: 3003, parentProcessId: 3002, name: 'python.exe', commandLine: 'script.py', creationTimeMs: 1_700_000_002_000 },
+    { processId: 5001, parentProcessId: 100, name: 'agy.exe', commandLine: 'bad-child', creationTimeMs: 1_700_000_000_000 },
+    { processId: 5002, parentProcessId: 5001, name: 'orca-sidecar.exe', commandLine: 'sidecar', creationTimeMs: 1_700_000_001_000 }
+  ]
+
+  const bottomUp = safeProcessTreePids(treeWithChild, 3001, 200)
+  assert.equal(bottomUp.ok, true)
+  assert.deepEqual(bottomUp.pids, [3003, 3002, 3001])
+
+  // Ancestor chain self-protection
+  const selfBlocked = safeProcessTreePids(treeWithChild, 100, 200)
+  assert.equal(selfBlocked.ok, false)
+
+  // Blacklist protection in descendant
+  const blacklistBlocked = safeProcessTreePids(treeWithChild, 5001, 200)
+  assert.equal(blacklistBlocked.ok, false)
+
+  // Listening port one-vote veto across entire tree
+  const portBlocked = safeProcessTreePids(treeWithChild, 3001, 200, new Set([3003]))
+  assert.equal(portBlocked.ok, false)
+})
+
+test('v0.7.0 five memory shields one-vote veto and attributionAmbiguous lock', async () => {
+  const mkHash = (sid: string) => createHash('sha256').update(sid).digest('hex').slice(0, 32)
+  const makeAgyProc = (pid: number, sid: string, mem = 400_000_000): ProcessSnapshotRow => ({
+    processId: pid,
+    parentProcessId: 100,
+    name: 'agy.exe',
+    commandLine: `agy.exe --dir agy-sessions/${mkHash(sid)}`,
+    creationTimeMs: 1_700_000_000_000,
+    memoryBytes: mem
+  })
+
+  const snapshot: MemoryCollectorSnapshot = {
+    diagnostics: {
+      totalMemory: 6_000_000_000,
+      app: { memory: 2_000_000_000 },
+      agentProcesses: { memory: 4_000_000_000 },
+      worktrees: [
+        { worktreeId: 'folder:bot-1', repoName: 'Bots', chats: [{ agentSessionId: 's-home', name: 'Home', agent: 'antigravity', memory: 500_000_000, cpu: 0 }] }
+      ]
+    },
+    agents: {
+      agents: [
+        { orcaSessionId: 's-working', title: 'Active Work', agent: 'antigravity', state: 'working', worktreeId: 'wt-1', memoryBytes: 500_000_000, cpuPct: 0.1 },
+        { orcaSessionId: 's-item', title: 'Bot Item Linked', agent: 'antigravity', state: 'done', worktreeId: 'wt-2', memoryBytes: 420_000_000, cpuPct: 0 },
+        { orcaSessionId: 's-cron', title: 'Cron Bound', agent: 'antigravity', state: 'done', worktreeId: 'wt-cron', memoryBytes: 410_000_000, cpuPct: 0 },
+        { orcaSessionId: 's-port', title: 'Vite Dev Port', agent: 'antigravity', state: 'done', worktreeId: 'wt-port', memoryBytes: 430_000_000, cpuPct: 0 },
+        { orcaSessionId: 's-dirty', title: 'Dirty Worktree Chat', agent: 'antigravity', state: 'done', worktreeId: 'wt-dirty', memoryBytes: 440_000_000, cpuPct: 0 },
+        { orcaSessionId: 's-focus', title: 'Active Focus Chat', agent: 'antigravity', state: 'done', worktreeId: 'wt-focus', memoryBytes: 450_000_000, cpuPct: 0 },
+        { orcaSessionId: 's-ambig', title: 'Codex Ambiguous', agent: 'codex', state: 'done', worktreeId: 'wt-ambig', memoryBytes: 460_000_000, cpuPct: 0 },
+        { orcaSessionId: 's-free-loopback', title: 'Safe With Internal Loopback', agent: 'antigravity', state: 'done', worktreeId: 'wt-clean', memoryBytes: 470_000_000, cpuPct: 0 }
+      ]
+    },
+    botItems: [{ uid: 'item-1', chat_id: 's-item', status: 'in_progress', title: 'Open task' }],
+    automations: [{ id: 'auto-1', enabled: true, workspaceId: 'wt-cron', bot: { chat: { sessionId: 's-cron' } } }],
+    ports: {
+      ports: [
+        { pid: 7004, kind: 'workspace', port: 5175, bindHost: '127.0.0.1', processName: 'node.exe', owner: { worktreeId: 'wt-port' } },
+        // Internal ephemeral ACP loopback port on agent binary must NOT falsely shield clean session
+        { pid: 7008, kind: 'external', port: 54321, bindHost: '127.0.0.1', processName: 'agy.exe' }
+      ]
+    },
+    cleanup: {
+      rows: [{ worktreeId: 'wt-dirty', path: 'F:/wt/dirty', displayName: 'dirty-wt', evaluation: { cause: 'uncommitted-changes' }, ignoredFiles: { count: 2 } }]
+    },
+    tabs: {
+      tabs: [
+        { browserPageId: 'p-anno', title: 'Annotated Preview', url: 'file:///C:/Users/u/chat-scratch/old.html', worktreeId: 'wt-anno', generation: 1, active: false, memoryBytes: 90_000_000 },
+        { browserPageId: 'p-latest', title: 'Latest Preview', url: 'file:///C:/Users/u/chat-scratch/new.html', worktreeId: 'wt-anno', generation: 2, active: false, memoryBytes: 90_000_000 }
+      ]
+    },
+    annotations: { 'p-anno': [{ id: 'a1', text: 'do not close' }] },
+    processes: [
+      { processId: 100, parentProcessId: 4, name: 'orca.exe', commandLine: 'orca.exe', creationTimeMs: 1_699_999_000_000 },
+      makeAgyProc(7001, 's-working'),
+      makeAgyProc(7002, 's-item'),
+      makeAgyProc(7003, 's-cron'),
+      makeAgyProc(7004, 's-port'),
+      makeAgyProc(7005, 's-dirty'),
+      makeAgyProc(7006, 's-focus'),
+      makeAgyProc(7007, 's-home'),
+      makeAgyProc(7008, 's-free-loopback')
+    ],
+    activeWorktreeId: 'wt-focus'
+  }
+
+  const killedPids: number[] = []
+  const manager = createMemoryManager({
+    processId: 9999,
+    collector: {
+      async collect() { return snapshot },
+      async processSnapshot() { return snapshot.processes! },
+      hostMemory: () => ({ totalBytes: 32_000_000_000, usedBytes: 20_000_000_000, usagePct: 62.5 })
+    },
+    execution: {
+      async killPid(pid) { killedPids.push(pid); return { ok: true, detail: 'mock killed' } }
+    }
+  })
+
+  const state = await manager.refresh({ force: true })
+  const byId = new Map(state.items.map(item => [item.id, item]))
+
+  assert.equal(byId.get('agent:s-working')?.shields.some(s => s.kind === 'active_work'), true)
+  assert.equal(byId.get('agent:s-working')?.canReclaim, false)
+
+  assert.equal(byId.get('agent:s-item')?.shields.some(s => s.kind === 'active_work'), true)
+  assert.equal(byId.get('agent:s-item')?.canReclaim, false)
+
+  assert.equal(byId.get('agent:s-cron')?.shields.some(s => s.kind === 'scheduled_wakeup'), true)
+  assert.equal(byId.get('agent:s-cron')?.canReclaim, false)
+
+  assert.equal(byId.get('agent:s-port')?.shields.some(s => s.kind === 'active_port_or_cpu'), true)
+  assert.equal(byId.get('agent:s-port')?.canReclaim, false)
+
+  assert.equal(byId.get('agent:s-dirty')?.shields.some(s => s.kind === 'unsaved_assets'), true)
+  assert.equal(byId.get('agent:s-dirty')?.canReclaim, false)
+  assert.equal(byId.get('tab:p-anno')?.shields.some(s => s.kind === 'unsaved_assets'), true)
+  assert.equal(byId.get('tab:p-anno')?.canReclaim, false)
+
+  assert.equal(byId.get('agent:s-home')?.shields.some(s => s.kind === 'core_focus_or_pinned'), true)
+  assert.equal(byId.get('agent:s-focus')?.shields.some(s => s.kind === 'core_focus_or_pinned'), true)
+
+  assert.equal(byId.get('agent:s-ambig')?.attributionAmbiguous, true)
+  assert.equal(byId.get('agent:s-ambig')?.canReclaim, false)
+  assert.equal(byId.get('agent:s-ambig')?.canHibernatePid, false)
+
+  // Clean session with only ephemeral agent loopback port remains reclaimable T1
+  assert.equal(byId.get('agent:s-free-loopback')?.tier, 'T1')
+  assert.equal(byId.get('agent:s-free-loopback')?.canReclaim, true)
+
+  // Attempt reclaimOne on shielded & ambiguous items -> all rejected, zero kills
+  for (const blockedId of ['agent:s-working', 'agent:s-item', 'agent:s-cron', 'agent:s-port', 'agent:s-dirty', 'agent:s-home', 'agent:s-focus', 'agent:s-ambig', 'tab:p-anno', 'holdout:wt-dirty']) {
+    const res = await manager.reclaimOne(blockedId)
+    assert.equal(res.ok, false, `Expected ${blockedId} to be blocked`)
+    assert.equal(res.reclaimedCount, 0)
+  }
+  assert.deepEqual(killedPids, [])
+  manager.dispose()
+})
+
+test('v0.7.0 T0 four-kind cleanup, T1 manual & pressure hysteresis/cooldown, setPin restore, and T2 holdout read-only jump/diff', async () => {
+  let clock = 1_700_000_000_000
+  let hostPct = 87
+  const mkHash = (sid: string) => createHash('sha256').update(sid).digest('hex').slice(0, 32)
+  const cliCalls: string[][] = []
+  const killedPids: number[] = []
+  const openedWorkspaces: string[] = []
+  const openedDiffs: string[] = []
+
+  const processes: ProcessSnapshotRow[] = [
+    { processId: 100, parentProcessId: 4, name: 'orca.exe', commandLine: 'orca.exe', creationTimeMs: 1_699_999_000_000 },
+    { processId: 8001, parentProcessId: 100, name: 'claude.exe', commandLine: `claude.exe chat-scratch/${mkHash('la-ended')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 220_000_000 },
+    { processId: 8002, parentProcessId: 8001, name: 'node.exe', commandLine: 'la-child.js', creationTimeMs: 1_700_000_000_500, memoryBytes: 30_000_000 },
+    { processId: 8101, parentProcessId: 100, name: 'agy.exe', commandLine: `agy.exe agy-sessions/${mkHash('t1-big')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 900_000_000 },
+    { processId: 8102, parentProcessId: 8101, name: 'node.exe', commandLine: 't1-big-child.js', creationTimeMs: 1_700_000_000_500, memoryBytes: 100_000_000 },
+    { processId: 8201, parentProcessId: 100, name: 'agy.exe', commandLine: `agy.exe agy-sessions/${mkHash('t1-small')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 300_000_000 },
+    { processId: 8301, parentProcessId: 100, name: 'agy.exe', commandLine: `agy.exe agy-sessions/${mkHash('t1-pin')}`, creationTimeMs: 1_700_000_000_000, memoryBytes: 500_000_000 }
+  ]
+
+  const snapshot: MemoryCollectorSnapshot = {
+    terminals: {
+      terminals: [
+        { handle: 'term-solo', title: 'dead solo', verdict: 'exited', state: 'exited', tabId: 'tab-solo', memoryBytes: 20_000_000 },
+        { handle: 'term-dead-sib', title: 'dead sibling', verdict: 'exited', state: 'exited', tabId: 'tab-shared', memoryBytes: 20_000_000 },
+        { handle: 'term-live-sib', title: 'live sibling', verdict: 'running', state: 'idle', tabId: 'tab-shared', memoryBytes: 20_000_000 }
+      ]
+    },
+    tabs: {
+      tabs: [
+        { browserPageId: 'p-old', title: 'Old HTML', url: 'file:///C:/Users/u/chat-scratch/old.html', worktreeId: 'wt-p', generation: 1, active: false, memoryBytes: 100_000_000 },
+        { browserPageId: 'p-active', title: 'Active HTML', url: 'file:///C:/Users/u/chat-scratch/act.html', worktreeId: 'wt-p', generation: 1, active: true, memoryBytes: 100_000_000 },
+        { browserPageId: 'p-anno', title: 'Annotated HTML', url: 'file:///C:/Users/u/chat-scratch/ann.html', worktreeId: 'wt-p', generation: 1, active: false, memoryBytes: 100_000_000 },
+        { browserPageId: 'p-latest', title: 'Latest HTML', url: 'file:///C:/Users/u/chat-scratch/latest.html', worktreeId: 'wt-p', generation: 3, active: false, memoryBytes: 100_000_000 }
+      ]
+    },
+    annotations: { 'p-old': [], 'p-anno': [{ id: 'note-1' }] },
+    workers: {
+      workers: [{ dispatchId: 'ctx_settled_1', title: 'Done Worker', host: 'local', liveness: 'settled', terminalState: 'reclaimable', agent: 'codex', memoryBytes: 180_000_000 }]
+    },
+    lookAround: {
+      bots: { botA: { runs: [{ sessionId: 'la-ended', endedAt: clock - 60_000 }] } }
+    },
+    agents: {
+      agents: [
+        { orcaSessionId: 'la-ended', title: 'Patrol Run', agent: 'claude', state: 'done', worktreeId: 'wt-la', memoryBytes: 250_000_000 },
+        { orcaSessionId: 't1-big', title: 'Big Branch', agent: 'antigravity', state: 'done', worktreeId: 'wt-b1', memoryBytes: 1_000_000_000 },
+        { orcaSessionId: 't1-small', title: 'Small Branch', agent: 'antigravity', state: 'done', worktreeId: 'wt-b2', memoryBytes: 300_000_000 },
+        { orcaSessionId: 't1-pin', title: 'Pinnable Branch', agent: 'antigravity', state: 'done', worktreeId: 'wt-b3', memoryBytes: 500_000_000 }
+      ]
+    },
+    cleanup: {
+      rows: [{ worktreeId: 'wt-holdout-1', path: 'F:/wt/holdout-1', displayName: 'dirty-feature', evaluation: { cause: 'uncommitted-changes' }, ignoredFiles: { count: 3 } }]
+    },
+    processes
+  }
+
+  const manager = createMemoryManager({
+    now: () => clock,
+    processId: 9999,
+    settings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, memoryAutoT1ThresholdPct: 85 }),
+    collector: {
+      async collect() { return snapshot },
+      async processSnapshot() { return processes },
+      async runJson(args) {
+        cliCalls.push(args)
+        return { ok: true }
+      },
+      hostMemory: () => ({ totalBytes: 32_000_000_000, usedBytes: Math.round(32_000_000_000 * (hostPct / 100)), usagePct: hostPct })
+    },
+    execution: {
+      async killPid(pid) {
+        killedPids.push(pid)
+        if (pid === 8101) hostPct = 81 // drop below 85 - 3 = 82% hysteresis threshold
+        return { ok: true, detail: `mock killed ${pid}` }
+      }
+    },
+    openWorkspace: async (wsId) => { openedWorkspaces.push(wsId); return { opened: true } },
+    openChangedDiff: async (wtPath) => { openedDiffs.push(wtPath); return { ok: true, detail: 'diff opened' } }
+  })
+
+  await manager.refresh({ force: true })
+
+  // Pin & Unpin restore
+  const pinnedState = manager.setPin('agent:t1-pin', true)
+  const pinnedItem = pinnedState.items.find(i => i.id === 'agent:t1-pin')
+  assert.equal(pinnedItem?.tier, 'PROTECTED')
+  assert.equal(pinnedItem?.pinned, true)
+  assert.equal(pinnedItem?.canReclaim, false)
+
+  const unpinnedState = manager.setPin('agent:t1-pin', false)
+  const unpinnedItem = unpinnedState.items.find(i => i.id === 'agent:t1-pin')
+  assert.equal(unpinnedItem?.tier, 'T1')
+  assert.equal(unpinnedItem?.pinned, false)
+  assert.equal(unpinnedItem?.canReclaim, true)
+
+  // Re-pin t1-pin so pressure test focuses on t1-big vs t1-small
+  manager.setPin('agent:t1-pin', true)
+
+  // T0 auto cleanup: 2 dead terminals (with/without --tab), 1 old tab, 1 settled worker, 1 look_around
+  const t0Res = await manager.reclaimSmart({ includeT1: false, trigger: 'auto_t0' })
+  assert.equal(t0Res.ok, true)
+  assert.equal(t0Res.reclaimedCount, 5)
+  assert.ok(cliCalls.some(args => args.includes('term-solo') && args.includes('--tab')))
+  assert.ok(cliCalls.some(args => args.includes('term-dead-sib') && !args.includes('--tab')))
+  assert.ok(cliCalls.some(args => args[0] === 'tab' && args[1] === 'close' && args.includes('p-old')))
+  assert.equal(cliCalls.some(args => args.includes('p-latest') || args.includes('p-active') || args.includes('p-anno')), false)
+  assert.ok(cliCalls.some(args => args[0] === 'orchestration' && args[1] === 'worker-release' && args.includes('ctx_settled_1')))
+  assert.deepEqual(killedPids.slice(0, 2), [8002, 8001]) // bottom-up for look_around
+
+  // T1 pressure hysteresis: starts at 87% >= 85%, kills largest (t1-big: 8102 -> 8101), drops to 81% < 82% -> stops before t1-small!
+  const t1Pressure = await manager.reclaimSmart({ includeT1: true, trigger: 'auto_t1_pressure' })
+  assert.equal(t1Pressure.reclaimedCount, 1)
+  assert.equal(t1Pressure.entries[0].targetId, 'agent:t1-big')
+  assert.deepEqual(killedPids.slice(2), [8102, 8101])
+  assert.ok(t1Pressure.state.items.some(i => i.id === 'agent:t1-small'))
+
+  // 10-minute T1 cooldown prevents immediate re-reclaim after refresh
+  await manager.refresh({ force: true })
+  const blockedCooldown = await manager.reclaimOne('agent:t1-big')
+  assert.equal(blockedCooldown.ok, false)
+  assert.equal(blockedCooldown.reclaimedCount, 0)
+
+  // Advancing clock past 10 minutes allows manual reclaim again
+  clock += 10 * 60_000 + 1000
+  const afterCooldown = await manager.reclaimOne('agent:t1-big')
+  assert.equal(afterCooldown.ok, true)
+
+  // T2 holdout: only openWorkspace / openChangedDiff, zero delete API
+  const wsRes = await manager.openHoldout('holdout:wt-holdout-1', 'workspace')
+  assert.equal(wsRes.ok, true)
+  assert.deepEqual(openedWorkspaces, ['wt-holdout-1'])
+  const diffRes = await manager.openHoldout('holdout:wt-holdout-1', 'diff')
+  assert.equal(diffRes.ok, true)
+  assert.deepEqual(openedDiffs, ['F:/wt/holdout-1'])
+  assert.equal('deleteWorktree' in manager, false)
+  assert.equal('removeWorktree' in manager, false)
+  manager.dispose()
+})
+
+test('v0.7.0 RPC registration, non-blocking dispatch.get/state memorySummary, and FROZEN_SSE_EVENTS memory.changed freeze/replay', async () => {
+  let collectCalls = 0
+  const memoryAdapter: MemoryCollectorAdapter = {
+    async collect() {
+      collectCalls++
+      return {
+        diagnostics: { totalMemory: 3_000_000_000, app: { memory: 2_000_000_000 }, agentProcesses: { memory: 1_000_000_000 } },
+        terminals: { terminals: [{ handle: 'dead-z', title: 'dead-z', verdict: 'exited', state: 'exited', tabId: 'tab-z', memoryBytes: 32_000_000 }] }
+      }
+    },
+    hostMemory: () => ({ totalBytes: 32_000_000_000, usedBytes: 25_600_000_000, usagePct: 80 })
+  }
+
+  const fake = fakeFloatingController()
+  const { worker, runtime, bridge } = await createFixture({ floating: fake.controller, memoryAdapter })
+  let stream: Awaited<ReturnType<typeof readEventStream>> | undefined
+  try {
+    // dispatch.get returns memorySummary synchronously without triggering heavy collect()
+    const page = await worker.request('dispatch.get', {})
+    assert.ok(page.memorySummary)
+    assert.equal(page.memorySummary.hostUsagePct, 80)
+    assert.equal(collectCalls, 0)
+
+    await worker.command('dispatch.toggleFloating')
+    await worker.request('window.getState')
+    const cookie = await floatingCookie(runtime.floatingHttp)
+    stream = await readEventStream(runtime.floatingHttp, cookie)
+    assert.equal(await stream.next(), 'event: ready\ndata: {}')
+    assert.match(await stream.next(), /^event: window\.state\.changed/)
+
+    // Hide window -> memory.changed must be frozen while hidden
+    await worker.request('window.minimize')
+    for (let i = 0; i < 6; i++) {
+      const evt = await stream.next()
+      if (evt.includes('"event":"visibility"') && evt.includes('"visible":false')) break
+    }
+
+    bridge.events.emit('memory.changed', {
+      summary: page.memorySummary,
+      items: [],
+      history: [],
+      pinnedIds: [],
+      revision: 99
+    } as MemoryGovernanceState)
+    // Emit an unfrozen sentinel to prove memory.changed was dropped/frozen
+    bridge.events.emit('ui', { type: 'ui', event: 'settings-toggle', open: false })
+    const nextWhileHidden = await stream.next()
+    assert.match(nextWhileHidden, /^event: ui\ndata: \{"type":"ui","event":"settings-toggle","open":false\}$/)
+
+    // Show window -> must replay state (with memorySummary) and memory.changed
+    await worker.command('dispatch.toggleFloating')
+    const resumeEvents: string[] = []
+    for (let i = 0; i < 14; i++) {
+      const evt = await stream.next()
+      resumeEvents.push(evt)
+      const hasState = resumeEvents.some(e => e.startsWith('event: state\n') && e.includes('"memorySummary"'))
+      const hasMemChanged = resumeEvents.some(e => e.startsWith('event: memory.changed\n'))
+      if (hasState && hasMemChanged) break
+    }
+    assert.ok(resumeEvents.some(e => e.startsWith('event: state\n') && e.includes('"memorySummary"')))
+    assert.ok(resumeEvents.some(e => e.startsWith('event: memory.changed\n')))
+  } finally {
+    await stream?.reader.cancel().catch(() => {})
+    await worker.deactivate()
+  }
+})
+
+test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memory mutual exclusion, 4 filters, RPCs, zero delete button, 100 panel.html IDs, 4 data-tab, and zero Emoji', async () => {
+  // 1. Static DOM invariants & zero Emoji across all target files
+  const panelHtml = readFileSync('src/panel.html', 'utf8')
+  const panelJs = readFileSync('src/panel-ui.js', 'utf8')
+  const staticIds = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
+  assert.equal(staticIds.length, 100)
+  const staticTabs = [...panelHtml.matchAll(/\bdata-tab="([^"]+)"/g)].map(match => match[1])
+  assert.deepEqual(staticTabs, ['anatomy', 'guard', 'routing', 'orchestration'])
+  assert.equal(panelJs.includes('window.' + 'state.changed'), false)
+
+  const extendedEmoji = /\p{Extended_Pictographic}/u
+  for (const rel of [
+    'src/protocol.ts',
+    'src/memory-manager.ts',
+    'src/kernel.ts',
+    'src/worker.ts',
+    'src/floating-window.ts',
+    'src/panel.html',
+    'src/panel-ui.js',
+    'src/panel.css',
+    'test/guard-ui-server.mjs',
+    'docs/README.md'
+  ]) {
+    const content = readFileSync(rel, 'utf8')
+    assert.equal(extendedEmoji.test(content), false, `Found Extended_Pictographic Emoji in ${rel}`)
+  }
+
+  // 2. Node vm sandbox with tree-aware DOM stub
+  type StubEl = {
+    tagName: string
+    id: string
+    type: string
+    value: string
+    checked: boolean
+    disabled: boolean
+    innerHTML: string
+    textContent: string
+    className: string
+    scrollTop: number
+    dataset: Record<string, string>
+    parentNode: StubEl | null
+    children: StubEl[]
+    classList: {
+      add: (...names: string[]) => void
+      remove: (...names: string[]) => void
+      toggle: (name: string, force?: boolean) => void
+      contains: (name: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    getAttribute: (k: string) => string | null
+    addEventListener: (k: string, fn: (event: unknown) => void) => void
+    dispatch: (k: string, event: unknown) => void
+    appendChild: (child: StubEl) => StubEl
+    insertBefore: (child: StubEl, ref: StubEl | null) => StubEl
+    querySelector: (sel: string) => StubEl | null
+    querySelectorAll: (sel: string) => StubEl[]
+    closest: (sel: string) => StubEl | null
+  }
+
+  const allElements: StubEl[] = []
+  const matchesSel = (el: StubEl, sel: string): boolean => {
+    if (sel.startsWith('#')) return el.id === sel.slice(1)
+    if (sel.startsWith('.')) return el.classList.contains(sel.slice(1))
+    const attrEq = sel.match(/^\[([a-z0-9-]+)="([^"]+)"\]$/i)
+    if (attrEq) {
+      const camel = attrEq[1].replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      return el.dataset[camel] === attrEq[2] || el.getAttribute(attrEq[1]) === attrEq[2]
+    }
+    const attrOnly = sel.match(/^\[([a-z0-9-]+)\]$/i)
+    if (attrOnly) {
+      const camel = attrOnly[1].replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      return camel in el.dataset || el.getAttribute(attrOnly[1]) !== null
+    }
+    return false
+  }
+
+  const makeEl = (tagName = 'div', id = '', initClasses: string[] = []): StubEl => {
+    const classes = new Set<string>(initClasses)
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, ((event: unknown) => void)[]>()
+    const el: StubEl = {
+      tagName: tagName.toUpperCase(),
+      id,
+      type: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      innerHTML: '',
+      textContent: '',
+      get className() { return [...classes].join(' ') },
+      set className(v: string) {
+        classes.clear()
+        for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c)
+      },
+      scrollTop: 0,
+      dataset: {},
+      parentNode: null,
+      children: [],
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        toggle: (name, force) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name)
+            else classes.add(name)
+          } else if (force) classes.add(name)
+          else classes.delete(name)
+        },
+        contains: (name) => classes.has(name)
+      },
+      setAttribute: (k, v) => { attrs.set(k, v) },
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener: (k, fn) => {
+        const list = listeners.get(k) ?? []
+        list.push(fn)
+        listeners.set(k, list)
+      },
+      dispatch: (k, event) => {
+        for (const fn of listeners.get(k) ?? []) fn(event)
+      },
+      appendChild: (child) => {
+        child.parentNode = el
+        el.children.push(child)
+        return child
+      },
+      insertBefore: (child, ref) => {
+        child.parentNode = el
+        const idx = ref ? el.children.indexOf(ref) : -1
+        if (idx >= 0) el.children.splice(idx, 0, child)
+        else el.children.push(child)
+        return child
+      },
+      querySelector: (sel) => {
+        const visit = (node: StubEl): StubEl | null => {
+          for (const c of node.children) {
+            if (matchesSel(c, sel)) return c
+            const found = visit(c)
+            if (found) return found
+          }
+          return null
+        }
+        return visit(el)
+      },
+      querySelectorAll: (sel) => {
+        const out: StubEl[] = []
+        const visit = (node: StubEl) => {
+          for (const c of node.children) {
+            if (matchesSel(c, sel)) out.push(c)
+            visit(c)
+          }
+        }
+        visit(el)
+        return out
+      },
+      closest: (sel) => {
+        let cur: StubEl | null = el
+        while (cur) {
+          if (matchesSel(cur, sel)) return cur
+          cur = cur.parentNode
+        }
+        return null
+      }
+    }
+    allElements.push(el)
+    return el
+  }
+
+  const rootDoc = makeEl('body')
+  const app = rootDoc.appendChild(makeEl('div', 'app'))
+  const panelNav = app.appendChild(makeEl('div', '', ['panel-nav']))
+  const tabbar = panelNav.appendChild(makeEl('nav', '', ['tabbar']))
+  const navAnatomy = tabbar.appendChild(makeEl('button', 'nav-anatomy', ['tab-btn', 'active']))
+  navAnatomy.dataset.tab = 'anatomy'
+  const navGuard = tabbar.appendChild(makeEl('button', 'nav-guard', ['tab-btn']))
+  navGuard.dataset.tab = 'guard'
+  const navRouting = tabbar.appendChild(makeEl('button', 'nav-routing', ['tab-btn']))
+  navRouting.dataset.tab = 'routing'
+  const navOrch = tabbar.appendChild(makeEl('button', 'nav-orchestration', ['tab-btn']))
+  navOrch.dataset.tab = 'orchestration'
+  const mainScroll = app.appendChild(makeEl('main', '', ['main-scroll']))
+  const tabAnatomy = mainScroll.appendChild(makeEl('section', 'tab-anatomy', ['tab-panel', 'active']))
+  const globalOverview = tabAnatomy.appendChild(makeEl('div', 'global-overview'))
+  mainScroll.appendChild(makeEl('section', 'tab-guard', ['tab-panel']))
+  mainScroll.appendChild(makeEl('section', 'tab-routing', ['tab-panel']))
+  mainScroll.appendChild(makeEl('section', 'tab-orchestration', ['tab-panel']))
+
+  const fallbackNodes = new Map<string, StubEl>()
+  const docQuerySelector = (sel: string): StubEl | null => {
+    const found = rootDoc.querySelector(sel)
+    if (found) return found
+    if (sel.startsWith('[data-')) return null
+    if (!fallbackNodes.has(sel)) fallbackNodes.set(sel, makeEl('div', sel.startsWith('#') ? sel.slice(1) : ''))
+    return fallbackNodes.get(sel)!
+  }
+
+  const sampleMemorySummary: MemorySummary = {
+    hostTotalBytes: 32 * 1024 ** 3,
+    hostUsedBytes: 26 * 1024 ** 3,
+    hostUsagePct: 81.2,
+    orcaTotalBytes: 16.66 * 1024 ** 3,
+    orcaAppBytes: 10.2 * 1024 ** 3,
+    orcaAgentBytes: 6.46 * 1024 ** 3,
+    reclaimableBytes: 3.84 * 1024 ** 3,
+    t0Count: 2,
+    t0Bytes: 0.44 * 1024 ** 3,
+    t1Count: 1,
+    t1Bytes: 3.4 * 1024 ** 3,
+    t2Count: 1,
+    shieldedCount: 2,
+    totalFreedBytes: 1.5 * 1024 ** 3,
+    lastScanAt: Date.now(),
+    scanning: false,
+    autoT1ThresholdPct: 85,
+    pressureActive: false
+  }
+
+  const sampleMemoryState: MemoryGovernanceState = {
+    summary: sampleMemorySummary,
+    items: [
+      {
+        id: 'terminal:dead-1', kind: 'terminal', tier: 'T0', title: 'dead-shell', subtitle: 'F:/wt/a',
+        worktreeId: 'wt-a', worktreePath: 'F:/wt/a', agent: null, memoryBytes: 64 * 1024 ** 2, cpuPct: 0,
+        pinned: false, shields: [], canReclaim: true, canHibernatePid: false, attributionAmbiguous: false,
+        actionLabel: '关闭死终端页签', reason: '终端已退出', updatedAt: Date.now()
+      },
+      {
+        id: 'agent:done-1', kind: 'chat', tier: 'T1', title: 'Finished Branch', subtitle: 'antigravity · done',
+        worktreeId: 'wt-b', worktreePath: 'F:/wt/b', agent: 'antigravity', memoryBytes: 760 * 1024 ** 2, cpuPct: 0,
+        pinned: false, shields: [], canReclaim: true, canHibernatePid: true, attributionAmbiguous: false,
+        actionLabel: '安全休眠', reason: '已完结支线会话', updatedAt: Date.now()
+      },
+      {
+        id: 'agent:ambig-1', kind: 'chat', tier: 'PROTECTED', title: 'Ambiguous Codex', subtitle: 'codex · done',
+        worktreeId: 'wt-c', worktreePath: 'F:/wt/c', agent: 'codex', memoryBytes: 512 * 1024 ** 2, cpuPct: 0,
+        pinned: false, shields: [{ kind: 'active_port_or_cpu', label: '端口或 CPU 活跃', detail: '端口 :5175' }],
+        canReclaim: false, canHibernatePid: false, attributionAmbiguous: true,
+        actionLabel: '归因不明', reason: '归因未通过四项安全条件', updatedAt: Date.now()
+      },
+      {
+        id: 'holdout:wt-dirty', kind: 'worktree_holdout', tier: 'T2', title: 'dirty-branch', subtitle: 'F:/wt/dirty',
+        worktreeId: 'wt-dirty', worktreePath: 'F:/wt/dirty', agent: null, memoryBytes: 0, cpuPct: 0,
+        pinned: false, shields: [{ kind: 'unsaved_assets', label: '未保存资产', detail: '存在未提交改动' }],
+        canReclaim: false, canHibernatePid: false, attributionAmbiguous: false,
+        actionLabel: '查看工作树/差异', reason: '仅支持只读体检', updatedAt: null
+      }
+    ],
+    history: [
+      { id: 'h1', at: Date.now(), trigger: 'auto_t0', targetId: 'tab:old', title: 'old.html', tier: 'T0', freedBytes: 120 * 1024 ** 2, ok: true, detail: 'closed' }
+    ],
+    pinnedIds: [],
+    revision: 1
+  }
+
+  const rpcCalls: { name: string; input: unknown }[] = []
+  const source = panelJs.replace(/void boot\(\)\s*$/, '')
+  const api = runInNewContext(
+    source + '\n;({ state, bindEvents, renderOverview, renderMemoryTab, setActiveTab, setSettingsOpen, queueGlobalSettingsPatch, handleMemorySmartReclaim, handleMemorySetPin, handleMemoryOpenHoldout })',
+    {
+      document: {
+        documentElement: makeEl('html'),
+        activeElement: null,
+        body: rootDoc,
+        visibilityState: 'visible',
+        createElement: (tag: string) => makeEl(tag),
+        getElementById: (id: string) => docQuerySelector('#' + id),
+        querySelector: docQuerySelector,
+        querySelectorAll: (sel: string) => rootDoc.querySelectorAll(sel),
+        addEventListener: () => {}
+      },
+      window: { addEventListener: () => {} },
+      structuredClone,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      orca: {
+        plugin: {
+          async request(name: string, input: unknown) {
+            rpcCalls.push({ name, input: input === undefined ? undefined : JSON.parse(JSON.stringify(input)) })
+            if (name === 'memory.getState') return structuredClone(sampleMemoryState)
+            if (name === 'memory.reclaimSmart') return { ok: true, reclaimedCount: 2, freedBytes: 824 * 1024 ** 2, skippedCount: 0, entries: [], state: structuredClone(sampleMemoryState) }
+            if (name === 'memory.setPin') return structuredClone(sampleMemoryState)
+            if (name === 'memory.openHoldout') return { ok: true, opened: true, detail: 'opened diff' }
+            if (name === 'settings.patch') return { globalSettings: { ...DEFAULT_GLOBAL_SETTINGS, ...(input as { patch?: Partial<GlobalSettings> })?.patch }, globalSettingsRevision: 2 }
+            return { ok: true }
+          },
+          on: () => ({ dispose: () => {} })
+        },
+        on: () => ({ dispose: () => {} })
+      }
+    }
+  )
+
+  api.bindEvents()
+  // Dynamic 5th tab order: anatomy | guard | memory | routing | orchestration, with NO id attribute
+  const tabOrder = tabbar.children.map(btn => btn.dataset.tab || btn.dataset.navTab)
+  assert.deepEqual(tabOrder, ['anatomy', 'guard', 'memory', 'routing', 'orchestration'])
+  const memTabBtn = tabbar.children[2]
+  assert.equal(memTabBtn.id, '')
+
+  // Overview memory capsule renders and clicking jumps to memory tab
+  api.state.ledger = {
+    summary: { sessionCount: 2, onlineCount: 1, overThresholdCount: 0, megaSnowballCount: 0, burstHeavyCount: 0, totalTokens: 10000, globalOccupancy: [], depthCounts: {} },
+    memorySummary: structuredClone(sampleMemorySummary),
+    sessions: []
+  }
+  api.state.memorySummary = structuredClone(sampleMemorySummary)
+  api.renderOverview()
+  assert.match(globalOverview.innerHTML, /data-overview-memory-capsule="1"/)
+  assert.match(globalOverview.innerHTML, /16\.66 GB/)
+  assert.match(globalOverview.innerHTML, /81%/)
+
+  const capsuleTarget = makeEl('button')
+  capsuleTarget.dataset.overviewMemoryCapsule = '1'
+  globalOverview.dispatch('click', { target: capsuleTarget })
+  await delay(10)
+  assert.equal(api.state.activeTab, 'memory')
+  const memView = rootDoc.querySelector('[data-memory-view="1"]')!
+  assert.ok(memView)
+  assert.equal(memView.classList.contains('active'), true)
+  assert.equal(memView.classList.contains('hidden'), false)
+
+  // Settings <-> Memory mutual exclusion + 4th memory settings card + 250ms debounced settings.patch
+  api.setSettingsOpen(true)
+  assert.equal(memView.classList.contains('hidden'), true)
+  const settingsView = rootDoc.querySelector('[data-settings-view]')!
+  assert.equal(settingsView.classList.contains('active'), true)
+  assert.match(settingsView.innerHTML, /data-settings-card="memory"/)
+  assert.match(settingsView.innerHTML, /内存管家与弹性休眠/)
+  assert.match(settingsView.innerHTML, /data-settings-field="memoryAutoT0Enabled"/)
+  assert.match(settingsView.innerHTML, /data-settings-field="memoryAutoT1Enabled"/)
+  assert.match(settingsView.innerHTML, /data-settings-field="memoryAutoT1ThresholdPct"/)
+  assert.match(settingsView.innerHTML, /data-settings-field="memoryScanIntervalSec"/)
+
+  api.queueGlobalSettingsPatch({ memoryAutoT1ThresholdPct: 80 }, false)
+  await delay(300)
+  const patchCall = rpcCalls.find(call => call.name === 'settings.patch')
+  assert.deepEqual(JSON.parse(JSON.stringify(patchCall)), {
+    name: 'settings.patch',
+    input: { patch: { memoryAutoT1ThresholdPct: 80 } }
+  })
+
+  api.setSettingsOpen(false)
+  assert.equal(memView.classList.contains('active'), true)
+  assert.equal(memView.classList.contains('hidden'), false)
+
+  // 4-filter switching, ambiguous lock, T1 reassurance, and zero delete button on T2
+  api.state.memoryState = structuredClone(sampleMemoryState)
+  api.state.memoryFilter = 'all'
+  api.renderMemoryTab()
+  assert.match(memView.innerHTML, /进程归因模糊·安全锁定/)
+  assert.match(memView.innerHTML, /保留 100% 聊天记录，发消息自动唤醒/)
+  assert.match(memView.innerHTML, /data-memory-holdout="holdout:wt-dirty" data-holdout-mode="workspace"/)
+  assert.match(memView.innerHTML, /data-memory-holdout="holdout:wt-dirty" data-holdout-mode="diff"/)
+  assert.equal(/删除工作树|remove.*worktree/i.test(memView.innerHTML), false)
+  assert.equal(/<button[^>]*>[\s\S]*?(?:删除|移除|delete|remove)/i.test(memView.innerHTML), false)
+
+  api.state.memoryFilter = 'reclaimable'
+  api.renderMemoryTab()
+  assert.equal(memView.innerHTML.includes('data-memory-item-id="terminal:dead-1"'), true)
+  assert.equal(memView.innerHTML.includes('data-memory-item-id="agent:done-1"'), true)
+  assert.equal(memView.innerHTML.includes('data-memory-item-id="holdout:wt-dirty"'), false)
+
+  api.state.memoryFilter = 'shielded'
+  api.renderMemoryTab()
+  assert.equal(memView.innerHTML.includes('data-memory-item-id="agent:ambig-1"'), true)
+  assert.equal(memView.innerHTML.includes('data-memory-item-id="terminal:dead-1"'), false)
+
+  api.state.memoryFilter = 'holdout'
+  api.renderMemoryTab()
+  assert.equal(memView.innerHTML.includes('data-memory-item-id="holdout:wt-dirty"'), true)
+  assert.equal(memView.innerHTML.includes('data-memory-item-id="agent:done-1"'), false)
+
+  // RPC actions: reclaimSmart, setPin, openHoldout
+  await api.handleMemorySmartReclaim()
+  await api.handleMemorySetPin('agent:done-1')
+  await api.handleMemoryOpenHoldout('holdout:wt-dirty', 'diff')
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(rpcCalls.filter(c => c.name.startsWith('memory.') && c.name !== 'memory.getState'))),
+    [
+      { name: 'memory.reclaimSmart', input: { includeT1: true } },
+      { name: 'memory.setPin', input: { id: 'agent:done-1', pinned: true } },
+      { name: 'memory.openHoldout', input: { id: 'holdout:wt-dirty', mode: 'diff' } }
+    ]
+  )
 })

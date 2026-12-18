@@ -316,7 +316,8 @@ const FROZEN_SSE_EVENTS = new Set([
   'dispatch.config.changed',
   'dispatch.botSync.changed',
   'kernel.models.changed',
-  'settings.changed'
+  'settings.changed',
+  'memory.changed'
 ])
 
 export function createFloatingHttpServer(options: {

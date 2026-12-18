@@ -196,7 +196,7 @@ export function resolveOrcaCli(): string {
   return 'orca'
 }
 
-function parseCliJson(output: string): Record<string, unknown> {
+export function parseCliJson(output: string): Record<string, unknown> {
   try {
     return asRecord(JSON.parse(output.replace(/^\uFEFF/, '')))
   } catch {

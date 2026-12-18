@@ -47,7 +47,13 @@ const ICONS = {
   'message-square': '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
   keyboard: '<path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/>',
   folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
-  clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>'
+  clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+  memory: '<path d="M6 19v-3"/><path d="M10 19v-3"/><path d="M14 19v-3"/><path d="M18 19v-3"/><path d="M8 11V9"/><path d="M16 11V9"/><path d="M12 11V9"/><path d="M2 15h20"/><path d="M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.837V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.837Z"/>',
+  lock: '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  unlock: '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
+  diff: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M9 10h6"/><path d="M12 13V7"/><path d="M9 17h6"/>',
+  moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>'
 }
 
 const ROUTE_ICON_OPTIONS = [
@@ -235,7 +241,11 @@ const DEFAULT_GLOBAL_SETTINGS = {
   minTurnsContextFloorK: 50,
   bootDormantSkipHours: 2,
   guardShowWaiting: false,
-  agyAutoRetryOnZeroSecFail: true
+  agyAutoRetryOnZeroSecFail: true,
+  memoryAutoT0Enabled: true,
+  memoryAutoT1Enabled: true,
+  memoryAutoT1ThresholdPct: 85,
+  memoryScanIntervalSec: 90
 }
 
 const TPS_PRESETS = {
@@ -268,7 +278,9 @@ const SETTINGS_NUMERIC_RANGES = {
   compactCooldownMinutes: [1, 60],
   compactCooldownTurns: [1, 100],
   minTurnsContextFloorK: [10, 500],
-  bootDormantSkipHours: [1, 48]
+  bootDormantSkipHours: [1, 48],
+  memoryAutoT1ThresholdPct: [65, 96],
+  memoryScanIntervalSec: [45, 300]
 }
 
 const TPS_THRESHOLD_FIELDS = ['tpsYellowMin', 'tpsGreenMin', 'tpsBlueMin', 'tpsRainbowMin', 'tpsGaugeMax']
@@ -317,9 +329,15 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
     bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
     guardShowWaiting: pickBool('guardShowWaiting'),
-    agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail')
+    agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail'),
+    memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
+    memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
+    memoryAutoT1ThresholdPct: clampGlobalInt(source.memoryAutoT1ThresholdPct, baseInt('memoryAutoT1ThresholdPct'), 65, 96),
+    memoryScanIntervalSec: clampGlobalInt(source.memoryScanIntervalSec, baseInt('memoryScanIntervalSec'), 45, 300)
   }
 }
+
+const normalizeGlobalSettingsClient = normalizeGlobalSettings
 
 const state = {
   activeTab: 'anatomy',
@@ -365,7 +383,11 @@ const state = {
   analysisResult: null,
   pendingAgentRoutes: null,
   lastRoutesNoticeSig: '',
-  lastRoutesNoticeAt: 0
+  lastRoutesNoticeAt: 0,
+  memoryState: null,
+  memorySummary: null,
+  memoryFilter: 'all',
+  memoryBusyAction: ''
 }
 
 let toastTimer = null
@@ -645,6 +667,78 @@ function renderSessionLinkHtml(key, title, opts = {}) {
   `
 }
 
+function fmtBytes(bytes) {
+  const num = Number(bytes)
+  if (!Number.isFinite(num) || num <= 0) return '0 B'
+  const gb = 1024 * 1024 * 1024
+  const mb = 1024 * 1024
+  if (num >= gb) return `${(num / gb).toFixed(2)} GB`
+  if (num >= mb) return num >= 100 * mb ? `${Math.round(num / mb)} MB` : `${(num / mb).toFixed(1)} MB`
+  if (num >= 1024) return `${Math.round(num / 1024)} KB`
+  return `${Math.round(num)} B`
+}
+
+function getEffectiveMemorySummary() {
+  return state.memoryState?.summary || state.memorySummary || state.ledger?.memorySummary || null
+}
+
+function renderOverviewMemoryCapsuleHtml() {
+  const ms = getEffectiveMemorySummary()
+  if (!ms) {
+    return `
+      <button type="button" class="overview-memory-capsule" data-overview-memory-capsule="1" title="点击进入内存管家">
+        <span class="memory-capsule-left">
+          <span class="memory-capsule-icon">${iconSvg('memory')}</span>
+          <span class="memory-capsule-main">
+            <span class="memory-capsule-headline">Orca 内存管家</span>
+            <span class="memory-capsule-sub muted-text">正在等待主机内存采集…</span>
+          </span>
+        </span>
+        <span class="memory-capsule-cta"><span>进入内存管家</span>${iconSvg('chevron-right')}</span>
+      </button>
+    `
+  }
+  const hostPct = Number.isFinite(Number(ms.hostUsagePct)) ? Math.round(Number(ms.hostUsagePct)) : 0
+  const threshold = Number.isFinite(Number(ms.autoT1ThresholdPct))
+    ? Math.round(Number(ms.autoT1ThresholdPct))
+    : (state.globalSettings?.memoryAutoT1ThresholdPct ?? 85)
+  const isDanger = Boolean(ms.pressureActive) || hostPct >= threshold
+  const isWarn = !isDanger && hostPct >= 78
+  const toneCls = isDanger ? 'is-danger' : isWarn ? 'is-warn' : 'is-normal'
+  const reclaimCount = (Number(ms.t0Count) || 0) + (Number(ms.t1Count) || 0)
+  const reclaimableBytes = Number(ms.reclaimableBytes) || 0
+  const totalFreedBytes = Number(ms.totalFreedBytes) || 0
+  const subText = (reclaimableBytes > 0 || reclaimCount > 0)
+    ? `可省 ${fmtBytes(reclaimableBytes)} · ${reclaimCount} 项`
+    : `已最优 · 累计已省 ${fmtBytes(totalFreedBytes)}`
+  return `
+    <button type="button" class="overview-memory-capsule ${toneCls}" data-overview-memory-capsule="1" title="点击进入内存管家视图">
+      <span class="memory-capsule-left">
+        <span class="memory-capsule-icon">${iconSvg('memory')}</span>
+        <span class="memory-capsule-main">
+          <span class="memory-capsule-headline">
+            <span class="memory-capsule-orca mono">Orca ${esc(fmtBytes(ms.orcaTotalBytes))}</span>
+            <span class="memory-capsule-pct mono ${toneCls}">整机 ${hostPct}%</span>
+          </span>
+          <span class="memory-capsule-sub">${esc(subText)}</span>
+        </span>
+      </span>
+      <span class="memory-capsule-cta"><span>进入内存管家</span>${iconSvg('chevron-right')}</span>
+    </button>
+  `
+}
+
+function refreshOverviewMemoryCapsule() {
+  const overview = $('#global-overview')
+  if (!overview) return
+  const existing = overview.querySelector?.('[data-overview-memory-capsule]')
+  if (existing && typeof existing.outerHTML === 'string') {
+    existing.outerHTML = renderOverviewMemoryCapsuleHtml()
+    return
+  }
+  if (state.ledger) renderOverview()
+}
+
 function renderTabBadges() {
   const guardBadge = $('#guard-alert-count')
   const alerts = state.ledger?.summary?.overThresholdCount ?? 0
@@ -657,6 +751,13 @@ function renderTabBadges() {
   if (routingBadge) {
     routingBadge.textContent = String(unmatched)
     routingBadge.classList.toggle('hidden', !unmatched)
+  }
+  const memoryBadge = $('[data-memory-tab-badge]')
+  const ms = getEffectiveMemorySummary()
+  const memReclaimCount = (Number(ms?.t0Count) || 0) + (Number(ms?.t1Count) || 0)
+  if (memoryBadge) {
+    memoryBadge.textContent = String(memReclaimCount)
+    memoryBadge.classList?.toggle?.('hidden', !(memReclaimCount > 0))
   }
 }
 
@@ -766,6 +867,7 @@ function renderOverview() {
     : ''
 
   el.innerHTML = `
+    ${renderOverviewMemoryCapsuleHtml()}
     <div class="kpi-grid">
       <div class="kpi-box" data-quick-depth="">
         <span class="kpi-label">会话总数</span>
@@ -2774,11 +2876,18 @@ async function fetchLedger() {
     if (ledger?.globalSettings) {
       mergeGlobalSettings(ledger.globalSettings, ledger.globalSettingsRevision, { skipRefetch: true, skipRenderCockpit: true })
     }
+    if (ledger?.memorySummary) {
+      state.memorySummary = ledger.memorySummary
+      if (state.memoryState) {
+        state.memoryState = { ...state.memoryState, summary: ledger.memorySummary }
+      }
+    }
     if (defaultOverview) state.overviewPool = ledger.sessions || []
     renderTabBadges()
     renderOverview()
     renderSessions()
     if (state.activeTab === 'guard') renderGuardTab()
+    if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
   } catch (err) {
     if (sequence === ledgerFetchSequence) showToast(`加载会话失败: ${err?.message || err}`, 'err')
   }
@@ -3062,6 +3171,9 @@ function setWindowVisible(visible) {
     if (state.activeTab === 'guard') {
       if (state.guard) renderGuardTab()
       if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchGuard()
+    } else if (state.activeTab === 'memory') {
+      renderMemoryTab()
+      if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchMemoryState(false)
     } else if (state.activeTab === 'anatomy') {
       syncTpsTicker()
       if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchLedger()
@@ -3272,7 +3384,536 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
         <button type="button" class="btn btn-secondary btn-xs" data-settings-layout="position">${iconSvg('compass')}<span>重新贴齐右下角胶囊</span></button>
       </div>
     </div>
+
+    <div class="card settings-card" data-settings-card="memory">
+      <div class="settings-card-head">
+        <span class="card-title inline-icon-text">${iconSvg('memory')}<span>内存管家与弹性休眠</span></span>
+      </div>
+      <div class="settings-toggle-list">
+        <div class="switch-row settings-switch-row">
+          <span class="settings-switch-text">
+            <strong>T0 自动无损清理</strong>
+            <small class="muted-text">定时回收已退出死终端、旧预览页、已结算 Worker 与已完结巡检残影</small>
+          </span>
+          <label class="toggle sm">
+            <input type="checkbox" data-settings-field="memoryAutoT0Enabled" ${cfg.memoryAutoT0Enabled ? 'checked' : ''} aria-label="T0 自动无损清理" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+        <div class="switch-row settings-switch-row">
+          <span class="settings-switch-text">
+            <strong>T1 高压自动弹性休眠</strong>
+            <small class="muted-text">整机物理内存达到阈值时，按体积从大到小自动休眠已完结支线，保留 100% 聊天记录</small>
+          </span>
+          <label class="toggle sm">
+            <input type="checkbox" data-settings-field="memoryAutoT1Enabled" ${cfg.memoryAutoT1Enabled ? 'checked' : ''} aria-label="T1 高压自动弹性休眠" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+      </div>
+      <div class="settings-range-list">
+        <div class="settings-range-field">
+          <div class="settings-range-head">
+            <span class="settings-num-label">整机物理内存弹性阈值</span>
+            <span class="muted-text mono">65–96%</span>
+          </div>
+          <div class="settings-range-ctrl">
+            <input type="range" class="settings-range-slider" min="65" max="96" step="1" value="${cfg.memoryAutoT1ThresholdPct}" data-settings-field="memoryAutoT1ThresholdPct" aria-label="整机物理内存弹性阈值滑杆" />
+            <span class="settings-num-input-wrap">
+              <input type="number" class="input mono settings-num-input" data-settings-field="memoryAutoT1ThresholdPct" min="65" max="96" step="1" value="${cfg.memoryAutoT1ThresholdPct}" aria-label="整机物理内存弹性阈值" />
+              <span class="settings-num-unit mono">%</span>
+            </span>
+          </div>
+        </div>
+        <div class="settings-range-field">
+          <div class="settings-range-head">
+            <span class="settings-num-label">后台定时扫描间隔</span>
+            <span class="muted-text mono">45–300s</span>
+          </div>
+          <div class="settings-range-ctrl">
+            <input type="range" class="settings-range-slider" min="45" max="300" step="5" value="${cfg.memoryScanIntervalSec}" data-settings-field="memoryScanIntervalSec" aria-label="后台定时扫描间隔滑杆" />
+            <span class="settings-num-input-wrap">
+              <input type="number" class="input mono settings-num-input" data-settings-field="memoryScanIntervalSec" min="45" max="300" step="1" value="${cfg.memoryScanIntervalSec}" aria-label="后台定时扫描间隔" />
+              <span class="settings-num-unit mono">s</span>
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
   `
+}
+
+const MEMORY_KIND_META = {
+  chat: { label: '对话进程', icon: 'message-square' },
+  terminal: { label: '死终端', icon: 'terminal' },
+  browser_tab: { label: '旧预览页', icon: 'globe' },
+  worker: { label: '已结算 Worker', icon: 'bot' },
+  look_around: { label: '巡检残影', icon: 'eye' },
+  worktree_holdout: { label: '钉子户工作树', icon: 'folder' }
+}
+
+const MEMORY_TIER_META = {
+  T0: { label: 'T0 即焚', cls: 'pill-ok' },
+  T1: { label: 'T1 完结支线', cls: 'pill-accent' },
+  T2: { label: 'T2 改码钉子户', cls: 'pill-warning' },
+  PROTECTED: { label: '免死保护', cls: 'pill-purple' }
+}
+
+const MEMORY_TRIGGER_LABELS = {
+  manual_one: '手动单项',
+  manual_smart: '一键减负',
+  auto_t0: '自动 T0',
+  auto_t1_pressure: '高压 T1'
+}
+
+function getBtnTabKey(btn) {
+  return btn?.dataset?.tab || btn?.dataset?.navTab || ''
+}
+
+function ensureMemoryNavButton() {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const tabbar = $('.tabbar')
+  if (!tabbar) return null
+  const existing = tabbar.querySelector?.('[data-nav-tab="memory"]') || $('[data-nav-tab="memory"]')
+  if (existing) return existing
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'tab-btn'
+  if (btn.dataset) btn.dataset.navTab = 'memory'
+  btn.setAttribute?.('role', 'tab')
+  btn.setAttribute?.('aria-selected', String(state.activeTab === 'memory' && !state.settingsOpen))
+  btn.innerHTML = `${iconSvg('memory', 'tab-btn-icon')}<span class="tab-btn-label">内存</span><span class="tab-badge hidden" data-memory-tab-badge="1">0</span>`
+  const routingBtn = $('#nav-routing')
+  if (routingBtn && typeof tabbar.insertBefore === 'function' && routingBtn.parentNode === tabbar) {
+    tabbar.insertBefore(btn, routingBtn)
+  } else if (routingBtn && typeof tabbar.insertBefore === 'function') {
+    try {
+      tabbar.insertBefore(btn, routingBtn)
+    } catch {
+      tabbar.appendChild?.(btn)
+    }
+  } else {
+    tabbar.appendChild?.(btn)
+  }
+  return btn
+}
+
+function ensureMemoryViewContainer() {
+  const existing = $('[data-memory-view="1"]') || $('[data-memory-view]')
+  if (existing) return existing
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const mainScroll = $('.main-scroll')
+  if (!mainScroll || typeof mainScroll.appendChild !== 'function') return null
+  const section = document.createElement('section')
+  section.className = state.activeTab === 'memory' && !state.settingsOpen ? 'tab-panel memory-view active' : 'tab-panel memory-view hidden'
+  if (section.dataset) section.dataset.memoryView = '1'
+  section.setAttribute?.('role', 'tabpanel')
+  section.setAttribute?.('aria-label', '内存管家')
+  const settingsView = $('[data-settings-view]')
+  if (settingsView && typeof mainScroll.insertBefore === 'function' && settingsView.parentNode === mainScroll) {
+    mainScroll.insertBefore(section, settingsView)
+  } else {
+    mainScroll.appendChild(section)
+  }
+  bindMemoryView(section)
+  return section
+}
+
+function filterMemoryItems(items, filter) {
+  const list = Array.isArray(items) ? items : []
+  if (filter === 'reclaimable') return list.filter(item => Boolean(item?.canReclaim))
+  if (filter === 'shielded') return list.filter(item => item?.tier === 'PROTECTED' || (Array.isArray(item?.shields) && item.shields.length > 0))
+  if (filter === 'holdout') return list.filter(item => item?.tier === 'T2' || item?.kind === 'worktree_holdout')
+  return list
+}
+
+function renderMemoryItemCardHtml(item) {
+  const tierMeta = MEMORY_TIER_META[item.tier] || MEMORY_TIER_META.PROTECTED
+  const kindMeta = MEMORY_KIND_META[item.kind] || { label: String(item.kind || '资源'), icon: 'memory' }
+  const shields = Array.isArray(item.shields) ? item.shields : []
+  const isHoldout = item.kind === 'worktree_holdout' || item.tier === 'T2'
+  const isBusy = Boolean(state.memoryBusyAction)
+  const memText = item.memoryBytes > 0 ? fmtBytes(item.memoryBytes) : '—'
+  const cpuText = `${Number(item.cpuPct || 0).toFixed(1)}%`
+
+  const shieldsHtml = shields.length
+    ? `<div class="memory-shield-list">${shields.map(badge => `
+        <span class="pill pill-compact pill-purple memory-shield-badge" data-shield-kind="${esc(badge.kind)}" title="${esc(badge.detail || badge.label)}">
+          ${iconSvg('shield')}<span>${esc(badge.label)}${badge.detail ? ` · ${esc(badge.detail)}` : ''}</span>
+        </span>
+      `).join('')}</div>`
+    : ''
+
+  const ambiguousHtml = item.attributionAmbiguous
+    ? `<div class="memory-ambiguous-row"><span class="pill pill-compact pill-danger memory-ambiguous-lock" title="进程归因未通过安全门禁，禁止终止进程">${iconSvg('lock')}<span>进程归因模糊·安全锁定</span></span></div>`
+    : ''
+
+  const t1NoteHtml = item.tier === 'T1'
+    ? `<div class="memory-t1-note">保留 100% 聊天记录，发消息自动唤醒</div>`
+    : ''
+
+  let actionsHtml = ''
+  if (isHoldout) {
+    actionsHtml = `
+      <div class="memory-item-actions">
+        <button type="button" class="btn btn-secondary btn-xs" data-memory-holdout="${esc(item.id)}" data-holdout-mode="workspace" ${isBusy ? 'disabled' : ''}>${iconSvg('folder')}<span>跳转工作区</span></button>
+        <button type="button" class="btn btn-accent-soft btn-xs" data-memory-holdout="${esc(item.id)}" data-holdout-mode="diff" ${isBusy ? 'disabled' : ''}>${iconSvg('diff')}<span>查看未提交 Diff</span></button>
+      </div>
+    `
+  } else {
+    const disabledReason = item.attributionAmbiguous
+      ? '进程归因模糊，安全锁定不可回收'
+      : (shields.length ? shields.map(s => s.detail || s.label).join('；') : '当前受保护，不可回收')
+    const reclaimTitle = item.canReclaim
+      ? (item.tier === 'T1' ? '保留 100% 聊天记录，发消息自动唤醒' : (item.reason || item.actionLabel || '执行回收'))
+      : disabledReason
+    const reclaimCls = !item.canReclaim
+      ? 'btn-secondary'
+      : item.tier === 'T1'
+        ? 'btn-warn-soft'
+        : 'btn-primary'
+    const reclaimBusy = state.memoryBusyAction === item.id
+    const pinLabel = item.pinned ? '解锁' : '锁定'
+    const actionLabel = reclaimBusy ? '处理中…' : (item.actionLabel || (item.tier === 'T1' ? '安全休眠' : '释放'))
+    actionsHtml = `
+      <div class="memory-item-actions">
+        <button type="button" class="btn btn-ghost btn-xs memory-pin-btn ${item.pinned ? 'is-pinned' : ''}" data-memory-pin="${esc(item.id)}" aria-pressed="${item.pinned ? 'true' : 'false'}" title="${item.pinned ? '解除锁定，允许参与回收' : '锁定对象，挂入免死金牌'}" ${isBusy ? 'disabled' : ''}>${iconSvg(item.pinned ? 'unlock' : 'lock')}<span>${pinLabel}</span></button>
+        <button type="button" class="btn ${reclaimCls} btn-xs" data-memory-reclaim="${esc(item.id)}" title="${esc(reclaimTitle)}" ${(!item.canReclaim || isBusy) ? 'disabled' : ''}>${item.tier === 'T1' && item.canReclaim ? iconSvg('moon') : ''}<span>${esc(actionLabel)}</span></button>
+      </div>
+    `
+  }
+
+  return `
+    <article class="card memory-item-card tier-${esc(String(item.tier || 'PROTECTED').toLowerCase())}" data-memory-item-id="${esc(item.id)}" data-memory-tier="${esc(item.tier)}" data-memory-kind="${esc(item.kind)}">
+      <div class="memory-item-head">
+        <div class="memory-item-badges">
+          <span class="pill pill-compact ${tierMeta.cls}">${esc(tierMeta.label)}</span>
+          <span class="pill pill-compact pill-muted">${iconSvg(kindMeta.icon)}<span>${esc(kindMeta.label)}</span></span>
+          ${item.agent ? `<span class="pill pill-compact pill-info mono">${esc(item.agent)}</span>` : ''}
+        </div>
+        <div class="memory-item-stats mono">
+          <span class="memory-stat-mem">${esc(memText)}</span>
+          <span class="memory-stat-cpu">CPU ${esc(cpuText)}</span>
+        </div>
+      </div>
+      <div class="memory-item-title" title="${esc(item.title)}">${esc(item.title)}</div>
+      ${item.subtitle ? `<div class="memory-item-subtitle mono" title="${esc(item.subtitle)}">${esc(item.subtitle)}</div>` : ''}
+      ${item.reason ? `<div class="memory-item-reason">${esc(item.reason)}</div>` : ''}
+      ${t1NoteHtml}
+      ${shieldsHtml}
+      ${ambiguousHtml}
+      ${actionsHtml}
+    </article>
+  `
+}
+
+function renderMemoryViewHtml() {
+  const memState = state.memoryState
+  const summary = getEffectiveMemorySummary() || {
+    hostTotalBytes: 0,
+    hostUsedBytes: 0,
+    hostUsagePct: 0,
+    orcaTotalBytes: 0,
+    orcaAppBytes: 0,
+    orcaAgentBytes: 0,
+    reclaimableBytes: 0,
+    t0Count: 0,
+    t0Bytes: 0,
+    t1Count: 0,
+    t1Bytes: 0,
+    t2Count: 0,
+    shieldedCount: 0,
+    totalFreedBytes: 0,
+    lastScanAt: null,
+    scanning: false,
+    autoT1ThresholdPct: state.globalSettings?.memoryAutoT1ThresholdPct ?? 85,
+    pressureActive: false
+  }
+  const items = Array.isArray(memState?.items) ? memState.items : []
+  const history = Array.isArray(memState?.history) ? memState.history : []
+  const hostPctRaw = Number.isFinite(Number(summary.hostUsagePct)) ? Math.max(0, Math.min(100, Number(summary.hostUsagePct))) : 0
+  const hostPctText = hostPctRaw.toFixed(0)
+  const thresholdPct = Number.isFinite(Number(summary.autoT1ThresholdPct))
+    ? Math.max(65, Math.min(96, Math.round(Number(summary.autoT1ThresholdPct))))
+    : (state.globalSettings?.memoryAutoT1ThresholdPct ?? 85)
+  const isDanger = Boolean(summary.pressureActive) || hostPctRaw >= thresholdPct
+  const isWarn = !isDanger && hostPctRaw >= 78
+  const meterTone = isDanger ? 'is-danger' : isWarn ? 'is-warn' : 'is-normal'
+  const statusPill = summary.scanning
+    ? `<span class="pill pill-info">${iconSvg('refresh')}<span>扫描中…</span></span>`
+    : summary.pressureActive
+      ? `<span class="pill pill-danger">${iconSvg('alert-triangle')}<span>高压弹性回收中</span></span>`
+      : `<span class="pill pill-ok">${iconSvg('check')}<span>正常巡航</span></span>`
+
+  const reclaimableItems = filterMemoryItems(items, 'reclaimable')
+  const shieldedItems = filterMemoryItems(items, 'shielded')
+  const holdoutItems = filterMemoryItems(items, 'holdout')
+  const filteredItems = filterMemoryItems(items, state.memoryFilter)
+  const smartCount = reclaimableItems.length || ((Number(summary.t0Count) || 0) + (Number(summary.t1Count) || 0))
+  const isBusy = Boolean(state.memoryBusyAction) || Boolean(summary.scanning)
+
+  const filterDefs = [
+    ['all', '全部', items.length],
+    ['reclaimable', '可回收', reclaimableItems.length],
+    ['shielded', '免死金牌', shieldedItems.length],
+    ['holdout', '钉子户体检', holdoutItems.length]
+  ]
+  const filtersHtml = filterDefs.map(([key, label, count]) => `
+    <button type="button" class="chip-btn memory-filter-btn ${state.memoryFilter === key ? 'active' : ''}" data-memory-filter="${key}" aria-pressed="${state.memoryFilter === key ? 'true' : 'false'}">
+      <span class="memory-filter-label">${esc(label)}</span>
+      <span class="memory-filter-count mono">${count}</span>
+    </button>
+  `).join('')
+
+  const itemsHtml = filteredItems.length
+    ? filteredItems.map(renderMemoryItemCardHtml).join('')
+    : `<div class="empty-state memory-empty-state">${summary.lastScanAt === null && !items.length ? '正在扫描 Orca 窗口与驻留进程…' : '当前分类下暂无条目'}</div>`
+
+  const recentHistory = [...history].reverse().slice(0, 12)
+  const historyHtml = recentHistory.length
+    ? recentHistory.map(entry => {
+        const triggerLabel = MEMORY_TRIGGER_LABELS[entry.trigger] || entry.trigger || '回收'
+        return `
+          <div class="memory-history-row ${entry.ok ? '' : 'is-failed'}">
+            <div class="memory-history-top">
+              <div class="memory-history-badges">
+                <span class="pill pill-compact ${entry.tier === 'T0' ? 'pill-ok' : 'pill-accent'}">${esc(entry.tier)}</span>
+                <span class="pill pill-compact pill-muted">${esc(triggerLabel)}</span>
+                <span class="pill pill-compact ${entry.ok ? 'pill-ok' : 'pill-danger'}">${entry.ok ? '成功' : '跳过'}</span>
+              </div>
+              <span class="muted-text mono">${esc(fmtClock(entry.at))}</span>
+            </div>
+            <div class="memory-history-title">${esc(entry.title)}</div>
+            <div class="memory-history-detail mono">${entry.freedBytes > 0 ? `释放 ${esc(fmtBytes(entry.freedBytes))} · ` : ''}${esc(entry.detail)}</div>
+          </div>
+        `
+      }).join('')
+    : `<div class="empty-state memory-history-empty">暂无内存回收流水记录</div>`
+
+  return `
+    <div class="card memory-cockpit-card" data-memory-cockpit="1">
+      <div class="memory-cockpit-head">
+        <span class="card-title inline-icon-text">${iconSvg('memory')}<span>Orca 内存驾驶舱</span></span>
+        ${statusPill}
+      </div>
+      <div class="memory-cockpit-grid">
+        <div class="memory-metric-panel">
+          <div class="memory-panel-k">主机物理内存</div>
+          <div class="memory-panel-big mono ${meterTone}">${hostPctText}%</div>
+          <div class="memory-panel-sub mono">${esc(fmtBytes(summary.hostUsedBytes))} / ${esc(fmtBytes(summary.hostTotalBytes))}</div>
+          <div class="memory-meter-wrap">
+            <div class="memory-meter-track">
+              <span class="memory-meter-fill ${meterTone}" style="width:${hostPctRaw.toFixed(1)}%"></span>
+              <span class="memory-meter-threshold" style="left:${thresholdPct}%" title="弹性休眠红线 ${thresholdPct}%"></span>
+            </div>
+            <div class="memory-meter-foot mono">
+              <span>0%</span>
+              <span class="memory-threshold-label">红线 ${thresholdPct}%</span>
+              <span>100%</span>
+            </div>
+          </div>
+        </div>
+        <div class="memory-metric-panel">
+          <div class="memory-panel-k">Orca 总体占用</div>
+          <div class="memory-panel-big mono">${esc(fmtBytes(summary.orcaTotalBytes))}</div>
+          <div class="memory-breakdown-list">
+            <div class="memory-breakdown-row"><span>宿主/渲染</span><strong class="mono">${esc(fmtBytes(summary.orcaAppBytes))}</strong></div>
+            <div class="memory-breakdown-row"><span>驻留 Agent</span><strong class="mono">${esc(fmtBytes(summary.orcaAgentBytes))}</strong></div>
+            <div class="memory-breakdown-row is-reclaimable"><span>可无损释放</span><strong class="mono">${esc(fmtBytes(summary.reclaimableBytes))}</strong></div>
+            <div class="memory-breakdown-row"><span>累计已释放</span><strong class="mono">${esc(fmtBytes(summary.totalFreedBytes))}</strong></div>
+            <div class="memory-breakdown-row"><span>最近扫描</span><strong class="mono">${esc(summary.lastScanAt ? fmtClock(summary.lastScanAt) : '未扫描')}</strong></div>
+          </div>
+        </div>
+      </div>
+      <div class="memory-action-bar">
+        <button type="button" class="btn btn-primary btn-xs" data-memory-action="reclaim-smart" ${(isBusy || smartCount <= 0) ? 'disabled' : ''}>${iconSvg('zap')}<span>${state.memoryBusyAction === 'smart' ? '减负中…' : '一键智能减负'}</span></button>
+        <button type="button" class="btn btn-secondary btn-xs" data-memory-action="refresh" ${isBusy ? 'disabled' : ''}>${iconSvg('refresh')}<span>${state.memoryBusyAction === 'refresh' || summary.scanning ? '扫描中…' : '立即重扫'}</span></button>
+        <button type="button" class="btn btn-ghost btn-xs" data-memory-action="open-settings">${iconSvg('settings')}<span>策略设置</span></button>
+      </div>
+    </div>
+
+    <div class="memory-filter-bar" role="group" aria-label="内存对象分类筛选">
+      ${filtersHtml}
+    </div>
+
+    <div class="memory-item-list" data-memory-item-list="1">
+      ${itemsHtml}
+    </div>
+
+    <div class="card memory-history-card" data-memory-history="1">
+      <div class="section-header">
+        <span class="section-title">最近回收流水</span>
+        <span class="pill pill-muted">${history.length} 条</span>
+      </div>
+      <div class="memory-history-list">
+        ${historyHtml}
+      </div>
+    </div>
+  `
+}
+
+function renderMemoryTab() {
+  const view = ensureMemoryViewContainer()
+  if (!view) return
+  const mainScroll = $('.main-scroll')
+  const prevScroll = mainScroll ? mainScroll.scrollTop : 0
+  view.innerHTML = renderMemoryViewHtml()
+  if (mainScroll) mainScroll.scrollTop = prevScroll
+}
+
+let memoryFetchSeq = 0
+async function fetchMemoryState(force = false) {
+  if (typeof orca === 'undefined' || !orca?.plugin?.request) return null
+  const seq = ++memoryFetchSeq
+  if (force) {
+    state.memoryBusyAction = 'refresh'
+    if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
+  }
+  try {
+    const next = force
+      ? await orca.plugin.request('memory.refresh', { force: true })
+      : await orca.plugin.request('memory.getState')
+    if (seq !== memoryFetchSeq || !next || typeof next !== 'object') return next
+    state.memoryState = next
+    if (next.summary) state.memorySummary = next.summary
+    renderTabBadges()
+    refreshOverviewMemoryCapsule()
+    if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
+    return next
+  } catch (err) {
+    if (seq === memoryFetchSeq) showToast(`加载内存状态失败: ${err?.message || err}`, 'err')
+    return null
+  } finally {
+    if (force && state.memoryBusyAction === 'refresh') {
+      state.memoryBusyAction = ''
+      if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
+    }
+  }
+}
+
+async function handleMemorySmartReclaim() {
+  if (state.memoryBusyAction || typeof orca === 'undefined' || !orca?.plugin?.request) return
+  state.memoryBusyAction = 'smart'
+  renderMemoryTab()
+  try {
+    const res = await orca.plugin.request('memory.reclaimSmart', { includeT1: true })
+    if (res?.state) {
+      state.memoryState = res.state
+      if (res.state.summary) state.memorySummary = res.state.summary
+    }
+    renderTabBadges()
+    refreshOverviewMemoryCapsule()
+    const count = Number(res?.reclaimedCount) || 0
+    const freed = Number(res?.freedBytes) || 0
+    showToast(
+      count > 0 ? `智能减负完成：回收 ${count} 项，释放 ${fmtBytes(freed)}` : '当前无可安全回收条目',
+      count > 0 ? 'ok' : 'info'
+    )
+  } catch (err) {
+    showToast(`一键智能减负失败: ${err?.message || err}`, 'err')
+  } finally {
+    state.memoryBusyAction = ''
+    if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
+  }
+}
+
+async function handleMemoryReclaimOne(id) {
+  if (!id || state.memoryBusyAction || typeof orca === 'undefined' || !orca?.plugin?.request) return
+  state.memoryBusyAction = id
+  renderMemoryTab()
+  try {
+    const res = await orca.plugin.request('memory.reclaimOne', { id })
+    if (res?.state) {
+      state.memoryState = res.state
+      if (res.state.summary) state.memorySummary = res.state.summary
+    }
+    renderTabBadges()
+    refreshOverviewMemoryCapsule()
+    const entry = res?.entries?.[0]
+    showToast(
+      res?.ok
+        ? (entry?.detail || `已回收，释放 ${fmtBytes(res.freedBytes)}`)
+        : (entry?.detail || '目标条目受保护或已跳过'),
+      res?.ok ? 'ok' : 'warn'
+    )
+  } catch (err) {
+    showToast(`回收失败: ${err?.message || err}`, 'err')
+  } finally {
+    state.memoryBusyAction = ''
+    if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
+  }
+}
+
+async function handleMemorySetPin(id) {
+  if (!id || state.memoryBusyAction || typeof orca === 'undefined' || !orca?.plugin?.request) return
+  const current = (state.memoryState?.items || []).find(item => item.id === id)
+  const nextPinned = !Boolean(current?.pinned)
+  state.memoryBusyAction = id
+  renderMemoryTab()
+  try {
+    const next = await orca.plugin.request('memory.setPin', { id, pinned: nextPinned })
+    if (next && typeof next === 'object') {
+      state.memoryState = next
+      if (next.summary) state.memorySummary = next.summary
+    }
+    renderTabBadges()
+    refreshOverviewMemoryCapsule()
+    showToast(nextPinned ? '已锁定并挂入免死金牌' : '已解除锁定', 'ok')
+  } catch (err) {
+    showToast(`锁定状态更新失败: ${err?.message || err}`, 'err')
+  } finally {
+    state.memoryBusyAction = ''
+    if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
+  }
+}
+
+async function handleMemoryOpenHoldout(id, mode) {
+  if (!id || typeof orca === 'undefined' || !orca?.plugin?.request) return
+  const safeMode = mode === 'diff' ? 'diff' : 'workspace'
+  try {
+    const res = await orca.plugin.request('memory.openHoldout', { id, mode: safeMode })
+    showToast(res?.detail || (safeMode === 'diff' ? '已打开未提交 Diff' : '已跳转工作区'), res?.ok ? 'ok' : 'warn')
+  } catch (err) {
+    showToast(`打开受保护工作树失败: ${err?.message || err}`, 'err')
+  }
+}
+
+function bindMemoryView(view) {
+  if (!view || typeof view.addEventListener !== 'function' || view.dataset?.memoryBound === '1') return
+  if (view.dataset) view.dataset.memoryBound = '1'
+  view.addEventListener('click', (e) => {
+    const actionBtn = e.target?.closest?.('[data-memory-action]')
+    if (actionBtn) {
+      const action = actionBtn.dataset?.memoryAction
+      if (action === 'reclaim-smart') void handleMemorySmartReclaim()
+      else if (action === 'refresh') void fetchMemoryState(true)
+      else if (action === 'open-settings') setSettingsOpen(true)
+      return
+    }
+    const filterBtn = e.target?.closest?.('[data-memory-filter]')
+    if (filterBtn) {
+      const nextFilter = filterBtn.dataset?.memoryFilter || 'all'
+      if (state.memoryFilter !== nextFilter) {
+        state.memoryFilter = nextFilter
+        renderMemoryTab()
+      }
+      return
+    }
+    const pinBtn = e.target?.closest?.('[data-memory-pin]')
+    if (pinBtn) {
+      void handleMemorySetPin(pinBtn.dataset?.memoryPin)
+      return
+    }
+    const reclaimBtn = e.target?.closest?.('[data-memory-reclaim]')
+    if (reclaimBtn && !reclaimBtn.disabled) {
+      void handleMemoryReclaimOne(reclaimBtn.dataset?.memoryReclaim)
+      return
+    }
+    const holdoutBtn = e.target?.closest?.('[data-memory-holdout]')
+    if (holdoutBtn) {
+      void handleMemoryOpenHoldout(holdoutBtn.dataset?.memoryHoldout, holdoutBtn.dataset?.holdoutMode)
+    }
+  })
 }
 
 function ensureSettingsNavButton() {
@@ -3403,6 +4044,28 @@ function mergeGlobalSettings(nextSettings, revision, options = {}) {
     if (waitingEl && activeEl !== waitingEl) waitingEl.checked = normalized.guardShowWaiting
   }
 
+  if (prev.memoryAutoT1ThresholdPct !== normalized.memoryAutoT1ThresholdPct) {
+    if (state.memorySummary) {
+      state.memorySummary = {
+        ...state.memorySummary,
+        autoT1ThresholdPct: normalized.memoryAutoT1ThresholdPct,
+        pressureActive: Number(state.memorySummary.hostUsagePct) >= normalized.memoryAutoT1ThresholdPct
+      }
+    }
+    if (state.memoryState?.summary) {
+      state.memoryState = {
+        ...state.memoryState,
+        summary: {
+          ...state.memoryState.summary,
+          autoT1ThresholdPct: normalized.memoryAutoT1ThresholdPct,
+          pressureActive: Number(state.memoryState.summary.hostUsagePct) >= normalized.memoryAutoT1ThresholdPct
+        }
+      }
+    }
+    refreshOverviewMemoryCapsule()
+    if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
+  }
+
   if (state.settingsOpen) {
     if (!syncSettingsDomInPlace(Boolean(options.forceReset))) renderSettingsView(true)
   }
@@ -3451,6 +4114,28 @@ function queueGlobalSettingsPatch(patch, immediate = false) {
     if (state.draftConfig) state.draftConfig.guardShowWaiting = nextNormalized.guardShowWaiting
     const waitingEl = $('#cfg-guard-show-waiting')
     if (waitingEl) waitingEl.checked = nextNormalized.guardShowWaiting
+  }
+
+  if (Object.hasOwn(patch, 'memoryAutoT1ThresholdPct')) {
+    if (state.memorySummary) {
+      state.memorySummary = {
+        ...state.memorySummary,
+        autoT1ThresholdPct: nextNormalized.memoryAutoT1ThresholdPct,
+        pressureActive: Number(state.memorySummary.hostUsagePct) >= nextNormalized.memoryAutoT1ThresholdPct
+      }
+    }
+    if (state.memoryState?.summary) {
+      state.memoryState = {
+        ...state.memoryState,
+        summary: {
+          ...state.memoryState.summary,
+          autoT1ThresholdPct: nextNormalized.memoryAutoT1ThresholdPct,
+          pressureActive: Number(state.memoryState.summary.hostUsagePct) >= nextNormalized.memoryAutoT1ThresholdPct
+        }
+      }
+    }
+    refreshOverviewMemoryCapsule()
+    if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
   }
 
   if (COCKPIT_SETTING_KEYS.some(key => changedKeys.includes(key))) {
@@ -3574,6 +4259,9 @@ function setSettingsOpen(open, options = {}) {
     view.classList?.toggle?.('active', next)
   }
 
+  const memNav = ensureMemoryNavButton() || $('[data-nav-tab="memory"]')
+  const memView = $('[data-memory-view="1"]') || $('[data-memory-view]')
+
   if (next) {
     clearTpsTicker()
     clearGuardTicker()
@@ -3581,22 +4269,44 @@ function setSettingsOpen(open, options = {}) {
       btn.classList?.remove?.('active')
       btn.setAttribute?.('aria-selected', 'false')
     })
+    if (memNav) {
+      memNav.classList?.remove?.('active')
+      memNav.setAttribute?.('aria-selected', 'false')
+    }
     document.querySelectorAll('.tab-panel').forEach(panel => {
       panel.classList?.remove?.('active')
     })
+    if (memView) {
+      memView.classList?.remove?.('active')
+      memView.classList?.add?.('hidden')
+    }
     renderSettingsView()
     const mainScroll = $('.main-scroll')
     if (mainScroll) mainScroll.scrollTop = 0
   } else {
     document.querySelectorAll('.tab-btn').forEach(btn => {
-      const active = btn.dataset?.tab === state.activeTab
+      const active = getBtnTabKey(btn) === state.activeTab
       btn.classList?.toggle?.('active', active)
       btn.setAttribute?.('aria-selected', String(active))
     })
+    if (memNav) {
+      const memActive = state.activeTab === 'memory'
+      memNav.classList?.toggle?.('active', memActive)
+      memNav.setAttribute?.('aria-selected', String(memActive))
+    }
     document.querySelectorAll('.tab-panel').forEach(panel => {
-      panel.classList?.toggle?.('active', panel.id === `tab-${state.activeTab}`)
+      const isMemPanel = panel.dataset?.memoryView === '1'
+      const active = isMemPanel ? state.activeTab === 'memory' : panel.id === `tab-${state.activeTab}`
+      panel.classList?.toggle?.('active', active)
+      if (isMemPanel) panel.classList?.toggle?.('hidden', !active)
     })
+    if (memView) {
+      const memActive = state.activeTab === 'memory'
+      memView.classList?.toggle?.('active', memActive)
+      memView.classList?.toggle?.('hidden', !memActive)
+    }
     if (state.activeTab === 'guard' && state.guard) renderGuardTab()
+    if (state.activeTab === 'memory') renderMemoryTab()
     syncTpsTicker()
   }
 
@@ -3686,30 +4396,64 @@ function setActiveTab(tab) {
   clearTpsTicker()
   state.activeTab = tab
   if (tab !== 'guard') clearGuardTicker()
+  const memNav = ensureMemoryNavButton() || $('[data-nav-tab="memory"]')
+  const memView = tab === 'memory' ? ensureMemoryViewContainer() : ($('[data-memory-view="1"]') || $('[data-memory-view]'))
   document.querySelectorAll('.tab-btn').forEach(btn => {
-    const active = btn.dataset.tab === tab
-    btn.classList.toggle('active', active)
-    btn.setAttribute('aria-selected', String(active))
+    const active = getBtnTabKey(btn) === tab
+    btn.classList?.toggle?.('active', active)
+    btn.setAttribute?.('aria-selected', String(active))
   })
+  if (memNav) {
+    const memActive = tab === 'memory'
+    memNav.classList?.toggle?.('active', memActive)
+    memNav.setAttribute?.('aria-selected', String(memActive))
+  }
   document.querySelectorAll('.tab-panel').forEach(panel => {
-    panel.classList.toggle('active', panel.id === `tab-${tab}`)
+    const isMemPanel = panel.dataset?.memoryView === '1'
+    const active = isMemPanel ? tab === 'memory' : panel.id === `tab-${tab}`
+    panel.classList?.toggle?.('active', active)
+    if (isMemPanel) panel.classList?.toggle?.('hidden', !active)
   })
+  if (memView) {
+    const memActive = tab === 'memory'
+    memView.classList?.toggle?.('active', memActive)
+    memView.classList?.toggle?.('hidden', !memActive)
+  }
   if (tab === 'guard') void fetchGuard()
-  $('.main-scroll').scrollTop = 0
+  if (tab === 'memory') {
+    renderMemoryTab()
+    if (!state.memoryState || state.memoryState.summary?.lastScanAt === null) {
+      void fetchMemoryState(false)
+    }
+  }
+  const mainScroll = $('.main-scroll')
+  if (mainScroll) mainScroll.scrollTop = 0
   if (tab === 'routing') renderRoutingTab()
   if (tab === 'orchestration') renderInjections()
   syncTpsTicker()
 }
 
 function bindEvents() {
+  const memNavBtn = ensureMemoryNavButton()
+  const existingMemoryView = ensureMemoryViewContainer()
+  if (existingMemoryView) bindMemoryView(existingMemoryView)
   ensureSettingsNavButton()
   const existingSettingsView = ensureSettingsViewContainer()
   if (existingSettingsView) bindSettingsView(existingSettingsView)
 
   // Tabs
   document.querySelectorAll('.tab-btn').forEach(btn => {
-    btn.addEventListener('click', () => setActiveTab(btn.dataset.tab))
+    if (btn.dataset?.tabBound === '1') return
+    if (btn.dataset) btn.dataset.tabBound = '1'
+    btn.addEventListener?.('click', () => {
+      const targetTab = getBtnTabKey(btn)
+      if (targetTab) setActiveTab(targetTab)
+    })
   })
+  if (memNavBtn && memNavBtn.dataset?.tabBound !== '1') {
+    if (memNavBtn.dataset) memNavBtn.dataset.tabBound = '1'
+    memNavBtn.addEventListener?.('click', () => setActiveTab('memory'))
+  }
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('keydown', (e) => {
@@ -3815,8 +4559,12 @@ function bindEvents() {
     })
   }
 
-  // Overview clicks (KPI quick filter + legend filter)
+  // Overview clicks (memory capsule + KPI quick filter + legend filter)
   $('#global-overview').addEventListener('click', (e) => {
+    if (e.target.closest?.('[data-overview-memory-capsule]')) {
+      setActiveTab('memory')
+      return
+    }
     if (e.target.closest('[data-open-session]')) return
     const kpi = e.target.closest('[data-quick-depth]')
     if (kpi) {
@@ -4204,6 +4952,23 @@ function subscribeWorker() {
     if (payload?.globalSettings) {
       mergeGlobalSettings(payload.globalSettings, payload.globalSettingsRevision)
     }
+    if (payload?.memorySummary) {
+      state.memorySummary = payload.memorySummary
+      if (state.memoryState) {
+        state.memoryState = { ...state.memoryState, summary: payload.memorySummary }
+      }
+      renderTabBadges()
+      refreshOverviewMemoryCapsule()
+      if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
+    }
+  })
+  orca.plugin.on('memory.changed', (nextState) => {
+    if (!nextState || typeof nextState !== 'object') return
+    state.memoryState = nextState
+    if (nextState.summary) state.memorySummary = nextState.summary
+    renderTabBadges()
+    refreshOverviewMemoryCapsule()
+    if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
   })
   orca.plugin.on('settings.changed', (payload) => {
     if (payload?.globalSettings) {
@@ -4239,7 +5004,11 @@ function subscribeWorker() {
     renderInjections()
   })
   orca.plugin.on('dispatch.refresh.requested', () => {
-    void Promise.all([fetchLedger(), fetchGuard()])
+    void Promise.all([
+      fetchLedger(),
+      fetchGuard(),
+      ...(state.activeTab === 'memory' ? [fetchMemoryState(true)] : [])
+    ])
     showToast('已触发增量扫描刷新', 'ok')
   })
   orca.plugin.on('dispatch.routes.updated', (result) => {
@@ -4286,6 +5055,7 @@ async function boot() {
     fetchConfigAndModels(),
     fetchLedger(),
     fetchGuard(),
+    fetchMemoryState(false),
     orca.plugin.request('dispatch.botSync.get').then(status => {
       state.botSync ??= status
       renderInjections()

@@ -24,7 +24,11 @@ const DEFAULT_GLOBAL_SETTINGS = {
   minTurnsContextFloorK: 50,
   bootDormantSkipHours: 2,
   guardShowWaiting: false,
-  agyAutoRetryOnZeroSecFail: true
+  agyAutoRetryOnZeroSecFail: true,
+  memoryAutoT0Enabled: true,
+  memoryAutoT1Enabled: true,
+  memoryAutoT1ThresholdPct: 85,
+  memoryScanIntervalSec: 90
 }
 
 function clampGlobalInt(value, fallback, min, max) {
@@ -62,7 +66,11 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
     bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
     guardShowWaiting: pickBool('guardShowWaiting'),
-    agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail')
+    agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail'),
+    memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
+    memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
+    memoryAutoT1ThresholdPct: clampGlobalInt(source.memoryAutoT1ThresholdPct, baseInt('memoryAutoT1ThresholdPct'), 65, 96),
+    memoryScanIntervalSec: clampGlobalInt(source.memoryScanIntervalSec, baseInt('memoryScanIntervalSec'), 45, 300)
   }
 }
 
@@ -81,11 +89,326 @@ const calls = []
 const clients = new Set()
 let revision = 1
 const lastAgentReplyAt = Date.now() - 12_000
+const GB = 1024 * 1024 * 1024
+const MB = 1024 * 1024
+let memoryRevision = 1
+let memoryTotalFreedBytes = 1.42 * GB
+let memoryLastScanAt = Date.now() - 18_000
+const memoryPinnedIds = new Set()
+let memoryItems = [
+  {
+    id: 'terminal:dead-term-1',
+    kind: 'terminal',
+    tier: 'T0',
+    baseTier: 'T0',
+    title: 'powershell (exited)',
+    subtitle: 'F:/worktrees/omtc-old-shell',
+    worktreeId: 'wt-old-shell',
+    worktreePath: 'F:/worktrees/omtc-old-shell',
+    agent: null,
+    memoryBytes: 64 * MB,
+    cpuPct: 0,
+    pinned: false,
+    shields: [],
+    canReclaim: true,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    actionLabel: '关闭死终端页签',
+    reason: '终端已退出，无同页签存活窗格',
+    updatedAt: Date.now() - 420_000
+  },
+  {
+    id: 'tab:page-old-preview',
+    kind: 'browser_tab',
+    tier: 'T0',
+    baseTier: 'T0',
+    title: 'chat-scratch · 旧视觉预览页 v1',
+    subtitle: 'file:///C:/Users/Administrator/AppData/Roaming/orca/chat-scratch/preview-v1.html',
+    worktreeId: 'wt-ui-preview',
+    worktreePath: null,
+    agent: null,
+    memoryBytes: 185 * MB,
+    cpuPct: 0.1,
+    pinned: false,
+    shields: [],
+    canReclaim: true,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    actionLabel: '关闭旧预览',
+    reason: '旧 chat-scratch 预览页（非最新 generation，批注为空）',
+    updatedAt: Date.now() - 900_000
+  },
+  {
+    id: 'worker:ctx_settled_worker_1',
+    kind: 'worker',
+    tier: 'T0',
+    baseTier: 'T0',
+    title: '已结算 Worker · v0.7.0 后端测绘',
+    subtitle: 'codex · reclaimable',
+    worktreeId: 'wt-survey',
+    worktreePath: null,
+    agent: 'codex',
+    memoryBytes: 240 * MB,
+    cpuPct: 0,
+    pinned: false,
+    shields: [],
+    canReclaim: true,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    actionLabel: '释放 Worker',
+    reason: '已结算 Worker 待释放终端资源',
+    updatedAt: Date.now() - 600_000
+  },
+  {
+    id: 'look_around:la-run-1',
+    kind: 'look_around',
+    tier: 'T0',
+    baseTier: 'T0',
+    title: 'Bot 只读巡检残影 · 夜间巡检',
+    subtitle: 'claude · 已完结巡检',
+    worktreeId: 'wt-patrol',
+    worktreePath: 'F:/worktrees/patrol',
+    agent: 'claude',
+    memoryBytes: 310 * MB,
+    cpuPct: 0,
+    pinned: false,
+    shields: [],
+    canReclaim: true,
+    canHibernatePid: true,
+    attributionAmbiguous: false,
+    actionLabel: '清理巡检残影',
+    reason: '已完结单次只读巡检进程',
+    updatedAt: Date.now() - 1_200_000
+  },
+  {
+    id: 'agent:chat-done-branch-1',
+    kind: 'chat',
+    tier: 'T1',
+    baseTier: 'T1',
+    title: '已完成支线对话 · 指标梳理与对齐',
+    subtitle: 'antigravity · done',
+    worktreeId: 'wt-branch-done',
+    worktreePath: 'F:/worktrees/branch-done',
+    agent: 'antigravity',
+    memoryBytes: 760 * MB,
+    cpuPct: 0.1,
+    pinned: false,
+    shields: [],
+    canReclaim: true,
+    canHibernatePid: true,
+    attributionAmbiguous: false,
+    actionLabel: '安全休眠',
+    reason: '已完结支线会话，休眠仅回收进程并保留全部记录',
+    updatedAt: Date.now() - 1_800_000
+  },
+  {
+    id: 'agent:bot-home-main',
+    kind: 'chat',
+    tier: 'PROTECTED',
+    baseTier: 'PROTECTED',
+    title: 'Home',
+    subtitle: 'claude · done',
+    worktreeId: 'folder:bot-main',
+    worktreePath: null,
+    agent: 'claude',
+    memoryBytes: 880 * MB,
+    cpuPct: 0.2,
+    pinned: false,
+    shields: [{ kind: 'core_focus_or_pinned', label: '焦点或钉住', detail: 'Bot 主 Home 会话' }],
+    canReclaim: false,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    actionLabel: '受保护',
+    reason: 'Bot 主 Home 会话',
+    updatedAt: Date.now() - 300_000
+  },
+  {
+    id: 'agent:chat-port-5175',
+    kind: 'chat',
+    tier: 'PROTECTED',
+    baseTier: 'PROTECTED',
+    title: '前端开发服务 · Vite :5175',
+    subtitle: 'antigravity · done',
+    worktreeId: 'wt-vite-5175',
+    worktreePath: 'F:/projects/web-console',
+    agent: 'antigravity',
+    memoryBytes: 640 * MB,
+    cpuPct: 3.4,
+    pinned: false,
+    shields: [{ kind: 'active_port_or_cpu', label: '端口或 CPU 活跃', detail: '所属工作区监听本地端口 :5175' }],
+    canReclaim: false,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    actionLabel: '受保护',
+    reason: '所属工作区监听本地端口 :5175',
+    updatedAt: Date.now() - 240_000
+  },
+  {
+    id: 'agent:chat-active-work',
+    kind: 'chat',
+    tier: 'PROTECTED',
+    baseTier: 'PROTECTED',
+    title: '核心编码会话 · v0.7.0 执行中',
+    subtitle: 'codex · working',
+    worktreeId: 'wt-active-work',
+    worktreePath: 'F:/orca-dispatch-plugin',
+    agent: 'codex',
+    memoryBytes: 920 * MB,
+    cpuPct: 12.6,
+    pinned: false,
+    shields: [{ kind: 'active_work', label: '活动工作', detail: '会话处于 working 状态且关联开放 Bot Item' }],
+    canReclaim: false,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    actionLabel: '受保护',
+    reason: '会话处于 working 状态',
+    updatedAt: Date.now() - 10_000
+  },
+  {
+    id: 'agent:chat-cron-patrol',
+    kind: 'chat',
+    tier: 'PROTECTED',
+    baseTier: 'PROTECTED',
+    title: '定时巡检会话 · 每小时汇总',
+    subtitle: 'claude · done',
+    worktreeId: 'wt-cron',
+    worktreePath: 'F:/worktrees/cron-patrol',
+    agent: 'claude',
+    memoryBytes: 420 * MB,
+    cpuPct: 0,
+    pinned: false,
+    shields: [{ kind: 'scheduled_wakeup', label: '定时唤醒', detail: '绑定启用中的定时任务' }],
+    canReclaim: false,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    actionLabel: '受保护',
+    reason: '绑定启用中的定时任务',
+    updatedAt: Date.now() - 600_000
+  },
+  {
+    id: 'agent:chat-codex-ambiguous',
+    kind: 'chat',
+    tier: 'PROTECTED',
+    baseTier: 'PROTECTED',
+    title: 'Codex 归因待核验支线',
+    subtitle: 'codex · done',
+    worktreeId: 'wt-codex-ambig',
+    worktreePath: 'F:/worktrees/codex-ambig',
+    agent: 'codex',
+    memoryBytes: 510 * MB,
+    cpuPct: 0,
+    pinned: false,
+    shields: [],
+    canReclaim: false,
+    canHibernatePid: false,
+    attributionAmbiguous: true,
+    actionLabel: '归因不明',
+    reason: 'Codex 进程归因未满足四项安全条件',
+    updatedAt: Date.now() - 950_000
+  },
+  {
+    id: 'holdout:wt-dirty-feature',
+    kind: 'worktree_holdout',
+    tier: 'T2',
+    baseTier: 'T2',
+    title: 'feature-memory-audit (未提交改动)',
+    subtitle: 'F:/worktrees/feature-memory-audit',
+    worktreeId: 'wt-dirty-feature',
+    worktreePath: 'F:/worktrees/feature-memory-audit',
+    agent: null,
+    memoryBytes: 0,
+    cpuPct: 0,
+    pinned: false,
+    shields: [{ kind: 'unsaved_assets', label: '未保存资产', detail: '存在未提交改动与 4 个忽略文件' }],
+    canReclaim: false,
+    canHibernatePid: false,
+    attributionAmbiguous: false,
+    actionLabel: '查看工作树/差异',
+    reason: '仅支持只读体检与跳转工作区或打开未提交 Diff，严禁删除工作树',
+    updatedAt: null
+  }
+]
+let memoryHistory = [
+  {
+    id: 'hist-init-1',
+    at: Date.now() - 320_000,
+    trigger: 'auto_t0',
+    targetId: 'tab:page-prev-0',
+    title: 'chat-scratch · 旧预览页 v0',
+    tier: 'T0',
+    freedBytes: 210 * MB,
+    ok: true,
+    detail: '已关闭旧 chat-scratch 预览页签'
+  }
+]
+
+function projectMemoryItem(raw) {
+  const pinned = memoryPinnedIds.has(raw.id)
+  const baseShields = raw.shields.filter(s => !(s.kind === 'core_focus_or_pinned' && s.detail === '用户已钉住'))
+  const shields = pinned ? [...baseShields, { kind: 'core_focus_or_pinned', label: '焦点或钉住', detail: '用户已钉住' }] : baseShields
+  const blocked = shields.length > 0 || raw.baseTier === 'T2' || raw.attributionAmbiguous
+  const tier = raw.baseTier === 'T2' ? 'T2' : (shields.length > 0 ? 'PROTECTED' : raw.baseTier)
+  const canReclaim = !blocked && (tier === 'T0' || tier === 'T1')
+  const { baseTier: _omit, ...rest } = raw
+  return {
+    ...rest,
+    tier,
+    pinned,
+    shields,
+    canReclaim,
+    canHibernatePid: raw.canHibernatePid && !blocked,
+    actionLabel: raw.baseTier === 'T2' ? raw.actionLabel : (shields.length > 0 ? '受保护' : raw.actionLabel)
+  }
+}
+
+function buildMemorySummary(items) {
+  const hostTotalBytes = 32 * GB
+  const orcaAppBytes = 9.4 * GB
+  const orcaAgentBytes = items.reduce((sum, item) => sum + (item.memoryBytes || 0), 0) + 2.3 * GB
+  const orcaTotalBytes = orcaAppBytes + orcaAgentBytes
+  const hostUsedBytes = Math.min(hostTotalBytes, 14.2 * GB + orcaAgentBytes)
+  const hostUsagePct = Number(((hostUsedBytes / hostTotalBytes) * 100).toFixed(1))
+  const t0 = items.filter(i => i.tier === 'T0')
+  const t1 = items.filter(i => i.tier === 'T1')
+  const t2 = items.filter(i => i.tier === 'T2')
+  return {
+    hostTotalBytes,
+    hostUsedBytes,
+    hostUsagePct,
+    orcaTotalBytes,
+    orcaAppBytes,
+    orcaAgentBytes,
+    reclaimableBytes: items.filter(i => i.canReclaim).reduce((s, i) => s + i.memoryBytes, 0),
+    t0Count: t0.length,
+    t0Bytes: t0.reduce((s, i) => s + i.memoryBytes, 0),
+    t1Count: t1.length,
+    t1Bytes: t1.reduce((s, i) => s + i.memoryBytes, 0),
+    t2Count: t2.length,
+    shieldedCount: items.filter(i => i.shields.length > 0).length,
+    totalFreedBytes: memoryTotalFreedBytes,
+    lastScanAt: memoryLastScanAt,
+    scanning: false,
+    autoT1ThresholdPct: globalSettings.memoryAutoT1ThresholdPct,
+    pressureActive: hostUsagePct >= globalSettings.memoryAutoT1ThresholdPct
+  }
+}
+
+function buildMemoryState() {
+  const items = memoryItems.map(projectMemoryItem)
+  return {
+    summary: buildMemorySummary(items),
+    items,
+    history: memoryHistory.slice(-40),
+    pinnedIds: [...memoryPinnedIds],
+    revision: memoryRevision
+  }
+}
+
 function emit(name, value) {
   for (const client of clients) client.write(`event: ${name}\ndata: ${JSON.stringify(value)}\n\n`)
 }
 function statePayload() {
-  return { revision, guardRevision: revision, scanning: false, globalSettings, globalSettingsRevision }
+  return { revision, guardRevision: revision, scanning: false, globalSettings, globalSettingsRevision, memorySummary: buildMemoryState().summary }
 }
 function botSyncStatus() {
   return { syncedBots: config.botInjection.enabled ? 3 : 0, totalBots: 3, watching: true, lastError: null }
@@ -276,7 +599,96 @@ function request(name, input) {
       globalOccupancy: FIXTURE_PROFILES.codex.occupancyBreakdown,
       depthCounts: { deep_long: 3, over_threshold: 1, medium_normal: 1 }
     }
-    return { globalSettings, globalSettingsRevision, sessions: pagedSessions, totalMatches: sessions.length, page, pageSize, scanning: false, summary }
+    return { globalSettings, globalSettingsRevision, sessions: pagedSessions, totalMatches: sessions.length, page, pageSize, scanning: false, summary, memorySummary: buildMemoryState().summary }
+  }
+  if (name === 'memory.getState') return buildMemoryState()
+  if (name === 'memory.refresh') {
+    memoryLastScanAt = Date.now()
+    memoryRevision++
+    const next = buildMemoryState()
+    emit('memory.changed', next)
+    emit('state', statePayload())
+    return next
+  }
+  if (name === 'memory.setPin') {
+    const id = String(input?.id || '').trim()
+    if (!id) throw Object.assign(new Error('目标资源 ID 无效'), { code: 'invalid_params' })
+    if (input?.pinned) memoryPinnedIds.add(id)
+    else memoryPinnedIds.delete(id)
+    memoryRevision++
+    const next = buildMemoryState()
+    emit('memory.changed', next)
+    emit('state', statePayload())
+    return next
+  }
+  if (name === 'memory.reclaimOne') {
+    const id = String(input?.id || '').trim()
+    const current = buildMemoryState()
+    const target = current.items.find(i => i.id === id)
+    if (!target || !target.canReclaim || target.shields.length > 0) {
+      return { ok: false, reclaimedCount: 0, freedBytes: 0, skippedCount: 1, entries: [], state: current }
+    }
+    memoryItems = memoryItems.filter(i => i.id !== id)
+    memoryTotalFreedBytes += target.memoryBytes
+    const entry = {
+      id: `${Date.now()}-${id}`,
+      at: Date.now(),
+      trigger: 'manual_one',
+      targetId: id,
+      title: target.title,
+      tier: target.tier,
+      freedBytes: target.memoryBytes,
+      ok: true,
+      detail: target.tier === 'T1' ? '已安全休眠进程并保留全部聊天记录' : `已完成 ${target.actionLabel}`
+    }
+    memoryHistory = [...memoryHistory, entry].slice(-40)
+    memoryRevision++
+    const next = buildMemoryState()
+    emit('memory.changed', next)
+    emit('state', statePayload())
+    return { ok: true, reclaimedCount: 1, freedBytes: target.memoryBytes, skippedCount: 0, entries: [entry], state: next }
+  }
+  if (name === 'memory.reclaimSmart') {
+    const includeT1 = input?.includeT1 !== false
+    const current = buildMemoryState()
+    const targets = current.items.filter(i => i.canReclaim && i.shields.length === 0 && (i.tier === 'T0' || (includeT1 && i.tier === 'T1')))
+    const entries = []
+    let freedBytes = 0
+    for (const target of targets) {
+      memoryItems = memoryItems.filter(i => i.id !== target.id)
+      freedBytes += target.memoryBytes
+      memoryTotalFreedBytes += target.memoryBytes
+      entries.push({
+        id: `${Date.now()}-${target.id}`,
+        at: Date.now(),
+        trigger: 'manual_smart',
+        targetId: target.id,
+        title: target.title,
+        tier: target.tier,
+        freedBytes: target.memoryBytes,
+        ok: true,
+        detail: target.tier === 'T1' ? '已安全休眠进程并保留全部聊天记录' : `已完成 ${target.actionLabel}`
+      })
+    }
+    if (entries.length) {
+      memoryHistory = [...memoryHistory, ...entries].slice(-40)
+      memoryRevision++
+    }
+    const next = buildMemoryState()
+    emit('memory.changed', next)
+    emit('state', statePayload())
+    return { ok: true, reclaimedCount: entries.length, freedBytes, skippedCount: 0, entries, state: next }
+  }
+  if (name === 'memory.openHoldout') {
+    const id = String(input?.id || '').trim()
+    const mode = input?.mode === 'diff' ? 'diff' : 'workspace'
+    const target = buildMemoryState().items.find(i => i.id === id && i.kind === 'worktree_holdout')
+    if (!target) return { ok: false, opened: false, detail: '未找到受保护工作树' }
+    return {
+      ok: true,
+      opened: true,
+      detail: mode === 'diff' ? `已打开未提交改动 Diff (${target.worktreePath})` : `已跳转打开工作区 (${target.title})`
+    }
   }
   if (name === 'settings.get') return { globalSettings, globalSettingsRevision }
   if (name === 'settings.patch') {
@@ -292,6 +704,9 @@ function request(name, input) {
       emit('dispatch.config.changed', config)
     }
     emit('settings.changed', { globalSettings, globalSettingsRevision })
+    if (prev.memoryAutoT1ThresholdPct !== globalSettings.memoryAutoT1ThresholdPct) {
+      emit('memory.changed', buildMemoryState())
+    }
     emit('state', statePayload())
     return { globalSettings, globalSettingsRevision }
   }
@@ -304,6 +719,7 @@ function request(name, input) {
       emit('dispatch.config.changed', config)
     }
     emit('settings.changed', { globalSettings, globalSettingsRevision })
+    emit('memory.changed', buildMemoryState())
     emit('state', statePayload())
     return { globalSettings, globalSettingsRevision }
   }
@@ -360,7 +776,7 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }); res.write(': ready\n\n'); clients.add(res); res.on('close', () => clients.delete(res)); return
     }
     if (path === '/calls') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(calls)); return }
-    if (path === '/storm') { emit('guard.changed', { revision }); emit('dispatch.config.changed', config); emit('state', statePayload()); res.end('{}'); return }
+    if (path === '/storm') { emit('guard.changed', { revision }); emit('dispatch.config.changed', config); emit('memory.changed', buildMemoryState()); emit('state', statePayload()); res.end('{}'); return }
     if (path === '/toggle-settings') {
       let body = ''; for await (const chunk of req) body += chunk
       let payload = {}

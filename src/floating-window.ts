@@ -317,7 +317,8 @@ const FROZEN_SSE_EVENTS = new Set([
   'dispatch.botSync.changed',
   'kernel.models.changed',
   'settings.changed',
-  'memory.changed'
+  'memory.changed',
+  'mcpHub.changed'
 ])
 
 export function createFloatingHttpServer(options: {
@@ -978,6 +979,8 @@ public sealed class OmtcHostWindow : IDisposable {
   [DllImport("user32.dll")] static extern bool EndPaint(IntPtr h, ref PaintInfo info);
   [DllImport("user32.dll")] static extern int FillRect(IntPtr dc, ref OmtcWindow.RECT rect, IntPtr brush);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int DrawText(IntPtr dc, string text, int count, ref OmtcWindow.RECT rect, uint flags);
+  [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int pvAttribute, int cbAttribute);
+  [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr hwnd, IntPtr hrgn, bool redraw);
   [DllImport("gdi32.dll")] static extern IntPtr CreateSolidBrush(uint color);
   [DllImport("gdi32.dll")] static extern IntPtr CreatePen(int style, int width, uint color);
   [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr handle);
@@ -1005,7 +1008,9 @@ public sealed class OmtcHostWindow : IDisposable {
   OmtcWindow.RECT insets, resizeStart;
   uint dpi = 96, insetsDpi = 96;
   int hover = -1, pressed = -1, resizeHit, resizeStartY, layoutWidth, layoutHeight, layoutTitleHeight;
-  bool sizing, topmost, measuredInsets, settingsOpen;
+  int fallbackRgnWidth, fallbackRgnHeight;
+  uint fallbackRgnDpi;
+  bool sizing, topmost, measuredInsets, settingsOpen, useFallbackCornerRgn;
 
   public IntPtr Handle { get { return handle; } }
   public bool HasEdge { get { return OmtcWindow.IsWindow(edge); } }
@@ -1038,6 +1043,7 @@ public sealed class OmtcHostWindow : IDisposable {
         bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
       if (handle == IntPtr.Zero) throw new Win32Exception();
       dpi = Math.Max(96u, OmtcWindow.GetDpiForWindow(handle));
+      ApplyWindowCornerPreference(handle);
       clip = CreateWindowEx(0, "STATIC", "", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         0, 0, 0, 0, handle, IntPtr.Zero, instance, IntPtr.Zero);
       if (clip == IntPtr.Zero) throw new Win32Exception();
@@ -1146,10 +1152,39 @@ public sealed class OmtcHostWindow : IDisposable {
       outer.Right - content.Right == viewport.Right && outer.Bottom - content.Bottom == viewport.Bottom;
   }
 
+  void ApplyWindowCornerPreference(IntPtr hwnd) {
+    useFallbackCornerRgn = false;
+    try {
+      int preference = 2; // DWMWCP_ROUND
+      int hr = DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, ref preference, Marshal.SizeOf(typeof(int)));
+      if (hr == 0) return;
+    } catch { }
+    useFallbackCornerRgn = true;
+    UpdateFallbackCornerRegion(hwnd);
+  }
+
+  void UpdateFallbackCornerRegion(IntPtr hwnd) {
+    if (!useFallbackCornerRgn || hwnd == IntPtr.Zero) return;
+    OmtcWindow.RECT client;
+    if (!OmtcWindow.GetClientRect(hwnd, out client) || client.Right <= 0 || client.Bottom <= 0) return;
+    if (fallbackRgnWidth == client.Right && fallbackRgnHeight == client.Bottom && fallbackRgnDpi == dpi) return;
+    int diameter = Math.Max(2, Px(16)); // 8 DIP corner radius fallback for legacy Win10
+    IntPtr region = CreateRoundRectRgn(0, 0, client.Right + 1, client.Bottom + 1, diameter, diameter);
+    if (region == IntPtr.Zero) return;
+    if (SetWindowRgn(hwnd, region, true) == 0) {
+      DeleteObject(region);
+    } else {
+      fallbackRgnWidth = client.Right;
+      fallbackRgnHeight = client.Bottom;
+      fallbackRgnDpi = dpi;
+    }
+  }
+
   void Layout(IntPtr hwnd) {
     if (clip == IntPtr.Zero) return;
     OmtcWindow.RECT client;
     if (!OmtcWindow.GetClientRect(hwnd, out client)) return;
+    if (useFallbackCornerRgn) UpdateFallbackCornerRegion(hwnd);
     int titleHeight = Px(36), height = Math.Max(1, client.Bottom - titleHeight);
     if (layoutWidth != client.Right || layoutHeight != client.Bottom || layoutTitleHeight != titleHeight) {
       layoutWidth = client.Right; layoutHeight = client.Bottom; layoutTitleHeight = titleHeight;
@@ -1194,7 +1229,7 @@ public sealed class OmtcHostWindow : IDisposable {
     if (message == 0x000F) {
       PaintInfo paint;
       IntPtr dc = BeginPaint(hwnd, out paint);
-      try { Fill(dc, paint.Paint, 0x0a0a0a); }
+      try { Fill(dc, paint.Paint, 0x0f1115); }
       finally { EndPaint(hwnd, ref paint); }
       return IntPtr.Zero;
     }
@@ -1371,10 +1406,11 @@ public sealed class OmtcHostWindow : IDisposable {
     try {
       OmtcWindow.RECT area;
       OmtcWindow.GetClientRect(hwnd, out area);
-      Fill(dc, Box(0, 0, area.Right, Px(36)), 0x101010);
-      Fill(dc, Box(0, Px(35), area.Right, Px(1)), 0x212121);
+      Fill(dc, Box(0, 0, area.Right, area.Bottom), 0x0f1115);
+      Fill(dc, Box(0, 0, area.Right, Px(36)), 0x161a22);
+      Fill(dc, Box(0, Px(35), area.Right, Px(1)), 0x2b3140);
       SetBkMode(dc, 1);
-      var brandPen = CreatePen(0, Math.Max(1, Px(1)), Color(0xf0f0f0u));
+      var brandPen = CreatePen(0, Math.Max(1, Px(1)), Color(0xf3f4f6u));
       if (brandPen != IntPtr.Zero) {
         var oldBrand = SelectObject(dc, brandPen);
         try {
@@ -1384,24 +1420,24 @@ public sealed class OmtcHostWindow : IDisposable {
           Stroke(dc, bx, by, 8,10, 11,10);
         } finally { SelectObject(dc, oldBrand); DeleteObject(brandPen); }
       }
-      Text(dc, Box(Px(31), 0, Px(38), Px(36)), "omtc", 14, 0xf0f0f0);
+      Text(dc, Box(Px(31), 0, Px(38), Px(36)), "omtc", 14, 0xf3f4f6);
       var badge = Box(Px(68), Px(9), Px(52), Px(18));
-      FillRoundedBox(dc, badge, 6, 0x262626u, 0x212121u);
-      Text(dc, badge, version, 11, 0xacacac, 0x825);
+      FillRoundedBox(dc, badge, 6, 0x1f2430u, 0x2b3140u);
+      Text(dc, badge, version, 11, 0x9ca3af, 0x825);
       for (int button = 0; button < ButtonCount; button++) {
         int left = area.Right - (ButtonCount - button) * Px(36), x = left + Px(10), y = Px(10);
         bool active = button == hover || button == pressed || (button == 0 && settingsOpen) || (button == 2 && topmost);
         if (active) {
-          uint bg = pressed == button ? (button == 4 ? 0x404040u : 0x2c2c2cu) :
-            ((button == 0 && settingsOpen) || (button == 2 && topmost) ? (hover == button ? 0x303030u : 0x262626u) : 0x212121u);
+          uint bg = pressed == button ? (button == 4 ? 0x3a4152u : 0x2b3140u) :
+            ((button == 0 && settingsOpen) || (button == 2 && topmost) ? (hover == button ? 0x252b38u : 0x1f2430u) : 0x252b38u);
           if (button == 0) {
-            uint border = settingsOpen ? 0x3a3a3au : bg;
+            uint border = settingsOpen ? 0x3b4354u : bg;
             FillRoundedBox(dc, Box(left + Px(4), Px(4), Px(28), Px(28)), 6, bg, border);
           } else {
             Fill(dc, Box(left, 0, Px(36), Px(35)), bg);
           }
         }
-        var pen = CreatePen(0, Math.Max(1, Px(1)), Color(active ? 0xffffffu : 0xacacacu));
+        var pen = CreatePen(0, Math.Max(1, Px(1)), Color(active ? 0xf3f4f6u : 0x9ca3afu));
         if (pen != IntPtr.Zero) {
           var old = SelectObject(dc, pen);
           try {

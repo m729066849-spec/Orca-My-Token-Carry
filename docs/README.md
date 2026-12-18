@@ -1,6 +1,13 @@
-# omtc v0.7.0
+# omtc v0.8.0
 
-omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` 插件 ID 与既有配置），点击右下角状态栏 `omtc` 胶囊即可单实例 Toggle 独立悬浮窗。页面通过本机 `127.0.0.1` 回环 HTTP + SSE 驱动，全面对齐 Orca `.dark` 视觉体系且零外部网络依赖。
+omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` 插件 ID 与既有配置），点击右下角状态栏 `omtc` 胶囊即可单实例 Toggle 独立悬浮窗。页面通过本机 `127.0.0.1` 回环 HTTP + SSE 驱动，采用柔和灰黑石板暗色视觉体系且零外部网络依赖。
+
+## v0.8.0 三端 MCP 实时共享中枢、单行 7 页签导航与灰黑圆角皮肤
+
+- **单行 7 页签紧致顶栏（零改 `panel.html`）**：保持 `src/panel.html` 100 个静态 DOM ID 与 4 个静态 `data-tab` 零改动，取消第二行工具栏，动态拼装单行 7 等宽网格页签 `总览 | 压缩 | 内存 | MCP | 路由 | 编排 | 设置`；既有 `#btn-guard-toggle` 实节点平滑迁入「压缩」页顶部独立总控行，原生顶栏齿轮按钮与第 7 页签「设置」双向同步并记忆返回前一页签，`480×820` 与 `375×820` 双视口零横向溢出。
+- **三端 MCP 实时共享中枢与 Stdio 进程复用**：通过独立本机回环守护进程（`mcp/omtc-mcp-hub.mjs`，默认端口 `18971`，拒绝 `Origin` / `Sec-Fetch-Site` / `OPTIONS` / 非法 `Host`）对 Claude（`~/.claude.json` 含 `projects[*]`）、Codex（`~/.codex/config.toml` 完整保留 BOM / CRLF / 注释）与 Antigravity（`~/.gemini/antigravity/mcp_config.json`）中可池化的全局 stdio MCP 实施单子进程共享复用，支持多会话并发同 `id` 路由重写零串包、单次 `initialize` 与 `tools/list` 缓存、崩溃指数退避透明自愈，以及「超时空闲 + 无存活三端客户端」双条件 `0 MB` 自动休眠。
+- **智能豁免隔离与防死锁 WAL 哨兵**：自动豁免 `omtc-orchestration`、`orca mcp stdio-bridge`、`node_repl`、相对路径/工作区变量命令、私有上下文环境变量及原生远程 HTTP/SSE 服务；接管前先写原子 WAL 备份账本，停用、卸载或 Orca 进程退出/崩溃时由哨兵外科手术式无损还原原始 stdio 段并保留客户端运行期间新写入的其他字段；UI 脱敏展示原生命令与共享端点对比，零凭据泄露。
+- **柔和灰黑石板皮肤与原生窗口适度圆角**：主背景升级为 `#0f1115`、顶栏与卡片升级为 `#161a22`、次级嵌块与按钮升级为 `#1f2430` / `#212633`、边框升级为 `#2b3140`；原生宿主窗口（`OmtcHostWindow`）绝对保留 `"omtc"` 品牌标题与版本号徽章，优先调用 Win11 `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND)` 硬件抗锯齿圆角并在旧系统自动回退 `8 DIP` 圆角区域；设置页增量追加「MCP 共享中枢与防死锁哨兵」第 4 组配置。
 
 ## v0.7.0 Orca 窗口与驻留会话智能内存管家
 
@@ -76,15 +83,16 @@ omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` �
    - 导出抽屉预取 `omcz-routes.v1`（自动剥离模型路由组前缀），支持同步保存或一键复制；导入支持文件选择/文本粘贴与三层智能匹配并标红空选未匹配项；一键生成脱敏会话摘要 `~/.orca/omcz-session-digest.json` 与提示词并监听 `~/.orca/omcz-agent-routes.json`。
 5. **自动与手动压缩（三端独立规则）**：
    - 分别为 Antigravity、Codex、Claude 保存规则：默认为 **160k / 35轮、200k / 50轮、240k / 50轮**（轮次触发需当前上下文 ≥50k，默认冷却 180 秒 / 8 轮）。
-   - 总闸暂停全部自动动作与提醒，保留三端规则。Manifest 版本为 `0.7.0`，沿用原有 `contributes` 与 9 项权限以支持免重授权热更新。
+   - 总闸暂停全部自动动作与提醒，保留三端规则。Manifest 版本为 `0.8.0`，沿用原有 `contributes` 与 9 项权限以支持免重授权热更新。
 
 ## 隔离夹具与开发校验
 
-隔离布局夹具可运行 `node test/guard-ui-server.mjs`，在打印的回环地址以 `480×820` 和 `375×820` 视口检查总览排序、三处累计用量、静默倒计时、预设保存和 Codex 智能让位。夹具状态保存在内存中。
+隔离布局夹具可运行 `node test/guard-ui-server.mjs`，在打印的回环地址以 `480×820` 和 `375×820` 视口检查单行 7 页签、MCP 共享中枢交互、总览排序、三处累计用量、静默倒计时、预设保存和 Codex 智能让位。夹具状态保存在内存中。
 
 ```powershell
 node --check src/panel-ui.js
 node --check mcp/omtc-orchestration.mjs
+node --check mcp/omtc-mcp-hub.mjs
 node --check test/guard-ui-server.mjs
 orca plugin types .
 orca plugin validate . --json

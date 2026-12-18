@@ -59,6 +59,7 @@ import {
   type KernelCatalog,
   type LedgerPage,
   type LedgerQuery,
+  type McpHubState,
   type OmczRoutesExportPayload,
   type OpenSessionResult,
   type RoutesImportResult,
@@ -68,6 +69,7 @@ import {
   type StateBroadcastPayload
 } from './protocol'
 import { createMemoryManager, type MemoryCollectorAdapter, type MemoryExecutionAdapter, type MemoryManager } from './memory-manager'
+import { createMcpHubManager, type McpHubManager, type McpHubManagerDeps } from './mcp-hub-manager'
 
 export { RULE_MARKER }
 export type { FloatingBounds, FloatingLayoutResetMode, FloatingWindowController, FloatingWindowPrefs, FloatingWindowSnapshot } from './floating-window'
@@ -92,6 +94,7 @@ const STORAGE_COMPACT_RULES = 'compactRulesByAgent'
 const STORAGE_CODEX_MANAGED = 'compactCodexNativeManaged'
 const STORAGE_GLOBAL_SETTINGS = 'globalSettings'
 const STORAGE_MEMORY = 'memoryGovernance'
+const STORAGE_MCP_HUB = 'mcpHub'
 const COMPACT_ACCEPTED_DETAIL = '已自动下发 /compact 指令（渠道已接收，当前轮收尾执行）'
 const COMPACT_ASSIST_DETAIL = '请在原生 Chat 输入框粘贴 /compact 并回车执行压缩'
 
@@ -131,6 +134,9 @@ export type WorkerDeps = {
   memoryAdapter?: MemoryCollectorAdapter
   memoryExecution?: MemoryExecutionAdapter
   enableBackgroundMemoryScan?: boolean
+  mcpHubManager?: McpHubManager
+  mcpHubDeps?: McpHubManagerDeps
+  enableBackgroundMcpHub?: boolean
 }
 
 function normalizeRules(raw: unknown): RoutingRule[] {
@@ -415,6 +421,25 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       }
     } : {})
   })
+  const backgroundMcpHubEnabled = deps.enableBackgroundMcpHub === true || (
+    deps.enableBackgroundMcpHub !== false &&
+    !deps.files && !deps.kernel && !deps.kernelDeps &&
+    !deps.analysisHome && !deps.codexConfigPath && !deps.orcaBotsDir &&
+    !deps.floating && !deps.memoryAdapter && !deps.memoryManager &&
+    !deps.mcpHubManager && !deps.mcpHubDeps
+  )
+  let mcpHubBootTimer: ReturnType<typeof setTimeout> | undefined
+  let mcpHubPersistence = Promise.resolve()
+  let lastPublishedMcpHubRef: McpHubState | undefined
+  const mcpHubManager = deps.mcpHubManager ?? createMcpHubManager({
+    settings: () => globalSettings,
+    now,
+    enableBackground: backgroundMcpHubEnabled,
+    workspaceRoots: () => workspaces.filter(localWorkspace).map(w => w.path).filter(Boolean),
+    onStateChange: () => publishMcpHub(),
+    log: message => orca.log(message),
+    ...deps.mcpHubDeps
+  })
 
   let history: HostResult<'agent.listSessions'>['sessions'] = []
   let workspaces: HostResult<'workspace.list'>['workspaces'] = []
@@ -547,8 +572,25 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       scanning,
       globalSettings,
       globalSettingsRevision,
-      memorySummary: memoryManager.getSummary()
+      memorySummary: memoryManager.getSummary(),
+      mcpHubSummary: mcpHubManager.getSummary()
     }
+  }
+
+  function persistMcpHub(): void {
+    const payload = mcpHubManager.snapshotStorage()
+    mcpHubPersistence = mcpHubPersistence.then(() => orca.storage.set(STORAGE_MCP_HUB, payload as unknown as JsonValue)).catch(error => {
+      if (!signal.aborted) logError('MCP 共享中枢状态保存', error)
+    })
+  }
+
+  function publishMcpHub(): void {
+    if (signal.aborted) return
+    const next = mcpHubManager.getState()
+    if (lastPublishedMcpHubRef === next) return
+    lastPublishedMcpHubRef = next
+    bridge.events.emit('mcpHub.changed', next)
+    emitStateBroadcast()
   }
 
   function persistMemory(): void {
@@ -592,6 +634,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         bridge.events.emit('dispatch.changed', { revision: ++revision })
         bridge.events.emit('guard.changed', { revision: ++guardRevision })
         bridge.events.emit('memory.changed', memoryManager.getState())
+        bridge.events.emit('mcpHub.changed', mcpHubManager.getState())
       }
     }
   }
@@ -853,7 +896,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         if (!signal.aborted) logError('全局设置同步保存', error)
       })
     }
-    bridge.events.emit('settings.changed', { globalSettings, globalSettingsRevision })
+    bridge.events.emit('settings.changed', {
+      globalSettings,
+      globalSettingsRevision,
+      memorySummary: memoryManager.getSummary(),
+      mcpHubSummary: mcpHubManager.getSummary()
+    })
   }
 
   async function applyGlobalSettings(
@@ -863,7 +911,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const previous = globalSettings
     const next = normalizeGlobalSettings(nextInput, previous)
     if (JSON.stringify(previous) === JSON.stringify(next)) {
-      return { globalSettings, globalSettingsRevision }
+      return {
+        globalSettings,
+        globalSettingsRevision,
+        memorySummary: memoryManager.getSummary(),
+        mcpHubSummary: mcpHubManager.getSummary()
+      }
     }
     await orca.storage.set(STORAGE_GLOBAL_SETTINGS, next as unknown as JsonValue)
     globalSettings = next
@@ -906,6 +959,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       bridge.events.emit('dispatch.changed', { revision: ++revision })
       bridge.events.emit('guard.changed', { revision: ++guardRevision })
       bridge.events.emit('memory.changed', memoryManager.getState())
+      bridge.events.emit('mcpHub.changed', mcpHubManager.getState())
     }
 
     if (previous.historyWindowDays !== next.historyWindowDays) {
@@ -929,12 +983,29 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       rescheduleMemoryTimer()
     }
 
-    publish(true)
-    bridge.events.emit('settings.changed', { globalSettings, globalSettingsRevision })
     if (previous.memoryAutoT1ThresholdPct !== next.memoryAutoT1ThresholdPct) {
       bridge.events.emit('memory.changed', memoryManager.getState())
     }
-    return { globalSettings, globalSettingsRevision }
+    if (
+      previous.mcpHubEnabled !== next.mcpHubEnabled ||
+      previous.mcpHubAutoTakeover !== next.mcpHubAutoTakeover ||
+      previous.mcpHubPort !== next.mcpHubPort ||
+      previous.mcpHubIdleMinutes !== next.mcpHubIdleMinutes
+    ) {
+      await mcpHubManager.handleSettingsChanged(previous, next, signal).catch(error => {
+        if (!signal.aborted) logError('MCP 共享中枢配置联动', error)
+      })
+      persistMcpHub()
+      publishMcpHub()
+    }
+    const settingsResult: GlobalSettingsResult = {
+      globalSettings,
+      globalSettingsRevision,
+      memorySummary: memoryManager.getSummary(),
+      mcpHubSummary: mcpHubManager.getSummary()
+    }
+    bridge.events.emit('settings.changed', settingsResult)
+    return settingsResult
   }
 
   async function syncCodexEngine(next: DispatchConfig): Promise<CodexSyncResult> {
@@ -2102,7 +2173,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const hydrate = queueSettings(async () => {
     const [
       storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime,
-      storedStageFence, storedPrompts, storedInjectionScope, storedWindow, storedGuardEnabled, storedCompactRules, storedManaged, storedBot, storedHarness, storedGlobalSettings, storedMemory
+      storedStageFence, storedPrompts, storedInjectionScope, storedWindow, storedGuardEnabled, storedCompactRules, storedManaged, storedBot, storedHarness, storedGlobalSettings, storedMemory, storedMcpHub
     ] = await Promise.all([
       orca.settings.get().catch((): Record<string, JsonValue> => ({})),
       orca.storage.get(STORAGE_RULES).catch(() => null),
@@ -2121,7 +2192,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       orca.storage.get(STORAGE_BOT_INJECTION).catch(() => null),
       orca.storage.get(STORAGE_HARNESS_INJECTION).catch(() => null),
       orca.storage.get(STORAGE_GLOBAL_SETTINGS).catch(() => null),
-      orca.storage.get(STORAGE_MEMORY).catch(() => null)
+      orca.storage.get(STORAGE_MEMORY).catch(() => null),
+      orca.storage.get(STORAGE_MCP_HUB).catch(() => null)
     ])
     if (signal.aborted) return
     const restoredWindow = await floating.restore(floatingPrefs(storedWindow))
@@ -2155,6 +2227,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (storedGlobalSettings != null && globalSettings.guardShowWaiting !== (storedSettings.guardShowWaiting === true)) {
       await orca.settings.set('guardShowWaiting', globalSettings.guardShowWaiting).catch(error => logError('guardShowWaiting 初始化同步', error))
     }
+    mcpHubManager.hydrate(storedMcpHub)
     const hydrated = normalizeConfig({
       ...storedSettings,
       guardShowWaiting: globalSettings.guardShowWaiting,
@@ -2181,6 +2254,20 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         })
       }, 1500)
       ;(memoryBootTimer as unknown as { unref?: () => void }).unref?.()
+    }
+    if (backgroundMcpHubEnabled && globalSettings.mcpHubEnabled && !signal.aborted) {
+      clearTimeout(mcpHubBootTimer)
+      mcpHubBootTimer = setTimeout(() => {
+        mcpHubBootTimer = undefined
+        if (signal.aborted || !globalSettings.mcpHubEnabled) return
+        void mcpHubManager.rescan({ applyTakeover: globalSettings.mcpHubAutoTakeover, signal }).then(() => {
+          persistMcpHub()
+          publishMcpHub()
+        }).catch(error => {
+          if (!signal.aborted) logError('mcpHub.bootScan', error)
+        })
+      }, 1200)
+      ;(mcpHubBootTimer as unknown as { unref?: () => void }).unref?.()
     }
   })
 
@@ -2252,7 +2339,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       page,
       pageSize,
       scanning,
-      memorySummary: memoryManager.getSummary()
+      memorySummary: memoryManager.getSummary(),
+      mcpHubSummary: mcpHubManager.getSummary()
     }
   })
 
@@ -2400,7 +2488,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   bridge.rpc.register('settings.get', async () => {
     await ready
-    return { globalSettings, globalSettingsRevision }
+    return {
+      globalSettings,
+      globalSettingsRevision,
+      memorySummary: memoryManager.getSummary(),
+      mcpHubSummary: mcpHubManager.getSummary()
+    }
   })
 
   bridge.rpc.register('settings.patch', async input => {
@@ -2597,6 +2690,64 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return memoryManager.openItem(input.id.trim(), input.mode === 'diff' ? 'diff' : 'default', { signal: reqSignal })
   })
 
+  bridge.rpc.register('mcpHub.getState', () => {
+    return mcpHubManager.getState()
+  })
+
+  bridge.rpc.register('mcpHub.rescan', async (input, { signal: requestSignal }) => {
+    await hydrate.catch(() => {})
+    const reqSignal = AbortSignal.any([signal, requestSignal])
+    const applyTakeover = typeof input?.applyTakeover === 'boolean'
+      ? input.applyTakeover
+      : globalSettings.mcpHubEnabled && globalSettings.mcpHubAutoTakeover
+    const next = await mcpHubManager.rescan({ applyTakeover, signal: reqSignal })
+    persistMcpHub()
+    publishMcpHub()
+    return next
+  })
+
+  bridge.rpc.register('mcpHub.setServerEnabled', async (input, { signal: requestSignal }) => {
+    if (!input || typeof input.id !== 'string' || !input.id.trim() || typeof input.enabled !== 'boolean') {
+      throw Object.assign(new Error('目标 MCP 服务参数无效'), { code: 'invalid_params' })
+    }
+    await hydrate.catch(() => {})
+    const reqSignal = AbortSignal.any([signal, requestSignal])
+    const res = await mcpHubManager.setServerEnabled(input.id.trim(), input.enabled, reqSignal)
+    persistMcpHub()
+    publishMcpHub()
+    return res
+  })
+
+  bridge.rpc.register('mcpHub.hibernateServer', async (input, { signal: requestSignal }) => {
+    if (!input || typeof input.id !== 'string' || !input.id.trim()) {
+      throw Object.assign(new Error('目标 MCP 服务 ID 无效'), { code: 'invalid_params' })
+    }
+    await hydrate.catch(() => {})
+    const reqSignal = AbortSignal.any([signal, requestSignal])
+    const res = await mcpHubManager.hibernateServer(input.id.trim(), reqSignal)
+    persistMcpHub()
+    publishMcpHub()
+    return res
+  })
+
+  bridge.rpc.register('mcpHub.restoreNative', async (_input, { signal: requestSignal }) => {
+    await hydrate.catch(() => {})
+    const reqSignal = AbortSignal.any([signal, requestSignal])
+    const res = await mcpHubManager.restoreNative(reqSignal)
+    persistMcpHub()
+    publishMcpHub()
+    return res
+  })
+
+  bridge.rpc.register('mcpHub.applyTakeover', async (_input, { signal: requestSignal }) => {
+    await hydrate.catch(() => {})
+    const reqSignal = AbortSignal.any([signal, requestSignal])
+    const res = await mcpHubManager.applyTakeover(reqSignal)
+    persistMcpHub()
+    publishMcpHub()
+    return res
+  })
+
   function refresh(): { scanning: boolean } {
     void refreshHost(true).catch(error => {
       if (!signal.aborted) logError('dispatch.refresh host', error)
@@ -2688,8 +2839,14 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       return stopping ??= (async () => {
         controller.abort()
         floatingHttp.closeAllSse()
+        clearTimeout(mcpHubBootTimer)
+        mcpHubBootTimer = undefined
         try {
-          await Promise.all([floatingHttp.close(), botSync.close()])
+          await Promise.all([
+            floatingHttp.close(),
+            botSync.close(),
+            within(mcpHubManager.handleWorkerDispose({ restoreImmediately: !globalSettings.mcpHubEnabled }), 1200, () => {})
+          ])
         } finally {
           floatingHttp.clearSessions()
           try {
@@ -2706,6 +2863,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             clearInterval(memoryTimer)
             memoryTimer = undefined
             memoryManager.dispose?.()
+            mcpHubManager.dispose()
             for (const timer of agyRetryTimers.values()) clearTimeout(timer)
             agyRetryTimers.clear()
           }

@@ -28,7 +28,11 @@ const DEFAULT_GLOBAL_SETTINGS = {
   memoryAutoT0Enabled: true,
   memoryAutoT1Enabled: true,
   memoryAutoT1ThresholdPct: 85,
-  memoryScanIntervalSec: 90
+  memoryScanIntervalSec: 90,
+  mcpHubEnabled: true,
+  mcpHubAutoTakeover: true,
+  mcpHubPort: 18971,
+  mcpHubIdleMinutes: 15
 }
 
 function clampGlobalInt(value, fallback, min, max) {
@@ -70,7 +74,11 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
     memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
     memoryAutoT1ThresholdPct: clampGlobalInt(source.memoryAutoT1ThresholdPct, baseInt('memoryAutoT1ThresholdPct'), 65, 96),
-    memoryScanIntervalSec: clampGlobalInt(source.memoryScanIntervalSec, baseInt('memoryScanIntervalSec'), 45, 300)
+    memoryScanIntervalSec: clampGlobalInt(source.memoryScanIntervalSec, baseInt('memoryScanIntervalSec'), 45, 300),
+    mcpHubEnabled: pickBool('mcpHubEnabled'),
+    mcpHubAutoTakeover: pickBool('mcpHubAutoTakeover'),
+    mcpHubPort: clampGlobalInt(source.mcpHubPort, baseInt('mcpHubPort'), 10240, 65500),
+    mcpHubIdleMinutes: clampGlobalInt(source.mcpHubIdleMinutes, baseInt('mcpHubIdleMinutes'), 1, 240)
   }
 }
 
@@ -510,8 +518,162 @@ function buildMemoryState() {
 function emit(name, value) {
   for (const client of clients) client.write(`event: ${name}\ndata: ${JSON.stringify(value)}\n\n`)
 }
+
+let mcpHubDaemonOnline = true
+let mcpHubLedgerState = 'applied'
+let mcpHubLastScanAt = Date.now() - 8_000
+let mcpHubLastEventNote = '已自动接管 3 份配置文件至本地 MCP 共享中枢'
+let mcpHubServers = [
+  {
+    id: 'ssh-mcp-server',
+    displayName: 'ssh-mcp-server',
+    classification: 'poolable',
+    exemptReason: null,
+    enabled: true,
+    runtimeState: 'shared_running',
+    clients: ['claude', 'codex', 'agy'],
+    sources: [
+      { client: 'claude', configPath: 'C:/Users/Administrator/.claude.json', scope: 'global', currentlyPatched: true },
+      { client: 'codex', configPath: 'C:/Users/Administrator/.codex/config.toml', scope: 'global', currentlyPatched: true },
+      { client: 'agy', configPath: 'C:/Users/Administrator/.gemini/antigravity/mcp_config.json', scope: 'global', currentlyPatched: true }
+    ],
+    commandPreview: 'npx -y @fangjunjie/ssh-mcp-server --token ***',
+    sharedEndpointPreview: 'http://127.0.0.1:18971/mcp/***/ssh-mcp-server',
+    rawProcessCount: 5,
+    rawMemoryBytes: 420 * MB,
+    sharedProcessCount: 1,
+    sharedMemoryBytes: 86 * MB,
+    savedMemoryBytes: 334 * MB,
+    inFlightRequests: 1,
+    totalRoutedRequests: 48,
+    lastRpcAt: Date.now() - 15_000,
+    sharedPid: 24108
+  },
+  {
+    id: 'context7',
+    displayName: 'context7',
+    classification: 'poolable',
+    exemptReason: null,
+    enabled: true,
+    runtimeState: 'shared_hibernated',
+    clients: ['claude', 'codex'],
+    sources: [
+      { client: 'claude', configPath: 'C:/Users/Administrator/.claude.json', scope: 'global', currentlyPatched: true },
+      { client: 'codex', configPath: 'C:/Users/Administrator/.codex/config.toml', scope: 'global', currentlyPatched: true }
+    ],
+    commandPreview: 'npx -y @upstash/context7-mcp',
+    sharedEndpointPreview: 'http://127.0.0.1:18971/mcp/***/context7',
+    rawProcessCount: 3,
+    rawMemoryBytes: 240 * MB,
+    sharedProcessCount: 0,
+    sharedMemoryBytes: 0,
+    savedMemoryBytes: 240 * MB,
+    inFlightRequests: 0,
+    totalRoutedRequests: 19,
+    lastRpcAt: Date.now() - 960_000,
+    sharedPid: null
+  },
+  {
+    id: 'omtc-orchestration',
+    displayName: 'omtc-orchestration',
+    classification: 'exempt',
+    exemptReason: 'omtc-orchestration 依赖调用方工作目录与 PID 身份隔离',
+    enabled: true,
+    runtimeState: 'exempt_isolated',
+    clients: ['claude', 'codex', 'agy'],
+    sources: [
+      { client: 'claude', configPath: 'C:/Users/Administrator/.claude.json', scope: 'plugin', currentlyPatched: false }
+    ],
+    commandPreview: 'node F:/orca-dispatch-plugin/mcp/omtc-orchestration.mjs',
+    sharedEndpointPreview: null,
+    rawProcessCount: 1,
+    rawMemoryBytes: 42 * MB,
+    sharedProcessCount: 0,
+    sharedMemoryBytes: 0,
+    savedMemoryBytes: 0,
+    inFlightRequests: 0,
+    totalRoutedRequests: 0,
+    lastRpcAt: null,
+    sharedPid: null
+  },
+  {
+    id: 'orca-stdio-bridge',
+    displayName: 'orca-stdio-bridge',
+    classification: 'exempt',
+    exemptReason: '关联 Orca CLI 或 stdio-bridge，依赖当前运行上下文',
+    enabled: true,
+    runtimeState: 'exempt_isolated',
+    clients: ['codex'],
+    sources: [
+      { client: 'codex', configPath: 'C:/Users/Administrator/.codex/config.toml', scope: 'global', currentlyPatched: false }
+    ],
+    commandPreview: 'orca mcp stdio-bridge',
+    sharedEndpointPreview: null,
+    rawProcessCount: 1,
+    rawMemoryBytes: 38 * MB,
+    sharedProcessCount: 0,
+    sharedMemoryBytes: 0,
+    savedMemoryBytes: 0,
+    inFlightRequests: 0,
+    totalRoutedRequests: 0,
+    lastRpcAt: null,
+    sharedPid: null
+  }
+]
+
+function buildMcpHubState() {
+  const port = globalSettings.mcpHubPort
+  const servers = mcpHubServers.map(item => {
+    const isTakenOver = item.classification === 'poolable' && item.enabled && mcpHubDaemonOnline && mcpHubLedgerState === 'applied'
+    return {
+      ...item,
+      sharedEndpointPreview: isTakenOver ? `http://127.0.0.1:${port}/mcp/***/${item.id}` : null,
+      sources: item.sources.map(src => ({ ...src, currentlyPatched: isTakenOver }))
+    }
+  })
+  const poolable = servers.filter(s => s.classification === 'poolable')
+  const exempt = servers.filter(s => s.classification === 'exempt')
+  const activeChildCount = servers.filter(s => s.runtimeState === 'shared_running').length
+  const hibernatedChildCount = servers.filter(s => s.runtimeState === 'shared_hibernated').length
+  const savedMemoryBytes = servers.reduce((sum, s) => sum + (s.savedMemoryBytes || 0), 0)
+  const ledgerBackedUpCount = mcpHubLedgerState === 'applied'
+    ? servers.reduce((sum, s) => sum + s.sources.filter(src => src.currentlyPatched).length, 0)
+    : 0
+  return {
+    summary: {
+      enabled: globalSettings.mcpHubEnabled,
+      autoTakeover: globalSettings.mcpHubAutoTakeover,
+      daemonOnline: mcpHubDaemonOnline,
+      port,
+      managedCount: servers.length,
+      poolableCount: poolable.length,
+      exemptCount: exempt.length,
+      activeChildCount,
+      hibernatedChildCount,
+      savedMemoryBytes,
+      ledgerBackedUpCount,
+      sentinelHealthy: mcpHubDaemonOnline
+    },
+    daemonPid: mcpHubDaemonOnline ? 18971 : null,
+    orcaPid: 12044,
+    watchedConfigCount: 3,
+    ledgerState: mcpHubLedgerState,
+    lastScanAt: mcpHubLastScanAt,
+    lastEventNote: mcpHubLastEventNote,
+    servers
+  }
+}
+
 function statePayload() {
-  return { revision, guardRevision: revision, scanning: false, globalSettings, globalSettingsRevision, memorySummary: buildMemoryState().summary }
+  return {
+    revision,
+    guardRevision: revision,
+    scanning: false,
+    globalSettings,
+    globalSettingsRevision,
+    memorySummary: buildMemoryState().summary,
+    mcpHubSummary: buildMcpHubState().summary
+  }
 }
 function botSyncStatus() {
   return { syncedBots: config.botInjection.enabled ? 3 : 0, totalBots: 3, watching: true, lastError: null }
@@ -702,7 +864,108 @@ function request(name, input) {
       globalOccupancy: FIXTURE_PROFILES.codex.occupancyBreakdown,
       depthCounts: { deep_long: 3, over_threshold: 1, medium_normal: 1 }
     }
-    return { globalSettings, globalSettingsRevision, sessions: pagedSessions, totalMatches: sessions.length, page, pageSize, scanning: false, summary, memorySummary: buildMemoryState().summary }
+    return { globalSettings, globalSettingsRevision, sessions: pagedSessions, totalMatches: sessions.length, page, pageSize, scanning: false, summary, memorySummary: buildMemoryState().summary, mcpHubSummary: buildMcpHubState().summary }
+  }
+  if (name === 'mcpHub.getState') return buildMcpHubState()
+  if (name === 'mcpHub.rescan') {
+    mcpHubLastScanAt = Date.now()
+    if (input?.applyTakeover && globalSettings.mcpHubEnabled) {
+      mcpHubDaemonOnline = true
+      mcpHubLedgerState = 'applied'
+      mcpHubLastEventNote = '重新扫描并接管全部可池化 MCP 服务'
+    } else {
+      mcpHubLastEventNote = '已完成三端 MCP 配置只读扫描'
+    }
+    const next = buildMcpHubState()
+    emit('mcpHub.changed', next)
+    emit('state', statePayload())
+    return next
+  }
+  if (name === 'mcpHub.setServerEnabled') {
+    const id = String(input?.id || '').trim()
+    const enabled = Boolean(input?.enabled)
+    const target = mcpHubServers.find(s => s.id === id)
+    if (!target || target.classification !== 'poolable') {
+      const cur = buildMcpHubState()
+      return { ok: false, message: '未找到可池化 MCP 服务', state: cur }
+    }
+    target.enabled = enabled
+    if (!enabled) {
+      target.runtimeState = 'native_stdio'
+      target.sharedProcessCount = 0
+      target.sharedMemoryBytes = 0
+      target.savedMemoryBytes = 0
+      target.sharedPid = null
+      mcpHubLastEventNote = `已停用 ${id} 池化并恢复其原生 stdio 配置`
+    } else {
+      target.runtimeState = mcpHubDaemonOnline && mcpHubLedgerState === 'applied' ? 'shared_hibernated' : 'native_stdio'
+      target.savedMemoryBytes = target.runtimeState === 'shared_hibernated' ? target.rawMemoryBytes : 0
+      mcpHubLastEventNote = `已启用 ${id} 加入共享池`
+    }
+    const next = buildMcpHubState()
+    emit('mcpHub.changed', next)
+    emit('state', statePayload())
+    return { ok: true, message: enabled ? `已启用 ${id}` : `已停用 ${id} 并恢复原生 stdio`, state: next }
+  }
+  if (name === 'mcpHub.hibernateServer') {
+    const id = String(input?.id || '').trim()
+    const target = mcpHubServers.find(s => s.id === id)
+    if (!target || target.classification !== 'poolable' || !mcpHubDaemonOnline) {
+      const cur = buildMcpHubState()
+      return { ok: false, message: '目标服务当前无需休眠', state: cur }
+    }
+    target.runtimeState = 'shared_hibernated'
+    target.sharedProcessCount = 0
+    target.sharedMemoryBytes = 0
+    target.savedMemoryBytes = target.rawMemoryBytes
+    target.sharedPid = null
+    target.inFlightRequests = 0
+    mcpHubLastEventNote = `已休眠 ${id} 共享子进程 (0 MB)`
+    const next = buildMcpHubState()
+    emit('mcpHub.changed', next)
+    emit('state', statePayload())
+    return { ok: true, message: `已休眠 ${id}`, state: next }
+  }
+  if (name === 'mcpHub.restoreNative') {
+    mcpHubDaemonOnline = false
+    mcpHubLedgerState = 'native'
+    for (const item of mcpHubServers) {
+      if (item.classification === 'poolable') {
+        item.runtimeState = 'native_stdio'
+        item.sharedProcessCount = 0
+        item.sharedMemoryBytes = 0
+        item.savedMemoryBytes = 0
+        item.sharedPid = null
+        item.inFlightRequests = 0
+      }
+    }
+    mcpHubLastEventNote = '已按备份账本恢复三端原生 stdio 配置'
+    const next = buildMcpHubState()
+    emit('mcpHub.changed', next)
+    emit('state', statePayload())
+    return { ok: true, message: mcpHubLastEventNote, state: next }
+  }
+  if (name === 'mcpHub.applyTakeover') {
+    if (!globalSettings.mcpHubEnabled) {
+      const cur = buildMcpHubState()
+      return { ok: false, message: '请先开启 MCP 共享中枢总开关', state: cur }
+    }
+    mcpHubDaemonOnline = true
+    mcpHubLedgerState = 'applied'
+    for (const item of mcpHubServers) {
+      if (item.classification === 'poolable' && item.enabled) {
+        item.runtimeState = 'shared_hibernated'
+        item.sharedProcessCount = 0
+        item.sharedMemoryBytes = 0
+        item.savedMemoryBytes = item.rawMemoryBytes
+        item.sharedPid = null
+      }
+    }
+    mcpHubLastEventNote = '已完成可池化 MCP 共享接管'
+    const next = buildMcpHubState()
+    emit('mcpHub.changed', next)
+    emit('state', statePayload())
+    return { ok: true, message: mcpHubLastEventNote, state: next }
   }
   if (name === 'memory.getState') return buildMemoryState()
   if (name === 'memory.refresh') {
@@ -807,7 +1070,7 @@ function request(name, input) {
       detail: `已${target.openLabel || '跳转窗口'} (${target.title})`
     }
   }
-  if (name === 'settings.get') return { globalSettings, globalSettingsRevision }
+  if (name === 'settings.get') return { globalSettings, globalSettingsRevision, memorySummary: buildMemoryState().summary, mcpHubSummary: buildMcpHubState().summary }
   if (name === 'settings.patch') {
     const patch = input?.patch
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
@@ -820,12 +1083,35 @@ function request(name, input) {
       config.guardShowWaiting = globalSettings.guardShowWaiting
       emit('dispatch.config.changed', config)
     }
-    emit('settings.changed', { globalSettings, globalSettingsRevision })
+    if (prev.mcpHubEnabled && !globalSettings.mcpHubEnabled) {
+      mcpHubDaemonOnline = false
+      mcpHubLedgerState = 'native'
+      for (const item of mcpHubServers) {
+        if (item.classification === 'poolable') {
+          item.runtimeState = 'native_stdio'
+          item.sharedProcessCount = 0
+          item.sharedMemoryBytes = 0
+          item.savedMemoryBytes = 0
+          item.sharedPid = null
+        }
+      }
+      mcpHubLastEventNote = '已关闭总开关并恢复三端原生 stdio'
+    }
+    const settingsRes = { globalSettings, globalSettingsRevision, memorySummary: buildMemoryState().summary, mcpHubSummary: buildMcpHubState().summary }
+    emit('settings.changed', settingsRes)
     if (prev.memoryAutoT1ThresholdPct !== globalSettings.memoryAutoT1ThresholdPct) {
       emit('memory.changed', buildMemoryState())
     }
+    if (
+      prev.mcpHubEnabled !== globalSettings.mcpHubEnabled ||
+      prev.mcpHubAutoTakeover !== globalSettings.mcpHubAutoTakeover ||
+      prev.mcpHubPort !== globalSettings.mcpHubPort ||
+      prev.mcpHubIdleMinutes !== globalSettings.mcpHubIdleMinutes
+    ) {
+      emit('mcpHub.changed', buildMcpHubState())
+    }
     emit('state', statePayload())
-    return { globalSettings, globalSettingsRevision }
+    return settingsRes
   }
   if (name === 'settings.reset') {
     const prev = globalSettings
@@ -835,10 +1121,12 @@ function request(name, input) {
       config.guardShowWaiting = globalSettings.guardShowWaiting
       emit('dispatch.config.changed', config)
     }
-    emit('settings.changed', { globalSettings, globalSettingsRevision })
+    const settingsRes = { globalSettings, globalSettingsRevision, memorySummary: buildMemoryState().summary, mcpHubSummary: buildMcpHubState().summary }
+    emit('settings.changed', settingsRes)
     emit('memory.changed', buildMemoryState())
+    emit('mcpHub.changed', buildMcpHubState())
     emit('state', statePayload())
-    return { globalSettings, globalSettingsRevision }
+    return settingsRes
   }
   if (name === 'window.resetLayout') {
     const mode = input?.mode ?? 'all'
@@ -893,7 +1181,7 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }); res.write(': ready\n\n'); clients.add(res); res.on('close', () => clients.delete(res)); return
     }
     if (path === '/calls') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(calls)); return }
-    if (path === '/storm') { emit('guard.changed', { revision }); emit('dispatch.config.changed', config); emit('memory.changed', buildMemoryState()); emit('state', statePayload()); res.end('{}'); return }
+    if (path === '/storm') { emit('guard.changed', { revision }); emit('dispatch.config.changed', config); emit('memory.changed', buildMemoryState()); emit('mcpHub.changed', buildMcpHubState()); emit('state', statePayload()); res.end('{}'); return }
     if (path === '/toggle-settings') {
       let body = ''; for await (const chunk of req) body += chunk
       let payload = {}

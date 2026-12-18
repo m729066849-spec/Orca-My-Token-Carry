@@ -208,12 +208,17 @@ export type GlobalSettings = {
   memoryAutoT1Enabled: boolean
   memoryAutoT1ThresholdPct: number
   memoryScanIntervalSec: number
+  mcpHubEnabled: boolean
+  mcpHubAutoTakeover: boolean
+  mcpHubPort: number
+  mcpHubIdleMinutes: number
 }
 
 export type GlobalSettingsResult = {
   globalSettings: GlobalSettings
   globalSettingsRevision: number
   memorySummary?: MemorySummary
+  mcpHubSummary?: McpHubSummary
 }
 
 export type StateBroadcastPayload = {
@@ -221,6 +226,7 @@ export type StateBroadcastPayload = {
   guardRevision: number
   scanning: boolean
   memorySummary?: MemorySummary
+  mcpHubSummary?: McpHubSummary
   globalSettings: GlobalSettings
   globalSettingsRevision: number
 }
@@ -252,7 +258,11 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   memoryAutoT0Enabled: true,
   memoryAutoT1Enabled: true,
   memoryAutoT1ThresholdPct: 85,
-  memoryScanIntervalSec: 90
+  memoryScanIntervalSec: 90,
+  mcpHubEnabled: true,
+  mcpHubAutoTakeover: true,
+  mcpHubPort: 18971,
+  mcpHubIdleMinutes: 15
 }
 
 function clampGlobalInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -304,7 +314,11 @@ export function normalizeGlobalSettings(
     memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
     memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
     memoryAutoT1ThresholdPct: clampGlobalInt(source.memoryAutoT1ThresholdPct, baseInt('memoryAutoT1ThresholdPct'), 65, 96),
-    memoryScanIntervalSec: clampGlobalInt(source.memoryScanIntervalSec, baseInt('memoryScanIntervalSec'), 45, 300)
+    memoryScanIntervalSec: clampGlobalInt(source.memoryScanIntervalSec, baseInt('memoryScanIntervalSec'), 45, 300),
+    mcpHubEnabled: pickBool('mcpHubEnabled'),
+    mcpHubAutoTakeover: pickBool('mcpHubAutoTakeover'),
+    mcpHubPort: clampGlobalInt(source.mcpHubPort, baseInt('mcpHubPort'), 10240, 65500),
+    mcpHubIdleMinutes: clampGlobalInt(source.mcpHubIdleMinutes, baseInt('mcpHubIdleMinutes'), 1, 240)
   }
 }
 
@@ -431,6 +445,97 @@ export function normalizeMemoryGovernanceStorage(raw: unknown): MemoryGovernance
     history,
     t1CooldownBySession
   }
+}
+
+export type McpClientKind = 'claude' | 'codex' | 'agy'
+export type McpPoolClassification = 'poolable' | 'exempt'
+export type McpServerRuntimeState =
+  | 'shared_running'
+  | 'shared_hibernated'
+  | 'native_stdio'
+  | 'exempt_isolated'
+  | 'crashed_backoff'
+
+export type McpConfigSourceRef = {
+  client: McpClientKind
+  configPath: string
+  scope: 'global' | 'account' | 'plugin' | 'project'
+  currentlyPatched: boolean
+}
+
+export type McpManagedServerItem = {
+  id: string
+  displayName: string
+  classification: McpPoolClassification
+  exemptReason: string | null
+  enabled: boolean
+  runtimeState: McpServerRuntimeState
+  clients: McpClientKind[]
+  sources: McpConfigSourceRef[]
+  commandPreview: string
+  sharedEndpointPreview: string | null
+  rawProcessCount: number
+  rawMemoryBytes: number
+  sharedProcessCount: number
+  sharedMemoryBytes: number
+  savedMemoryBytes: number
+  inFlightRequests: number
+  totalRoutedRequests: number
+  lastRpcAt: number | null
+  sharedPid: number | null
+}
+
+export type McpHubSummary = {
+  enabled: boolean
+  autoTakeover: boolean
+  daemonOnline: boolean
+  port: number
+  managedCount: number
+  poolableCount: number
+  exemptCount: number
+  activeChildCount: number
+  hibernatedChildCount: number
+  savedMemoryBytes: number
+  ledgerBackedUpCount: number
+  sentinelHealthy: boolean
+}
+
+export type McpHubState = {
+  summary: McpHubSummary
+  daemonPid: number | null
+  orcaPid: number | null
+  watchedConfigCount: number
+  ledgerState: 'native' | 'applying' | 'applied' | 'rolling_back'
+  lastScanAt: number | null
+  lastEventNote: string | null
+  servers: McpManagedServerItem[]
+}
+
+export type McpHubActionResult = {
+  ok: boolean
+  message: string
+  state: McpHubState
+}
+
+export type McpHubStorage = {
+  serverOverrides: Record<string, boolean>
+  updatedAt: number
+}
+
+export function normalizeMcpHubStorage(raw: unknown): McpHubStorage {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
+  const rawOverrides = source.serverOverrides && typeof source.serverOverrides === 'object' && !Array.isArray(source.serverOverrides)
+    ? source.serverOverrides as Record<string, unknown>
+    : {}
+  const serverOverrides: Record<string, boolean> = {}
+  for (const [key, value] of Object.entries(rawOverrides)) {
+    const cleanKey = key.trim()
+    if (cleanKey && typeof value === 'boolean') serverOverrides[cleanKey] = value
+  }
+  const updatedAt = typeof source.updatedAt === 'number' && Number.isFinite(source.updatedAt) && source.updatedAt >= 0
+    ? source.updatedAt
+    : 0
+  return { serverOverrides, updatedAt }
 }
 
 export type DispatchConfig = {
@@ -650,6 +755,7 @@ export type LedgerPage = {
   pageSize: number
   scanning: boolean
   memorySummary?: MemorySummary
+  mcpHubSummary?: McpHubSummary
 }
 
 type CompactAssist = {
@@ -782,6 +888,12 @@ declare module 'orca' {
     'memory.setPin': { input: { id: string; pinned: boolean }; output: MemoryGovernanceState }
     'memory.openHoldout': { input: { id: string; mode: 'workspace' | 'diff' }; output: MemoryOpenHoldoutResult }
     'memory.openItem': { input: { id: string; mode?: 'default' | 'diff' }; output: MemoryOpenHoldoutResult }
+    'mcpHub.getState': { input: Record<string, never> | undefined; output: McpHubState }
+    'mcpHub.rescan': { input: { applyTakeover?: boolean } | undefined; output: McpHubState }
+    'mcpHub.setServerEnabled': { input: { id: string; enabled: boolean }; output: McpHubActionResult }
+    'mcpHub.hibernateServer': { input: { id: string }; output: McpHubActionResult }
+    'mcpHub.restoreNative': { input: Record<string, never> | undefined; output: McpHubActionResult }
+    'mcpHub.applyTakeover': { input: Record<string, never> | undefined; output: McpHubActionResult }
   }
   interface PluginPanelEvents {
     'dispatch.changed': { revision: number }
@@ -796,5 +908,6 @@ declare module 'orca' {
     'ui': UiBroadcastEvent
     'settings.changed': GlobalSettingsResult
     'memory.changed': MemoryGovernanceState
+    'mcpHub.changed': McpHubState
   }
 }

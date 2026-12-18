@@ -6,6 +6,7 @@ import { link, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } 
 import { get as httpGet, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
@@ -50,6 +51,7 @@ import {
   matchImportedRouteTarget,
   migrateRoutingRule,
   normalizeGlobalSettings,
+  normalizeMcpHubStorage,
   normalizeMemoryGovernanceStorage,
   normalizePrompts,
   occupancyCategories,
@@ -58,11 +60,20 @@ import {
   type CallerIdentityKind,
   type GlobalSettings,
   type KernelCatalog,
+  type McpHubState,
+  type McpHubSummary,
   type MemoryGovernanceState,
   type MemorySummary,
   type OccupancyCategory,
   type SessionSortBy
 } from './protocol'
+import {
+  classifyMcpServer,
+  createMcpHubManager,
+  formatSharedEndpointPreview,
+  parseCodexMcpServersFromToml,
+  redactCommandPreview
+} from './mcp-hub-manager'
 import {
   attributeAgentProcessTree,
   createMemoryManager,
@@ -430,7 +441,7 @@ async function createFixture(options?: {
   return { worker, host, kernel, analysisHome, orcaBotsDir, codexConfigPath, runtime, bridge }
 }
 
-test('contains zero deprecated billing, pool, gateway, handoff, or launch-override concepts', () => {
+test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-override concepts', () => {
   const root = process.cwd()
   const filesToCheck = [
     'orca-plugin.json',
@@ -439,33 +450,39 @@ test('contains zero deprecated billing, pool, gateway, handoff, or launch-overri
     'src/audit-files.ts',
     'src/kernel.ts',
     'src/worker.ts',
+    'src/floating-window.ts',
+    'src/mcp-hub-manager.ts',
+    'mcp/omtc-mcp-hub.mjs',
     'src/panel.html',
     'src/panel.css',
-    'src/panel-ui.js'
+    'src/panel-ui.js',
+    'docs/README.md'
   ]
+  const legacyProxyWord = 'Gate' + 'way'
+  const legacyLaunchHook = 'agent.launch.' + 'before'
   const forbidden = [
     '免费池',
     '付费池',
     '订阅池占比',
     '可剥离额度',
-    'Gateway',
+    legacyProxyWord,
     'hard-deny',
     'soft-handoff',
     'injectOnLaunch',
     'defaultCodexModel',
-    'agent.launch.before',
+    legacyLaunchHook,
     'HANDOFF_MARKER',
     'wasteCategory'
   ]
   for (const rel of filesToCheck) {
     const content = readFileSync(join(root, rel), 'utf8')
     for (const term of forbidden) {
-      assert.equal(content.includes(term), false, `Found forbidden term "${term}" in ${rel}`)
+      assert.equal(content.toLowerCase().includes(term.toLowerCase()), false, `Found forbidden term "${term}" in ${rel}`)
     }
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.7.0')
+  assert.equal(manifest.version, '0.8.0')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -590,10 +607,10 @@ $calls = $ast.FindAll({ param($node)
 if ($calls.Count -ne 1 -or $calls[0].Arguments.Count -ne 3 -or
     $calls[0].Arguments[0].Extent.Text -ne '$script:edgeJob') { throw 'StartEdge must receive the Edge job handle' }
 $raw = $ast.Extent.Text
-foreach ($token in @('OmtcHostWindow', 'SetParent(window, clip)', 'WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN', 'WM_NCCALCSIZE', 'WM_EXITSIZEMOVE', 'HTTOP', 'HTBOTTOM')) {
+foreach ($token in @('OmtcHostWindow', 'SetParent(window, clip)', 'WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN', 'WM_NCCALCSIZE', 'WM_EXITSIZEMOVE', 'HTTOP', 'HTBOTTOM', 'DwmSetWindowAttribute')) {
   if (-not $raw.Contains($token)) { throw "Missing native window contract: $token" }
 }
-if ($raw.Contains('WS_EX_APPWINDOW') -or $raw.Contains('SetWindowRgn')) { throw 'Legacy outer Edge frame is still present' }
+if ($raw.Contains('WS_EX_APPWINDOW')) { throw 'Legacy outer Edge frame is still present' }
 `
     const parsed = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
       Buffer.from(parse, 'utf16le').toString('base64')
@@ -2500,8 +2517,8 @@ test('panel has four tabs, separate injections, one scrolling region and no simu
   assert.match(css, /@keyframes spin/)
   assert.doesNotMatch(css, /\.topbar|\.float-ctl-btn|\.injection-scope-row/)
   for (const token of ['WS_EX_TOOLWINDOW', 'WS_POPUP', 'WS_CLIPCHILDREN', 'SetParent(window, clip)', 'Chrome_RenderWidgetHostHWND',
-    'WM_NCHITTEST', 'WM_GETMINMAXINFO', 'WM_EXITSIZEMOVE', '"cmd":"refresh"', "cmd = 'topmost'"]) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
-  assert.doesNotMatch(CONTROLLER_SCRIPT, /WS_EX_APPWINDOW|SetWindowRgn/)
+    'WM_NCHITTEST', 'WM_GETMINMAXINFO', 'WM_EXITSIZEMOVE', '"cmd":"refresh"', "cmd = 'topmost'", 'DwmSetWindowAttribute']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
+  assert.doesNotMatch(CONTROLLER_SCRIPT, /WS_EX_APPWINDOW/)
 })
 
 test('clearing the managed Codex threshold preserves BOM, comments and table-local settings', async () => {
@@ -4006,19 +4023,19 @@ test('v0.5.0 enforces Orca dark design tokens and paired GDI resource cleanup', 
 
   const css = readFileSync(join(process.cwd(), 'src/panel.css'), 'utf8')
   for (const token of [
-    '#0a0a0a', '#101010', '#171717', 'rgba(255, 255, 255, 0.071)',
+    '#0f1115', '#161a22', '#1f2430', '#2b3140',
     '--radius-md: 8px', '--radius-sm: 6px', '--radius-xs: 2px', '@media (max-width: 439px)'
   ]) {
-    assert.ok(css.includes(token), `Missing Orca token or breakpoint: ${token}`)
+    assert.ok(css.includes(token), `Missing Orca slate-dark token or breakpoint: ${token}`)
   }
   assert.equal(css.includes('html.light'), false, 'Found forbidden html.light override in src/panel.css')
 
-  for (const required of ['0x101010', '0x262626', 'CreateRoundRectRgn', 'FillRgn', 'FrameRgn', 'DeleteObject']) {
+  for (const required of ['0x161a22', '0x0f1115', '0x1f2430', '0x2b3140', '0x252b38', '"omtc"', 'DwmSetWindowAttribute', 'CreateRoundRectRgn', 'FillRgn', 'FrameRgn', 'DeleteObject']) {
     assert.ok(CONTROLLER_SCRIPT.includes(required), `Missing native chrome contract: ${required}`)
   }
   assert.equal(CONTROLLER_SCRIPT.includes('0x202229'), false, 'Found legacy header color 0x202229')
   assert.equal(/\\u26a1/i.test(CONTROLLER_SCRIPT), false, 'Found legacy lightning escape in CONTROLLER_SCRIPT')
-  assert.equal(CONTROLLER_SCRIPT.includes('SetWindowRgn'), false, 'Found forbidden SetWindowRgn')
+  assert.equal(CONTROLLER_SCRIPT.includes('Token Dispatch Console'), false, 'Window title must remain omtc')
 })
 
 test('v0.5.0 cleans legacy Emoji routing rules into vector icons and preserves accordion state across SSE', () => {
@@ -4921,7 +4938,11 @@ test('v0.6.1 normalizeGlobalSettings clamps bounds and monotonic TPS gaps; setti
     memoryAutoT0Enabled: true,
     memoryAutoT1Enabled: true,
     memoryAutoT1ThresholdPct: 85,
-    memoryScanIntervalSec: 90
+    memoryScanIntervalSec: 90,
+    mcpHubEnabled: true,
+    mcpHubAutoTakeover: true,
+    mcpHubPort: 18971,
+    mcpHubIdleMinutes: 15
   })
 
   const monotonic = normalizeGlobalSettings({
@@ -6293,11 +6314,13 @@ test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memo
   )
 
   api.bindEvents()
-  // Dynamic 5th tab order: anatomy | guard | memory | routing | orchestration, with NO id attribute
+  // Dynamic single-row 7-tab order: anatomy | guard | memory | mcp | routing | orchestration | settings, with NO id attribute on dynamic tabs
   const tabOrder = tabbar.children.map(btn => btn.dataset.tab || btn.dataset.navTab)
-  assert.deepEqual(tabOrder, ['anatomy', 'guard', 'memory', 'routing', 'orchestration'])
+  assert.deepEqual(tabOrder, ['anatomy', 'guard', 'memory', 'mcp', 'routing', 'orchestration', 'settings'])
   const memTabBtn = tabbar.children[2]
   assert.equal(memTabBtn.id, '')
+  assert.equal(tabbar.children[3].id, '')
+  assert.equal(tabbar.children[6].id, '')
 
   // Overview memory capsule renders and clicking jumps to memory tab
   api.state.ledger = {
@@ -6791,9 +6814,9 @@ test('v0.7.0 UI vm sandbox: 2-row panel-nav, 4-segment breakdown, 6-category + s
   const panelCss = readFileSync('src/panel.css', 'utf8')
   const panelJs = readFileSync('src/panel-ui.js', 'utf8')
 
-  // Verify 2-row panel-nav CSS layout & non-overlapping inline badge
-  assert.match(panelCss, /\.panel-nav\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/)
-  assert.match(panelCss, /\.panel-nav\s+\.tabbar\s*\{[^}]*grid-column:\s*1\s*\/\s*-1;[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/)
+  // Verify single-row 7-tab panel-nav CSS layout & non-overlapping inline badge
+  assert.match(panelCss, /\.panel-nav\s*\{[^}]*display:\s*block;/)
+  assert.match(panelCss, /\.panel-nav\s+\.tabbar\s*\{[^}]*grid-template-columns:\s*repeat\(7,\s*minmax\(0,\s*1fr\)\)/)
   assert.match(panelCss, /#guard-rule-editor\.hidden\s*\{[^}]*display:\s*none\s*!important/)
   assert.match(panelCss, /\.cockpit-client-emblem\s*\{[^}]*position:\s*absolute/)
 
@@ -7189,4 +7212,903 @@ test('v0.7.0 UI vm sandbox: 2-row panel-nav, 4-segment breakdown, 6-category + s
   assert.deepEqual(rpcCalls.filter(c => c.name === 'memory.openItem'), [
     { name: 'memory.openItem', input: { id: 'tab:normal-web', mode: 'default' } }
   ])
+})
+
+test('v0.8.0 omtc-mcp-hub engine security, concurrent id multiplexing, init/tools cache, dual idle hibernate & crash auto-heal', async () => {
+  const sandboxDir = await mkdtemp(join(tmpdir(), 'omtc-mcp-hub-engine-'))
+  const mockServerScript = join(sandboxDir, 'mock-mcp-stdio.mjs')
+  await writeFile(mockServerScript, `
+import { createInterface } from 'node:readline'
+let initCount = 0
+let listCount = 0
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', line => {
+  const trimmed = line.trim()
+  if (!trimmed) return
+  let msg
+  try { msg = JSON.parse(trimmed) } catch { return }
+  if (msg.id === undefined) return
+  if (msg.method === 'initialize') {
+    initCount++
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion || '2025-11-25',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'mock-mcp', version: '1.0.0', initCount, pid: process.pid }
+      }
+    }) + '\\n')
+    return
+  }
+  if (msg.method === 'tools/list') {
+    listCount++
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        tools: [{ name: 'echo', description: 'list#' + listCount + ':pid=' + process.pid }]
+      }
+    }) + '\\n')
+    return
+  }
+  if (msg.method === 'tools/call') {
+    const args = msg.params?.arguments || {}
+    if (args.crash) {
+      process.exit(1)
+    }
+    const waitMs = Number(args.delayMs) || 0
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{ type: 'text', text: String(args.tag || 'ok') + ':pid=' + process.pid + ':init=' + initCount }]
+        }
+      }) + '\\n')
+    }, waitMs)
+    return
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n')
+})
+`, 'utf8')
+
+  const hubModuleUrl = pathToFileURL(join(process.cwd(), 'mcp', 'omtc-mcp-hub.mjs')).href
+  const { createMcpHubServer } = await import(hubModuleUrl) as {
+    createMcpHubServer: (options?: Record<string, unknown>) => {
+      start(): Promise<{ port: number; token: string; adminToken: string }>
+      close(): Promise<void>
+      getSnapshot(): {
+        ok: boolean
+        pid: number
+        port: number
+        servers: Array<{
+          id: string
+          runtimeState: string
+          pid: number | null
+          totalRoutedRequests: number
+        }>
+      }
+      runIdleSweep(): Promise<void>
+      port: number
+      token: string
+      adminToken: string
+    }
+  }
+
+  let fakeNow = 1_000_000
+  let liveClients = true
+  const hub = createMcpHubServer({
+    port: 0,
+    now: () => fakeNow,
+    hasLiveClients: async () => liveClients,
+    idleTimeoutMs: 60_000,
+    idleCheckIntervalMs: 600_000,
+    backoffScheduleMs: [20, 40],
+    servers: [
+      { id: 'mock-mcp', command: process.execPath, args: [mockServerScript], enabled: true }
+    ]
+  })
+
+  try {
+    const { port, token } = await hub.start()
+    assert.ok(port > 0)
+    const baseUrl = `http://127.0.0.1:${port}`
+    const mcpUrl = `${baseUrl}/mcp/${token}/mock-mcp`
+
+    // Security gates: OPTIONS, Origin, Sec-Fetch-Site, invalid Host -> 403; bad/missing token -> 401
+    const optRes = await fetch(mcpUrl, { method: 'OPTIONS' })
+    assert.equal(optRes.status, 403)
+    const originRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://evil.example' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+    })
+    assert.equal(originRes.status, 403)
+    const fetchSiteRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+    })
+    assert.equal(fetchSiteRes.status, 403)
+    const badHostStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        { hostname: '127.0.0.1', port, path: `/mcp/${token}/mock-mcp`, method: 'POST', headers: { Host: 'evil.example', 'Content-Type': 'application/json' } },
+        (res: { resume(): void; statusCode?: number }) => { res.resume(); resolve(res.statusCode ?? 0) }
+      )
+      req.on('error', reject)
+      req.end('{}')
+    })
+    assert.equal(badHostStatus, 403)
+    const badTokenRes = await fetch(`${baseUrl}/mcp/wrong-token/mock-mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+    })
+    assert.equal(badTokenRes.status, 401)
+    const missingBearerRes = await fetch(`${baseUrl}/mcp/mock-mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+    })
+    assert.equal(missingBearerRes.status, 401)
+
+    const postRpc = async (payload: unknown, sid?: string, useBearer = false) => {
+      const res = await fetch(useBearer ? `${baseUrl}/mcp/mock-mcp` : mcpUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sid ? { 'Mcp-Session-Id': sid } : {}),
+          ...(useBearer ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify(payload)
+      })
+      assert.equal(res.status, 200)
+      return await res.json() as { id: number; result?: Record<string, unknown>; error?: { code: number; message: string } }
+    }
+
+    // Single initialize across 2 clients + cached tools/list
+    const initA = await postRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }, 'sess-a')
+    const initB = await postRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }, 'sess-b', true)
+    assert.equal((initA.result as { serverInfo?: { initCount?: number } })?.serverInfo?.initCount, 1)
+    assert.equal((initB.result as { serverInfo?: { initCount?: number } })?.serverInfo?.initCount, 1)
+    assert.equal((initA.result as { protocolVersion?: string })?.protocolVersion, '2025-06-18')
+    assert.equal((initB.result as { protocolVersion?: string })?.protocolVersion, '2024-11-05')
+
+    const list1 = await postRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, 'sess-a')
+    const list2 = await postRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }, 'sess-b')
+    assert.match(((list1.result as { tools?: Array<{ description: string }> })?.tools?.[0]?.description) || '', /^list#1:/)
+    assert.match(((list2.result as { tools?: Array<{ description: string }> })?.tools?.[0]?.description) || '', /^list#1:/)
+
+    // Concurrent requests with identical id: 1 do not cross-talk
+    const [callAlpha, callBeta] = await Promise.all([
+      postRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { delayMs: 80, tag: 'alpha' } } }, 'sess-a'),
+      postRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { delayMs: 10, tag: 'beta' } } }, 'sess-b')
+    ])
+    assert.equal(callAlpha.id, 1)
+    assert.equal(callBeta.id, 1)
+    const alphaText = ((callAlpha.result as { content?: Array<{ text: string }> })?.content?.[0]?.text) || ''
+    const betaText = ((callBeta.result as { content?: Array<{ text: string }> })?.content?.[0]?.text) || ''
+    assert.ok(alphaText.startsWith('alpha:'), alphaText)
+    assert.ok(betaText.startsWith('beta:'), betaText)
+
+    const pidBeforeCrash = hub.getSnapshot().servers[0]?.pid
+    assert.ok(typeof pidBeforeCrash === 'number' && pidBeforeCrash > 0)
+
+    // Crash child and verify transparent re-spawn after short backoff
+    const crashResp = await postRpc({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'echo', arguments: { crash: true } } }, 'sess-a')
+    assert.ok(crashResp.error, 'Crashed child call should return JSON-RPC error')
+    assert.equal(hub.getSnapshot().servers[0]?.runtimeState, 'crashed_backoff')
+    fakeNow += 30
+    const healed = await postRpc({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'echo', arguments: { tag: 'healed' } } }, 'sess-b')
+    const healedText = ((healed.result as { content?: Array<{ text: string }> })?.content?.[0]?.text) || ''
+    assert.ok(healedText.startsWith('healed:'), healedText)
+    const pidAfterHeal = hub.getSnapshot().servers[0]?.pid
+    assert.ok(typeof pidAfterHeal === 'number' && pidAfterHeal !== pidBeforeCrash)
+
+    // Dual idle hibernate condition #1: idle timeout expires
+    fakeNow += 65_000
+    await hub.runIdleSweep()
+    assert.equal(hub.getSnapshot().servers[0]?.runtimeState, 'shared_hibernated')
+    assert.equal(hub.getSnapshot().servers[0]?.pid, null)
+
+    // Wake up again, then test dual idle hibernate condition #2: hasLiveClients = false hibernates immediately
+    await postRpc({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'echo', arguments: { tag: 'woke' } } }, 'sess-a')
+    assert.equal(hub.getSnapshot().servers[0]?.runtimeState, 'shared_running')
+    liveClients = false
+    await hub.runIdleSweep()
+    assert.equal(hub.getSnapshot().servers[0]?.runtimeState, 'shared_hibernated')
+    assert.equal(hub.getSnapshot().servers[0]?.pid, null)
+  } finally {
+    await hub.close()
+    await rm(sandboxDir, { recursive: true, force: true })
+  }
+})
+
+test('v0.8.0 mcp-hub-manager 3-client scan/patch, smart exemptions, WAL surgical rollback preserving new client fields & env redaction', async () => {
+  // Smart exemptions & redaction checks
+  assert.equal(classifyMcpServer('omtc-orchestration', { transport: 'stdio', command: 'node', args: ['mcp/omtc-orchestration.mjs'] }).classification, 'exempt')
+  assert.equal(classifyMcpServer('orca-bridge', { transport: 'stdio', command: 'orca', args: ['mcp', 'stdio-bridge'] }).classification, 'exempt')
+  assert.equal(classifyMcpServer('node_repl', { transport: 'stdio', command: 'node', args: ['repl.js'], env: { CODEX_HOME: 'C:/home' } }).classification, 'exempt')
+  assert.equal(classifyMcpServer('rel-tool', { transport: 'stdio', command: 'node', args: ['./scripts/local.js'] }).classification, 'exempt')
+  assert.equal(classifyMcpServer('priv-env', { transport: 'stdio', command: 'node', args: ['C:/mcp/tool.js'], env: { ORCA_AGENT_SESSION_ID: 's1' } }).classification, 'exempt')
+  assert.equal(classifyMcpServer('shared-ssh', { transport: 'stdio', command: 'npx', args: ['-y', '@pkg/ssh-mcp'] }).classification, 'poolable')
+
+  const redacted = redactCommandPreview('npx', ['-y', '@pkg/ssh-mcp', '--token', 'secret-val-1', '--api-key=secret-val-2', 'Bearer secret-val-3', 'http://user:pass123@127.0.0.1:9000/mcp/abc123/srv?token=secret-val-4'])
+  for (const leaked of ['secret-val-1', 'secret-val-2', 'secret-val-3', 'secret-val-4', 'pass123', 'abc123']) {
+    assert.equal(redacted.includes(leaked), false, `Secret leaked in commandPreview: ${leaked}`)
+  }
+  assert.equal(formatSharedEndpointPreview(18971, 'shared-ssh'), 'http://127.0.0.1:18971/mcp/***/shared-ssh')
+
+  const sandboxDir = await mkdtemp(join(tmpdir(), 'omtc-mcp-mgr-'))
+  try {
+    const dataDir = join(sandboxDir, 'hub-data')
+    const ledgerPath = join(dataDir, 'mcp-hub-ledger.json')
+    const claudePath = join(sandboxDir, '.claude.json')
+    const codexPath = join(sandboxDir, 'config.toml')
+    const agyPath = join(sandboxDir, 'mcp_config.json')
+
+    const originalClaude = {
+      mcpServers: {
+        'shared-ssh': {
+          command: 'npx',
+          args: ['-y', '@pkg/ssh-mcp', '--token', 'claude-super-secret'],
+          env: { API_SECRET: 'env-super-secret-claude' }
+        },
+        'omtc-orchestration': {
+          command: 'node',
+          args: ['F:/orca-dispatch-plugin/mcp/omtc-orchestration.mjs']
+        }
+      },
+      projects: {
+        'F:/demo': {
+          allowedTools: ['Read'],
+          mcpServers: {
+            'proj-ctx': {
+              command: 'npx',
+              args: ['-y', '@upstash/context7-mcp']
+            }
+          }
+        }
+      }
+    }
+    await writeFile(claudePath, JSON.stringify(originalClaude, null, 2) + '\n', 'utf8')
+
+    const originalCodexToml =
+      '\uFEFF# user top comment\r\n' +
+      'model = "gpt-6.2-sol"\r\n\r\n' +
+      '[profiles.work]\r\n' +
+      'approval_policy = "on-request"\r\n\r\n' +
+      '[mcp_servers.shared-ssh]\r\n' +
+      'command = "npx"\r\n' +
+      'args = ["-y", "@pkg/ssh-mcp", "--token", "codex-super-secret"]\r\n' +
+      '[mcp_servers.shared-ssh.env]\r\n' +
+      'API_SECRET = "env-super-secret-codex"\r\n\r\n' +
+      '[mcp_servers.orca-bridge]\r\n' +
+      'command = "orca"\r\n' +
+      'args = ["mcp", "stdio-bridge"]\r\n\r\n' +
+      '[mcp_servers.node_repl]\r\n' +
+      'command = "node"\r\n' +
+      'args = ["C:/tools/node_repl.js"]\r\n' +
+      '[mcp_servers.node_repl.env]\r\n' +
+      'CODEX_HOME = "C:/codex-home"\r\n'
+    await writeFile(codexPath, originalCodexToml, 'utf8')
+
+    const originalAgy = {
+      mcpServers: {
+        'shared-ssh': {
+          command: 'npx',
+          args: ['-y', '@pkg/ssh-mcp', '--token', 'agy-super-secret'],
+          env: { API_SECRET: 'env-super-secret-agy' }
+        },
+        'rel-local': {
+          command: 'node',
+          args: ['./local-mcp.mjs']
+        },
+        'remote-http': {
+          url: 'https://example.invalid/mcp'
+        }
+      }
+    }
+    await writeFile(agyPath, JSON.stringify(originalAgy, null, 2) + '\n', 'utf8')
+
+    let daemonOnline = false
+    const mockToken = 'tok-sandbox-987654321'
+    const mockAdmin = 'adm-sandbox-123456789'
+    let syncedServers: Array<{ id: string; enabled: boolean }> = []
+    const mgr = createMcpHubManager({
+      settings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, mcpHubEnabled: true, mcpHubAutoTakeover: true, mcpHubPort: 18971 }),
+      enableBackground: false,
+      dataDir,
+      ledgerPath,
+      claudeConfigPath: claudePath,
+      codexConfigPath: codexPath,
+      codexAccountsDir: null,
+      agyConfigPath: agyPath,
+      agyPluginsDir: null,
+      workspaceRoots: () => [],
+      processSnapshot: async () => [],
+      resolveOrcaPid: async () => process.pid,
+      spawnDaemon: async () => {
+        daemonOnline = true
+        return { pid: 55555, port: 18971, token: mockToken, adminToken: mockAdmin }
+      },
+      daemonRequest: async (_method, url, _headers, body) => {
+        if (!daemonOnline) return { status: 0, body: null }
+        if (url.endsWith('/internal/sync-pool') && body && typeof body === 'object') {
+          const list = (body as { servers?: Array<{ id: string; enabled: boolean }> }).servers ?? []
+          syncedServers = list
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            pid: 55555,
+            port: 18971,
+            orcaPid: process.pid,
+            servers: syncedServers.map(s => ({
+              id: s.id,
+              enabled: s.enabled,
+              runtimeState: 'shared_hibernated',
+              pid: null,
+              inFlightRequests: 0,
+              totalRoutedRequests: 0,
+              lastRpcAt: null
+            }))
+          }
+        }
+      }
+    })
+
+    try {
+      const state = await mgr.rescan({ applyTakeover: true })
+      assert.equal(state.ledgerState, 'applied')
+      assert.equal(state.summary.daemonOnline, true)
+      assert.ok(state.summary.ledgerBackedUpCount >= 4)
+
+      // Zero secret leakage in UI preview fields
+      const serializedState = JSON.stringify(state)
+      for (const secret of ['claude-super-secret', 'codex-super-secret', 'agy-super-secret', 'env-super-secret-claude', 'env-super-secret-codex', 'env-super-secret-agy', mockToken, mockAdmin]) {
+        assert.equal(serializedState.includes(secret), false, `Secret leaked in McpHubState: ${secret}`)
+      }
+
+      // Verify poolable entries were patched and exempt entries stayed untouched
+      const patchedClaude = JSON.parse(await readFile(claudePath, 'utf8')) as typeof originalClaude & { lastOpenedAt?: number }
+      assert.match(String((patchedClaude.mcpServers['shared-ssh'] as unknown as { url?: string }).url), /^http:\/\/127\.0\.0\.1:18971\/mcp\//)
+      assert.deepEqual(patchedClaude.mcpServers['omtc-orchestration'], originalClaude.mcpServers['omtc-orchestration'])
+      assert.match(String((patchedClaude.projects['F:/demo'].mcpServers['proj-ctx'] as unknown as { url?: string }).url), /^http:\/\/127\.0\.0\.1:18971\/mcp\//)
+
+      const patchedCodexRaw = await readFile(codexPath, 'utf8')
+      assert.equal(patchedCodexRaw.startsWith('\uFEFF'), true)
+      assert.equal(patchedCodexRaw.includes('\r\n'), true)
+      assert.equal(patchedCodexRaw.includes('# user top comment'), true)
+      const parsedCodexAfter = parseCodexMcpServersFromToml(patchedCodexRaw)
+      assert.match(parsedCodexAfter.find(s => s.serverKey === 'shared-ssh')?.def.url ?? '', /^http:\/\/127\.0\.0\.1:18971\/mcp\//)
+      assert.equal(parsedCodexAfter.find(s => s.serverKey === 'orca-bridge')?.def.command, 'orca')
+      assert.equal(parsedCodexAfter.find(s => s.serverKey === 'node_repl')?.def.command, 'node')
+
+      const patchedAgy = JSON.parse(await readFile(agyPath, 'utf8')) as typeof originalAgy & { theme?: string }
+      assert.match(String((patchedAgy.mcpServers['shared-ssh'] as unknown as { url?: string }).url), /^http:\/\/127\.0\.0\.1:18971\/mcp\//)
+      assert.deepEqual(patchedAgy.mcpServers['rel-local'], originalAgy.mcpServers['rel-local'])
+      assert.deepEqual(patchedAgy.mcpServers['remote-http'], originalAgy.mcpServers['remote-http'])
+
+      // Simulate client runtime writes to unrelated fields during takeover
+      patchedClaude.lastOpenedAt = 999999
+      await writeFile(claudePath, JSON.stringify(patchedClaude, null, 2) + '\n', 'utf8')
+      await writeFile(codexPath, patchedCodexRaw.replace('approval_policy = "on-request"', 'approval_policy = "on-request"\r\nextra_flag = true'), 'utf8')
+      patchedAgy.theme = 'dark'
+      await writeFile(agyPath, JSON.stringify(patchedAgy, null, 2) + '\n', 'utf8')
+
+      // Surgical WAL rollback must restore original stdio entries while preserving newly written client fields
+      const hubModuleUrl = pathToFileURL(join(process.cwd(), 'mcp', 'omtc-mcp-hub.mjs')).href
+      const { restoreLedgerToNativeSync } = await import(hubModuleUrl) as {
+        restoreLedgerToNativeSync: (path: string) => { ok: boolean; restoredFiles: number; restoredEntries: number; errors: string[] }
+      }
+      const rolledBack = restoreLedgerToNativeSync(ledgerPath)
+      assert.equal(rolledBack.ok, true, rolledBack.errors.join('; '))
+      assert.equal(rolledBack.restoredFiles, 3)
+
+      const restoredClaude = JSON.parse(await readFile(claudePath, 'utf8')) as typeof originalClaude & { lastOpenedAt?: number }
+      assert.equal(restoredClaude.lastOpenedAt, 999999)
+      assert.deepEqual(restoredClaude.mcpServers['shared-ssh'], originalClaude.mcpServers['shared-ssh'])
+      assert.deepEqual(restoredClaude.projects['F:/demo'].mcpServers['proj-ctx'], originalClaude.projects['F:/demo'].mcpServers['proj-ctx'])
+
+      const restoredCodexRaw = await readFile(codexPath, 'utf8')
+      assert.equal(restoredCodexRaw.startsWith('\uFEFF'), true)
+      assert.equal(restoredCodexRaw.includes('\r\n'), true)
+      assert.equal(restoredCodexRaw.includes('# user top comment'), true)
+      assert.equal(restoredCodexRaw.includes('extra_flag = true'), true)
+      const restoredCodexServers = parseCodexMcpServersFromToml(restoredCodexRaw)
+      assert.equal(restoredCodexServers.find(s => s.serverKey === 'shared-ssh')?.def.command, 'npx')
+
+      const restoredAgy = JSON.parse(await readFile(agyPath, 'utf8')) as typeof originalAgy & { theme?: string }
+      assert.equal(restoredAgy.theme, 'dark')
+      assert.deepEqual(restoredAgy.mcpServers['shared-ssh'], originalAgy.mcpServers['shared-ssh'])
+
+      // Verify normalizeMcpHubStorage helper
+      assert.deepEqual(normalizeMcpHubStorage({ serverOverrides: { ' shared-ssh ': false, '': true }, updatedAt: 123 }), {
+        serverOverrides: { 'shared-ssh': false },
+        updatedAt: 123
+      })
+    } finally {
+      mgr.dispose()
+    }
+  } finally {
+    await rm(sandboxDir, { recursive: true, force: true })
+  }
+})
+
+test('v0.8.0 UI vm sandbox: single-row 7 tabs, guard toggle inside #tab-guard, MCP view filters & 6 RPCs, settings 7th tab & gear sync, slate-dark palette, omtc title, 0 Emoji & 0 forbidden terms', async () => {
+  const root = process.cwd()
+  const panelHtml = readFileSync(join(root, 'src/panel.html'), 'utf8')
+  const panelCss = readFileSync(join(root, 'src/panel.css'), 'utf8')
+  const panelJs = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
+  const floatingTs = readFileSync(join(root, 'src/floating-window.ts'), 'utf8')
+
+  // Panel HTML immutable static DOM ID & 4 data-tab contract
+  const staticIds = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(m => m[1])
+  assert.equal(staticIds.length, 100)
+  assert.equal(new Set(staticIds).size, 100)
+  assert.deepEqual([...panelHtml.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]), ['anatomy', 'guard', 'routing', 'orchestration'])
+
+  // Slate-dark palette (no pure black regression), single-row 7-tab grid, narrow viewport breakpoint
+  assert.match(panelCss, /--background:\s*#0f1115/)
+  assert.match(panelCss, /--card:\s*#161a22/)
+  assert.match(panelCss, /--muted:\s*#1f2430/)
+  assert.match(panelCss, /--border:\s*#2b3140/)
+  assert.equal(/--background:\s*#0a0a0a/.test(panelCss), false)
+  assert.match(panelCss, /\.panel-nav\s*\{[^}]*display:\s*block;/)
+  assert.match(panelCss, /\.tabbar,\s*\.panel-nav\s+\.tabbar\s*\{[^}]*grid-template-columns:\s*repeat\(7,\s*minmax\(0,\s*1fr\)\)/)
+  assert.match(panelCss, /@media\s*\(max-width:\s*439px\)[\s\S]*?\.tab-btn[\s\S]*?font-size:\s*10\.5px/)
+
+  // Floating window preserves "omtc" title, slate-dark chrome, DWM rounded corners & FROZEN_SSE_EVENTS mcpHub.changed
+  assert.ok(floatingTs.includes("'mcpHub.changed'"))
+  assert.ok(floatingTs.includes('DwmSetWindowAttribute'))
+  assert.ok(floatingTs.includes('0x161a22'))
+  assert.ok(floatingTs.includes('0x0f1115'))
+  assert.ok(floatingTs.includes('"omtc"'))
+  assert.equal(floatingTs.includes('Token Dispatch Console'), false)
+
+  // Zero literal Emoji across all v0.8.0 touched & core files
+  const extendedEmoji = /\p{Extended_Pictographic}/u
+  for (const rel of [
+    'src/floating-window.ts',
+    'src/panel.css',
+    'src/panel-ui.js',
+    'src/mcp-hub-manager.ts',
+    'mcp/omtc-mcp-hub.mjs',
+    'test/guard-ui-server.mjs',
+    'docs/README.md'
+  ]) {
+    assert.equal(extendedEmoji.test(readFileSync(join(root, rel), 'utf8')), false, `Found literal Emoji in ${rel}`)
+  }
+
+  type StubNode = {
+    tagName: string
+    id: string
+    type: string
+    value: string
+    checked: boolean
+    disabled: boolean
+    innerHTML: string
+    textContent: string
+    className: string
+    scrollTop: number
+    dataset: Record<string, string>
+    parentNode: StubNode | null
+    children: StubNode[]
+    firstChild: StubNode | null
+    classList: {
+      add: (...names: string[]) => void
+      remove: (...names: string[]) => void
+      toggle: (name: string, force?: boolean) => void
+      contains: (name: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    getAttribute: (k: string) => string | null
+    addEventListener: (k: string, fn: (event: unknown) => void) => void
+    dispatch: (k: string, event: unknown) => void
+    appendChild: (child: StubNode) => StubNode
+    insertBefore: (child: StubNode, ref: StubNode | null) => StubNode
+    querySelector: (sel: string) => StubNode | null
+    querySelectorAll: (sel: string) => StubNode[]
+    closest: (sel: string) => StubNode | null
+  }
+
+  const matchesSingle = (el: StubNode, rawSel: string): boolean => {
+    const sel = rawSel.trim()
+    if (!sel) return false
+    if (sel.includes(' ')) {
+      const parts = sel.split(/\s+/)
+      if (!matchesSingle(el, parts[parts.length - 1])) return false
+      let cur = el.parentNode
+      let idx = parts.length - 2
+      while (cur && idx >= 0) {
+        if (matchesSingle(cur, parts[idx])) idx--
+        cur = cur.parentNode
+      }
+      return idx < 0
+    }
+    if (sel.startsWith('#')) return el.id === sel.slice(1)
+    if (sel.startsWith('.')) return el.classList.contains(sel.slice(1))
+    const attrEq = sel.match(/^\[([a-z0-9-]+)="([^"]+)"\]$/i)
+    if (attrEq) {
+      const camel = attrEq[1].replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      return el.dataset[camel] === attrEq[2] || el.getAttribute(attrEq[1]) === attrEq[2]
+    }
+    const attrOnly = sel.match(/^\[([a-z0-9-]+)\]$/i)
+    if (attrOnly) {
+      const camel = attrOnly[1].replace(/^data-/, '').replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+      return camel in el.dataset || el.getAttribute(attrOnly[1]) !== null
+    }
+    return el.tagName === sel.toUpperCase()
+  }
+  const matchesSel = (el: StubNode, sel: string): boolean => sel.split(',').some(part => matchesSingle(el, part))
+
+  const makeNode = (tagName = 'div', id = '', initClasses: string[] = []): StubNode => {
+    const classes = new Set<string>(initClasses)
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, ((event: unknown) => void)[]>()
+    const el: StubNode = {
+      tagName: tagName.toUpperCase(),
+      id,
+      type: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      innerHTML: '',
+      textContent: '',
+      get className() { return [...classes].join(' ') },
+      set className(v: string) {
+        classes.clear()
+        for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c)
+      },
+      scrollTop: 0,
+      dataset: {},
+      parentNode: null,
+      children: [],
+      get firstChild() { return el.children[0] ?? null },
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        toggle: (name, force) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name)
+            else classes.add(name)
+          } else if (force) classes.add(name)
+          else classes.delete(name)
+        },
+        contains: (name) => classes.has(name)
+      },
+      setAttribute: (k, v) => { attrs.set(k, v) },
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener: (k, fn) => {
+        const list = listeners.get(k) ?? []
+        list.push(fn)
+        listeners.set(k, list)
+      },
+      dispatch: (k, event) => {
+        for (const fn of listeners.get(k) ?? []) fn(event)
+      },
+      appendChild: (child) => {
+        child.parentNode = el
+        el.children.push(child)
+        return child
+      },
+      insertBefore: (child, ref) => {
+        child.parentNode = el
+        const idx = ref ? el.children.indexOf(ref) : -1
+        if (idx >= 0) el.children.splice(idx, 0, child)
+        else el.children.push(child)
+        return child
+      },
+      querySelector: (sel) => {
+        const visit = (node: StubNode): StubNode | null => {
+          for (const c of node.children) {
+            if (matchesSel(c, sel)) return c
+            const found = visit(c)
+            if (found) return found
+          }
+          return null
+        }
+        return visit(el)
+      },
+      querySelectorAll: (sel) => {
+        const out: StubNode[] = []
+        const visit = (node: StubNode) => {
+          for (const c of node.children) {
+            if (matchesSel(c, sel)) out.push(c)
+            visit(c)
+          }
+        }
+        visit(el)
+        return out
+      },
+      closest: (sel) => {
+        let cur: StubNode | null = el
+        while (cur) {
+          if (matchesSel(cur, sel)) return cur
+          cur = cur.parentNode
+        }
+        return null
+      }
+    }
+    return el
+  }
+
+  const rootDoc = makeNode('body')
+  const app = rootDoc.appendChild(makeNode('div', 'app'))
+  const panelNav = app.appendChild(makeNode('div', '', ['panel-nav']))
+  const tabbar = panelNav.appendChild(makeNode('nav', '', ['tabbar']))
+  for (const [id, tab] of [['nav-anatomy', 'anatomy'], ['nav-guard', 'guard'], ['nav-routing', 'routing'], ['nav-orchestration', 'orchestration']]) {
+    const b = tabbar.appendChild(makeNode('button', id, ['tab-btn']))
+    b.dataset.tab = tab
+  }
+  const guardToggle = panelNav.appendChild(makeNode('button', 'btn-guard-toggle', ['btn', 'guard-toggle']))
+  guardToggle.setAttribute('aria-checked', 'true')
+
+  const mainScroll = app.appendChild(makeNode('main', '', ['main-scroll']))
+  mainScroll.appendChild(makeNode('section', 'tab-anatomy', ['tab-panel', 'active']))
+  const tabGuard = mainScroll.appendChild(makeNode('section', 'tab-guard', ['tab-panel']))
+  tabGuard.appendChild(makeNode('div', '', ['guard-global-row']))
+  mainScroll.appendChild(makeNode('section', 'tab-routing', ['tab-panel']))
+  mainScroll.appendChild(makeNode('section', 'tab-orchestration', ['tab-panel']))
+
+  const fallbackNodes = new Map<string, StubNode>()
+  const docQuerySelector = (sel: string): StubNode | null => {
+    const found = rootDoc.querySelector(sel)
+    if (found) return found
+    if (sel.startsWith('[data-')) return null
+    if (!fallbackNodes.has(sel)) fallbackNodes.set(sel, makeNode('div', sel.startsWith('#') ? sel.slice(1) : ''))
+    return fallbackNodes.get(sel)!
+  }
+
+  const sampleMcpSummary: McpHubSummary = {
+    enabled: true,
+    autoTakeover: true,
+    daemonOnline: true,
+    port: 18971,
+    managedCount: 3,
+    poolableCount: 2,
+    exemptCount: 1,
+    activeChildCount: 1,
+    hibernatedChildCount: 1,
+    savedMemoryBytes: 512 * 1024 * 1024,
+    ledgerBackedUpCount: 5,
+    sentinelHealthy: true
+  }
+  const sampleMcpState: McpHubState = {
+    summary: sampleMcpSummary,
+    daemonPid: 18971,
+    orcaPid: 12000,
+    watchedConfigCount: 3,
+    ledgerState: 'applied',
+    lastScanAt: Date.now(),
+    lastEventNote: '已接管 3 份配置',
+    servers: [
+      {
+        id: 'ssh-mcp',
+        displayName: 'ssh-mcp',
+        classification: 'poolable',
+        exemptReason: null,
+        enabled: true,
+        runtimeState: 'shared_running',
+        clients: ['claude', 'codex', 'agy'],
+        sources: [{ client: 'claude', configPath: 'C:/u/.claude.json', scope: 'global', currentlyPatched: true }],
+        commandPreview: 'npx -y @pkg/ssh-mcp --token ***',
+        sharedEndpointPreview: 'http://127.0.0.1:18971/mcp/***/ssh-mcp',
+        rawProcessCount: 4,
+        rawMemoryBytes: 360 * 1024 * 1024,
+        sharedProcessCount: 1,
+        sharedMemoryBytes: 80 * 1024 * 1024,
+        savedMemoryBytes: 280 * 1024 * 1024,
+        inFlightRequests: 1,
+        totalRoutedRequests: 20,
+        lastRpcAt: Date.now(),
+        sharedPid: 22334
+      },
+      {
+        id: 'ctx7',
+        displayName: 'ctx7',
+        classification: 'poolable',
+        exemptReason: null,
+        enabled: true,
+        runtimeState: 'shared_hibernated',
+        clients: ['codex'],
+        sources: [{ client: 'codex', configPath: 'C:/u/.codex/config.toml', scope: 'global', currentlyPatched: true }],
+        commandPreview: 'npx -y @upstash/context7-mcp',
+        sharedEndpointPreview: 'http://127.0.0.1:18971/mcp/***/ctx7',
+        rawProcessCount: 2,
+        rawMemoryBytes: 232 * 1024 * 1024,
+        sharedProcessCount: 0,
+        sharedMemoryBytes: 0,
+        savedMemoryBytes: 232 * 1024 * 1024,
+        inFlightRequests: 0,
+        totalRoutedRequests: 5,
+        lastRpcAt: Date.now() - 60_000,
+        sharedPid: null
+      },
+      {
+        id: 'omtc-orchestration',
+        displayName: 'omtc-orchestration',
+        classification: 'exempt',
+        exemptReason: 'omtc-orchestration 依赖调用方工作目录与 PID 身份隔离',
+        enabled: true,
+        runtimeState: 'exempt_isolated',
+        clients: ['claude', 'codex', 'agy'],
+        sources: [{ client: 'claude', configPath: 'C:/u/.claude.json', scope: 'plugin', currentlyPatched: false }],
+        commandPreview: 'node F:/orca-dispatch-plugin/mcp/omtc-orchestration.mjs',
+        sharedEndpointPreview: null,
+        rawProcessCount: 1,
+        rawMemoryBytes: 40 * 1024 * 1024,
+        sharedProcessCount: 0,
+        sharedMemoryBytes: 0,
+        savedMemoryBytes: 0,
+        inFlightRequests: 0,
+        totalRoutedRequests: 0,
+        lastRpcAt: null,
+        sharedPid: null
+      }
+    ]
+  }
+
+  const rpcCalls: { name: string; input: unknown }[] = []
+  const sseListeners = new Map<string, (payload: unknown) => void>()
+  const source = panelJs.replace(/void boot\(\)\s*$/, '')
+  const api = runInNewContext(
+    source + '\n;({ state, bindEvents, subscribeWorker, setActiveTab, setSettingsOpen, renderMcpHubTab })',
+    {
+      document: {
+        documentElement: makeNode('html'),
+        activeElement: null,
+        body: rootDoc,
+        visibilityState: 'visible',
+        createElement: (tag: string) => makeNode(tag),
+        getElementById: (id: string) => docQuerySelector('#' + id),
+        querySelector: docQuerySelector,
+        querySelectorAll: (sel: string) => rootDoc.querySelectorAll(sel),
+        addEventListener: () => {}
+      },
+      window: { addEventListener: () => {}, orca: true },
+      structuredClone,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      orca: {
+        plugin: {
+          async request(name: string, input: unknown) {
+            rpcCalls.push({ name, input: input === undefined ? undefined : JSON.parse(JSON.stringify(input)) })
+            if (name === 'mcpHub.getState' || name === 'mcpHub.rescan') return structuredClone(sampleMcpState)
+            if (name.startsWith('mcpHub.')) return { ok: true, message: 'ok', state: structuredClone(sampleMcpState) }
+            if (name === 'settings.patch') return { globalSettings: { ...DEFAULT_GLOBAL_SETTINGS, ...(input as { patch?: Partial<GlobalSettings> })?.patch }, globalSettingsRevision: 2 }
+            return { ok: true }
+          },
+          on: (event: string, fn: (payload: unknown) => void) => {
+            sseListeners.set(event, fn)
+            return { dispose: () => {} }
+          }
+        },
+        on: () => ({ dispose: () => {} })
+      }
+    }
+  )
+
+  api.bindEvents()
+  api.subscribeWorker()
+
+  // Single-row 7 tabs in exact order; panel-nav has ONLY .tabbar (no second row)
+  assert.deepEqual(
+    tabbar.children.map(btn => btn.dataset.tab || btn.dataset.navTab),
+    ['anatomy', 'guard', 'memory', 'mcp', 'routing', 'orchestration', 'settings']
+  )
+  assert.equal(panelNav.children.length, 1)
+  assert.equal(panelNav.children[0], tabbar)
+
+  // #btn-guard-toggle moved into #tab-guard top [data-guard-master-row="1"]
+  const masterRow = tabGuard.children[0]
+  assert.equal(masterRow.dataset.guardMasterRow, '1')
+  assert.equal(guardToggle.parentNode, masterRow)
+
+  // Activate MCP tab -> fetches mcpHub.getState and renders 4 filters + cards + sentinel
+  api.setActiveTab('mcp')
+  await delay(10)
+  assert.equal(rpcCalls.some(c => c.name === 'mcpHub.getState'), true)
+  const mcpView = rootDoc.querySelector('[data-mcp-view="1"]')!
+  assert.ok(mcpView)
+  assert.equal(mcpView.classList.contains('active'), true)
+  assert.equal(mcpView.classList.contains('hidden'), false)
+  assert.match(mcpView.innerHTML, /data-mcp-server-id="ssh-mcp"/)
+  assert.match(mcpView.innerHTML, /data-mcp-server-id="ctx7"/)
+  assert.match(mcpView.innerHTML, /data-mcp-server-id="omtc-orchestration"/)
+  assert.match(mcpView.innerHTML, /data-mcp-sentinel="1"/)
+
+  // Expand Diff panel and confirm mcpHub.changed SSE preserves expansion state
+  const diffBtn = makeNode('button')
+  diffBtn.dataset.mcpToggleDiff = 'ssh-mcp'
+  mcpView.dispatch('click', { target: diffBtn })
+  assert.match(mcpView.innerHTML, /data-mcp-diff-panel="ssh-mcp"/)
+  sseListeners.get('mcpHub.changed')?.(structuredClone(sampleMcpState))
+  assert.match(mcpView.innerHTML, /data-mcp-diff-panel="ssh-mcp"/)
+
+  // 4-way MCP filters
+  const clickFilter = (key: string) => {
+    const fBtn = makeNode('button')
+    fBtn.dataset.mcpFilter = key
+    mcpView.dispatch('click', { target: fBtn })
+  }
+  clickFilter('shared')
+  assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="ssh-mcp"'), true)
+  assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="omtc-orchestration"'), false)
+  clickFilter('standby')
+  assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="ctx7"'), true)
+  assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="ssh-mcp"'), false)
+  clickFilter('exempt')
+  assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="omtc-orchestration"'), true)
+  assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="ssh-mcp"'), false)
+  clickFilter('all')
+
+  // All 6 mcpHub RPCs + mcpHubAutoTakeover settings.patch
+  const dispatchAction = async (action: string) => {
+    const b = makeNode('button')
+    b.dataset.mcpAction = action
+    mcpView.dispatch('click', { target: b })
+    await delay(10)
+  }
+  await dispatchAction('rescan')
+  await dispatchAction('restore-native')
+  await dispatchAction('apply-takeover')
+
+  const hibBtn = makeNode('button')
+  hibBtn.dataset.mcpHibernate = 'ssh-mcp'
+  mcpView.dispatch('click', { target: hibBtn })
+  await delay(10)
+
+  const toggleEnabled = makeNode('input')
+  toggleEnabled.dataset.mcpToggleEnabled = 'ssh-mcp'
+  toggleEnabled.checked = false
+  mcpView.dispatch('change', { target: toggleEnabled })
+  await delay(10)
+
+  const autoTakeover = makeNode('input')
+  autoTakeover.dataset.mcpAutoTakeover = '1'
+  autoTakeover.checked = false
+  mcpView.dispatch('change', { target: autoTakeover })
+  await delay(10)
+
+  const calledNames = new Set(rpcCalls.map(c => c.name))
+  for (const expectedRpc of [
+    'mcpHub.getState',
+    'mcpHub.rescan',
+    'mcpHub.setServerEnabled',
+    'mcpHub.hibernateServer',
+    'mcpHub.restoreNative',
+    'mcpHub.applyTakeover',
+    'settings.patch'
+  ]) {
+    assert.equal(calledNames.has(expectedRpc), true, `Missing RPC call: ${expectedRpc}`)
+  }
+
+  // 7th settings tab & gear synchronization + 4th settings group for MCP Hub
+  api.setActiveTab('settings')
+  assert.equal(api.state.settingsOpen, true)
+  assert.equal(api.state.activeTab, 'settings')
+  assert.equal(tabbar.children[6].classList.contains('active'), true)
+  assert.equal(mcpView.classList.contains('hidden'), true)
+  const settingsView = rootDoc.querySelector('[data-settings-view]')!
+  assert.equal(settingsView.classList.contains('active'), true)
+  assert.match(settingsView.innerHTML, /data-settings-card="mcpHub"/)
+  assert.match(settingsView.innerHTML, /data-settings-field="mcpHubEnabled"/)
+  assert.match(settingsView.innerHTML, /data-settings-field="mcpHubAutoTakeover"/)
+  assert.match(settingsView.innerHTML, /data-settings-field="mcpHubPort"/)
+  assert.match(settingsView.innerHTML, /data-settings-field="mcpHubIdleMinutes"/)
+
+  // Closing settings via gear returns to previous non-settings tab ('mcp')
+  sseListeners.get('ui')?.({ type: 'ui', event: 'settings-toggle', open: false })
+  assert.equal(api.state.settingsOpen, false)
+  assert.equal(api.state.activeTab, 'mcp')
+  assert.equal(mcpView.classList.contains('active'), true)
+  assert.equal(mcpView.classList.contains('hidden'), false)
+  assert.equal(tabbar.children[3].classList.contains('active'), true)
+  assert.equal(tabbar.children[6].classList.contains('active'), false)
 })

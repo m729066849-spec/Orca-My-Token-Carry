@@ -270,7 +270,11 @@ const DEFAULT_GLOBAL_SETTINGS = {
   memoryAutoT0Enabled: true,
   memoryAutoT1Enabled: true,
   memoryAutoT1ThresholdPct: 85,
-  memoryScanIntervalSec: 90
+  memoryScanIntervalSec: 90,
+  mcpHubEnabled: true,
+  mcpHubAutoTakeover: true,
+  mcpHubPort: 18971,
+  mcpHubIdleMinutes: 15
 }
 
 const TPS_PRESETS = {
@@ -305,7 +309,9 @@ const SETTINGS_NUMERIC_RANGES = {
   minTurnsContextFloorK: [10, 500],
   bootDormantSkipHours: [1, 48],
   memoryAutoT1ThresholdPct: [65, 96],
-  memoryScanIntervalSec: [45, 300]
+  memoryScanIntervalSec: [45, 300],
+  mcpHubPort: [10240, 65500],
+  mcpHubIdleMinutes: [1, 240]
 }
 
 const TPS_THRESHOLD_FIELDS = ['tpsYellowMin', 'tpsGreenMin', 'tpsBlueMin', 'tpsRainbowMin', 'tpsGaugeMax']
@@ -358,7 +364,11 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
     memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
     memoryAutoT1ThresholdPct: clampGlobalInt(source.memoryAutoT1ThresholdPct, baseInt('memoryAutoT1ThresholdPct'), 65, 96),
-    memoryScanIntervalSec: clampGlobalInt(source.memoryScanIntervalSec, baseInt('memoryScanIntervalSec'), 45, 300)
+    memoryScanIntervalSec: clampGlobalInt(source.memoryScanIntervalSec, baseInt('memoryScanIntervalSec'), 45, 300),
+    mcpHubEnabled: pickBool('mcpHubEnabled'),
+    mcpHubAutoTakeover: pickBool('mcpHubAutoTakeover'),
+    mcpHubPort: clampGlobalInt(source.mcpHubPort, baseInt('mcpHubPort'), 10240, 65500),
+    mcpHubIdleMinutes: clampGlobalInt(source.mcpHubIdleMinutes, baseInt('mcpHubIdleMinutes'), 1, 240)
   }
 }
 
@@ -366,6 +376,7 @@ const normalizeGlobalSettingsClient = normalizeGlobalSettings
 
 const state = {
   activeTab: 'anatomy',
+  lastNonSettingsTab: 'anatomy',
   query: { search: '', depthTier: '', taskCategory: '', dominantOccupancy: '', page: 0, sortBy: 'recent' },
   ledger: null,
   overviewPool: [],
@@ -420,7 +431,12 @@ const state = {
   memoryCategory: 'all',
   memoryFilter: 'all',
   memorySort: 'memory_desc',
-  memoryBusyAction: ''
+  memoryBusyAction: '',
+  mcpHubState: null,
+  mcpHubSummary: null,
+  mcpHubFilter: 'all',
+  mcpHubExpandedDiffIds: new Set(),
+  mcpHubBusyAction: ''
 }
 
 let toastTimer = null
@@ -791,6 +807,15 @@ function renderTabBadges() {
   if (memoryBadge) {
     memoryBadge.textContent = String(memReclaimCount)
     memoryBadge.classList?.toggle?.('hidden', !(memReclaimCount > 0))
+  }
+  const mcpBadge = $('[data-mcp-tab-badge]')
+  const mcpSum = getEffectiveMcpHubSummary()
+  const mcpCount = Number(mcpSum?.activeChildCount) > 0
+    ? Number(mcpSum.activeChildCount)
+    : (Number(mcpSum?.poolableCount) || 0)
+  if (mcpBadge) {
+    mcpBadge.textContent = String(mcpCount)
+    mcpBadge.classList?.toggle?.('hidden', !(mcpCount > 0))
   }
 }
 
@@ -3061,12 +3086,19 @@ async function fetchLedger() {
         state.memoryState = { ...state.memoryState, summary: ledger.memorySummary }
       }
     }
+    if (ledger?.mcpHubSummary) {
+      state.mcpHubSummary = ledger.mcpHubSummary
+      if (state.mcpHubState) {
+        state.mcpHubState = { ...state.mcpHubState, summary: ledger.mcpHubSummary }
+      }
+    }
     if (defaultOverview) state.overviewPool = ledger.sessions || []
     renderTabBadges()
     renderOverview()
     renderSessions()
     if (state.activeTab === 'guard') renderGuardTab()
     if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
+    if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
   } catch (err) {
     if (sequence === ledgerFetchSequence) showToast(`加载会话失败: ${err?.message || err}`, 'err')
   }
@@ -3353,6 +3385,9 @@ function setWindowVisible(visible) {
     } else if (state.activeTab === 'memory') {
       renderMemoryTab()
       if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchMemoryState(false)
+    } else if (state.activeTab === 'mcp') {
+      renderMcpHubTab()
+      if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchMcpHubState(false)
     } else if (state.activeTab === 'anatomy') {
       syncTpsTicker()
       if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchLedger()
@@ -3617,6 +3652,38 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
             </span>
           </div>
         </div>
+      </div>
+    </div>
+
+    <div class="card settings-card" data-settings-card="mcpHub">
+      <div class="settings-card-head">
+        <span class="card-title inline-icon-text">${iconSvg('plug')}<span>MCP 共享中枢与防死锁哨兵</span></span>
+      </div>
+      <div class="settings-toggle-list">
+        <div class="switch-row settings-switch-row">
+          <span class="settings-switch-text">
+            <strong>启用三端 MCP 共享中枢</strong>
+            <small class="muted-text">跨 Claude / Codex / AGY 复用本地 stdio MCP 子进程；关闭时立即按 WAL 账本还原原生配置</small>
+          </span>
+          <label class="toggle sm">
+            <input type="checkbox" data-settings-field="mcpHubEnabled" ${cfg.mcpHubEnabled ? 'checked' : ''} aria-label="启用三端 MCP 共享中枢" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+        <div class="switch-row settings-switch-row">
+          <span class="settings-switch-text">
+            <strong>新装全局 stdio 自动智能接管</strong>
+            <small class="muted-text">扫描到新增可复用全局 stdio MCP 时自动接管共享，自动跳过豁免隔离服务</small>
+          </span>
+          <label class="toggle sm">
+            <input type="checkbox" data-settings-field="mcpHubAutoTakeover" ${cfg.mcpHubAutoTakeover ? 'checked' : ''} aria-label="新装全局 stdio 自动智能接管" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+      </div>
+      <div class="settings-num-grid">
+        ${numField('mcpHubPort', '回环监听端口', 'TCP', 10240, 65500)}
+        ${numField('mcpHubIdleMinutes', '空闲自动休眠', '分钟', 1, 240)}
       </div>
     </div>
   `
@@ -4290,27 +4357,557 @@ function bindMemoryView(view) {
   })
 }
 
-function ensureSettingsNavButton() {
-  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
-  const nav = $('.panel-nav')
-  if (!nav) return null
-  const existing = nav.querySelector?.('[data-action="toggle-settings"]') || $('[data-action="toggle-settings"]')
-  if (existing) {
-    if (existing.dataset && !existing.dataset.navSettings) existing.dataset.navSettings = '1'
-    return existing
+function detachFromStubParent(node, nextParent) {
+  const oldParent = node?.parentNode
+  if (oldParent && oldParent !== nextParent && Array.isArray(oldParent.children)) {
+    const idx = oldParent.children.indexOf(node)
+    if (idx >= 0) oldParent.children.splice(idx, 1)
   }
-  if (typeof nav.appendChild !== 'function') return null
+}
+
+function ensureGuardTogglePlacement() {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const tabGuard = $('#tab-guard')
+  const toggle = $('#btn-guard-toggle')
+  if (!tabGuard || !toggle || typeof tabGuard.insertBefore !== 'function') return null
+  let row = tabGuard.querySelector?.('[data-guard-master-row="1"]') || $('[data-guard-master-row="1"]')
+  if (!row) {
+    row = document.createElement('div')
+    row.className = 'guard-master-row'
+    if (row.dataset) row.dataset.guardMasterRow = '1'
+    const label = document.createElement('span')
+    label.className = 'guard-master-label'
+    label.innerHTML = `${iconSvg('shield')}<span>自动压缩总控</span>`
+    row.appendChild?.(label)
+    const first = tabGuard.firstChild ?? tabGuard.children?.[0] ?? null
+    tabGuard.insertBefore(row, first)
+  }
+  if (toggle.parentNode !== row && typeof row.appendChild === 'function') {
+    detachFromStubParent(toggle, row)
+    row.appendChild(toggle)
+  }
+  return row
+}
+
+function getEffectiveMcpHubSummary() {
+  return state.mcpHubState?.summary || state.mcpHubSummary || state.ledger?.mcpHubSummary || null
+}
+
+function ensureMcpNavButton() {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const tabbar = $('.tabbar')
+  if (!tabbar) return null
+  const existing = tabbar.querySelector?.('[data-nav-tab="mcp"]') || $('[data-nav-tab="mcp"]')
+  if (existing) return existing
   const btn = document.createElement('button')
   btn.type = 'button'
-  btn.className = 'btn btn-secondary nav-settings-btn'
-  btn.dataset.action = 'toggle-settings'
-  btn.dataset.navSettings = '1'
-  btn.setAttribute('aria-label', '全局设置')
-  btn.setAttribute('aria-pressed', String(state.settingsOpen))
-  btn.title = '全局设置'
-  btn.innerHTML = `${iconSvg('settings')}<span class="nav-settings-text">设置</span>`
-  nav.appendChild(btn)
+  btn.className = 'tab-btn'
+  if (btn.dataset) btn.dataset.navTab = 'mcp'
+  btn.setAttribute?.('role', 'tab')
+  btn.setAttribute?.('aria-selected', String(state.activeTab === 'mcp' && !state.settingsOpen))
+  btn.innerHTML = `${iconSvg('plug', 'tab-btn-icon')}<span class="tab-btn-label">MCP</span><span class="tab-badge hidden" data-mcp-tab-badge="1">0</span>`
+  const routingBtn = $('#nav-routing')
+  if (routingBtn && typeof tabbar.insertBefore === 'function' && routingBtn.parentNode === tabbar) {
+    tabbar.insertBefore(btn, routingBtn)
+  } else if (routingBtn && typeof tabbar.insertBefore === 'function') {
+    try {
+      tabbar.insertBefore(btn, routingBtn)
+    } catch {
+      tabbar.appendChild?.(btn)
+    }
+  } else {
+    tabbar.appendChild?.(btn)
+  }
   return btn
+}
+
+function ensureSettingsNavButton() {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const tabbar = $('.tabbar')
+  const host = tabbar || $('.panel-nav')
+  if (!host) return null
+  const existing = host.querySelector?.('[data-nav-tab="settings"]') ||
+    host.querySelector?.('[data-action="toggle-settings"]') ||
+    $('[data-nav-tab="settings"]') ||
+    $('[data-action="toggle-settings"]')
+  if (existing) {
+    if (existing.dataset) {
+      existing.dataset.navTab = 'settings'
+      existing.dataset.navSettings = '1'
+      existing.dataset.action = 'toggle-settings'
+    }
+    if (tabbar && existing.parentNode !== tabbar && typeof tabbar.appendChild === 'function') {
+      detachFromStubParent(existing, tabbar)
+      tabbar.appendChild(existing)
+    }
+    return existing
+  }
+  if (typeof host.appendChild !== 'function') return null
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'tab-btn nav-settings-btn'
+  if (btn.dataset) {
+    btn.dataset.navTab = 'settings'
+    btn.dataset.navSettings = '1'
+    btn.dataset.action = 'toggle-settings'
+  }
+  btn.setAttribute?.('role', 'tab')
+  btn.setAttribute?.('aria-label', '全局设置')
+  btn.setAttribute?.('aria-selected', String(state.settingsOpen))
+  btn.setAttribute?.('aria-pressed', String(state.settingsOpen))
+  btn.title = '全局设置'
+  btn.innerHTML = `${iconSvg('settings', 'tab-btn-icon')}<span class="tab-btn-label">设置</span>`
+  host.appendChild(btn)
+  return btn
+}
+
+function ensurePrimaryNavTabs() {
+  const memBtn = ensureMemoryNavButton()
+  const mcpBtn = ensureMcpNavButton()
+  const settingsBtn = ensureSettingsNavButton()
+  return { memBtn, mcpBtn, settingsBtn }
+}
+
+const MCP_FILTER_DEFS = [
+  { key: 'all', label: '全部' },
+  { key: 'shared', label: '已接管复用' },
+  { key: 'standby', label: '待命/原生' },
+  { key: 'exempt', label: '智能豁免隔离' }
+]
+
+const MCP_RUNTIME_META = {
+  shared_running: { label: '共享运行中', cls: 'pill-ok' },
+  shared_hibernated: { label: '0 MB 休眠待命', cls: 'pill-info' },
+  native_stdio: { label: '原生 stdio', cls: 'pill-muted' },
+  exempt_isolated: { label: '豁免隔离', cls: 'pill-purple' },
+  crashed_backoff: { label: '崩溃退避自愈', cls: 'pill-danger' }
+}
+
+const MCP_CLIENT_LABELS = {
+  claude: { label: 'Claude', brand: 'claude' },
+  codex: { label: 'Codex', brand: 'codex' },
+  agy: { label: 'AGY', brand: 'antigravity' }
+}
+
+const MCP_LEDGER_LABELS = {
+  native: '原生未接管',
+  applying: '接管写入中',
+  applied: '已接管 (WAL 已备份)',
+  rolling_back: '回滚还原中'
+}
+
+function matchesMcpFilter(server, filter) {
+  if (!filter || filter === 'all') return true
+  if (filter === 'shared') {
+    return server?.classification === 'poolable' &&
+      (server?.runtimeState === 'shared_running' || server?.runtimeState === 'shared_hibernated')
+  }
+  if (filter === 'standby') {
+    return server?.runtimeState === 'shared_hibernated' ||
+      server?.runtimeState === 'native_stdio' ||
+      server?.runtimeState === 'crashed_backoff'
+  }
+  if (filter === 'exempt') {
+    return server?.classification === 'exempt' || server?.runtimeState === 'exempt_isolated'
+  }
+  return true
+}
+
+function ensureMcpViewContainer() {
+  const existing = $('[data-mcp-view="1"]') || $('[data-mcp-view]')
+  if (existing) return existing
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  const mainScroll = $('.main-scroll')
+  if (!mainScroll || typeof mainScroll.appendChild !== 'function') return null
+  const section = document.createElement('section')
+  section.className = state.activeTab === 'mcp' && !state.settingsOpen ? 'tab-panel mcp-view active' : 'tab-panel mcp-view hidden'
+  if (section.dataset) section.dataset.mcpView = '1'
+  section.setAttribute?.('role', 'tabpanel')
+  section.setAttribute?.('aria-label', 'MCP 共享中枢')
+  const settingsView = $('[data-settings-view]')
+  if (settingsView && typeof mainScroll.insertBefore === 'function' && settingsView.parentNode === mainScroll) {
+    mainScroll.insertBefore(section, settingsView)
+  } else {
+    mainScroll.appendChild(section)
+  }
+  bindMcpView(section)
+  return section
+}
+
+function renderMcpServerCardHtml(item) {
+  const rtMeta = MCP_RUNTIME_META[item.runtimeState] || MCP_RUNTIME_META.native_stdio
+  const isPoolable = item.classification === 'poolable'
+  const isBusy = Boolean(state.mcpHubBusyAction)
+  const diffOpen = state.mcpHubExpandedDiffIds.has(item.id)
+  const clientsHtml = (Array.isArray(item.clients) ? item.clients : []).map(client => {
+    const meta = MCP_CLIENT_LABELS[client] || { label: String(client), brand: '' }
+    return `<span class="mcp-client-chip" data-mcp-client="${esc(client)}">${meta.brand ? renderAgentBrandBadge(meta.brand, 12) : ''}<span>${esc(meta.label)}</span></span>`
+  }).join('')
+
+  const toggleHtml = isPoolable
+    ? `
+      <label class="toggle sm" title="${item.enabled ? '停用该服务共享池化并恢复原生 stdio' : '启用该服务加入共享中枢'}">
+        <input type="checkbox" data-mcp-toggle-enabled="${esc(item.id)}" ${item.enabled ? 'checked' : ''} ${isBusy ? 'disabled' : ''} aria-label="托管开关 ${esc(item.displayName)}" />
+        <span class="toggle-track"></span>
+      </label>
+    `
+    : `<span class="pill pill-compact pill-purple">${iconSvg('shield')}<span>自动豁免</span></span>`
+
+  const exemptHtml = item.exemptReason
+    ? `<div class="mcp-exempt-note">${iconSvg('lock')} <span>${esc(item.exemptReason)}</span></div>`
+    : ''
+
+  const sourcesHtml = (Array.isArray(item.sources) ? item.sources : []).map(src => {
+    const clientMeta = MCP_CLIENT_LABELS[src.client] || { label: String(src.client) }
+    const patchTag = src.currentlyPatched ? '已接管' : '原生'
+    return `${clientMeta.label} [${src.scope} · ${patchTag}] ${src.configPath}`
+  }).join('\n')
+
+  const diffPanelHtml = diffOpen
+    ? `
+      <div class="mcp-diff-panel" data-mcp-diff-panel="${esc(item.id)}">
+        <div class="mcp-diff-row">
+          <span class="mcp-diff-k">原生 stdio 命令（已脱敏）</span>
+          <pre class="mcp-diff-code">${esc(item.commandPreview || '—')}</pre>
+        </div>
+        <div class="mcp-diff-row">
+          <span class="mcp-diff-k">本地共享复用端点（已脱敏）</span>
+          <pre class="mcp-diff-code is-shared">${esc(item.sharedEndpointPreview || '未接管（保持原生 stdio）')}</pre>
+        </div>
+        ${sourcesHtml ? `<div class="mcp-diff-row"><span class="mcp-diff-k">来源配置文件 (${item.sources.length})</span><pre class="mcp-diff-code">${esc(sourcesHtml)}</pre></div>` : ''}
+      </div>
+    `
+    : ''
+
+  const hibernateBtnHtml = item.runtimeState === 'shared_running'
+    ? `<button type="button" class="btn btn-warn-soft btn-xs" data-mcp-hibernate="${esc(item.id)}" ${isBusy ? 'disabled' : ''}>${iconSvg('moon')}<span>${state.mcpHubBusyAction === `hibernate:${item.id}` ? '休眠中…' : '立即休眠'}</span></button>`
+    : ''
+
+  const rpcParts = [
+    `路由 ${Number(item.totalRoutedRequests) || 0} 次`,
+    `在途 ${Number(item.inFlightRequests) || 0}`
+  ]
+  if (item.sharedPid) rpcParts.push(`PID ${item.sharedPid}`)
+  if (item.lastRpcAt) rpcParts.push(`最近 ${fmtClock(item.lastRpcAt)}`)
+
+  return `
+    <article class="card mcp-server-card state-${esc(item.runtimeState || 'native_stdio')}" data-mcp-server-id="${esc(item.id)}" data-mcp-classification="${esc(item.classification || 'exempt')}" data-mcp-runtime-state="${esc(item.runtimeState || 'native_stdio')}">
+      <div class="mcp-server-head">
+        <div class="mcp-server-title-group">
+          <div class="mcp-server-name" title="${esc(item.displayName)}">${esc(item.displayName)}</div>
+          <div class="mcp-server-badges">
+            <span class="pill pill-compact ${rtMeta.cls}">${esc(rtMeta.label)}</span>
+            <span class="pill pill-compact ${isPoolable ? 'pill-accent' : 'pill-muted'}">${isPoolable ? '可池化复用' : '智能豁免隔离'}</span>
+          </div>
+        </div>
+        ${toggleHtml}
+      </div>
+      ${clientsHtml ? `<div class="mcp-client-tags">${clientsHtml}</div>` : ''}
+      <div class="mcp-compare-strip">
+        <div class="mcp-compare-cell">
+          <span class="mcp-compare-k">原生进程 / 估算</span>
+          <span class="mcp-compare-v mono">${Number(item.rawProcessCount) || 0} 进程 · ${esc(fmtBytes(item.rawMemoryBytes))}</span>
+        </div>
+        <div class="mcp-compare-cell">
+          <span class="mcp-compare-k">共享实占</span>
+          <span class="mcp-compare-v mono">${Number(item.sharedProcessCount) || 0} 进程 · ${esc(fmtBytes(item.sharedMemoryBytes))}</span>
+        </div>
+        <div class="mcp-compare-cell">
+          <span class="mcp-compare-k">净省内存</span>
+          <span class="mcp-compare-v mono is-saved">${Number(item.savedMemoryBytes) > 0 ? `+${esc(fmtBytes(item.savedMemoryBytes))}` : '0 B'}</span>
+        </div>
+      </div>
+      ${exemptHtml}
+      <button type="button" class="btn btn-ghost btn-xs mcp-diff-toggle" data-mcp-toggle-diff="${esc(item.id)}" aria-expanded="${diffOpen ? 'true' : 'false'}">
+        ${iconSvg(diffOpen ? 'chevron-up' : 'chevron-down')}
+        <span>${diffOpen ? '收起脱敏命令与端点对比' : '展开脱敏命令与端点对比'}</span>
+      </button>
+      ${diffPanelHtml}
+      <div class="mcp-server-actions">
+        <span class="mcp-server-rpc-meta mono">${esc(rpcParts.join(' · '))}</span>
+        <div class="mcp-server-action-btns">
+          ${hibernateBtnHtml}
+        </div>
+      </div>
+    </article>
+  `
+}
+
+function renderMcpHubViewHtml() {
+  const hubState = state.mcpHubState
+  const gs = state.globalSettings || DEFAULT_GLOBAL_SETTINGS
+  const summary = getEffectiveMcpHubSummary() || {
+    enabled: gs.mcpHubEnabled !== false,
+    autoTakeover: gs.mcpHubAutoTakeover !== false,
+    daemonOnline: false,
+    port: gs.mcpHubPort || 18971,
+    managedCount: 0,
+    poolableCount: 0,
+    exemptCount: 0,
+    activeChildCount: 0,
+    hibernatedChildCount: 0,
+    savedMemoryBytes: 0,
+    ledgerBackedUpCount: 0,
+    sentinelHealthy: false
+  }
+  const servers = Array.isArray(hubState?.servers) ? hubState.servers : []
+  const activeFilter = state.mcpHubFilter || 'all'
+  const filteredServers = servers.filter(item => matchesMcpFilter(item, activeFilter))
+  const isBusy = Boolean(state.mcpHubBusyAction)
+  const port = summary.port || gs.mcpHubPort || 18971
+  const onlinePill = summary.daemonOnline
+    ? `<span class="pill pill-ok">${iconSvg('check')}<span>:${port} 在线</span></span>`
+    : `<span class="pill pill-muted"><span>已还原原生 stdio</span></span>`
+  const ledgerState = hubState?.ledgerState || 'native'
+  const ledgerLabel = MCP_LEDGER_LABELS[ledgerState] || ledgerState
+  const isTakenOver = ledgerState === 'applied' || (Number(summary.ledgerBackedUpCount) || 0) > 0
+  const autoTakeoverChecked = state.settingsDraft?.mcpHubAutoTakeover ?? summary.autoTakeover ?? gs.mcpHubAutoTakeover
+
+  const filtersHtml = MCP_FILTER_DEFS.map(def => {
+    const count = servers.filter(item => matchesMcpFilter(item, def.key)).length
+    const active = activeFilter === def.key
+    return `
+      <button type="button" class="mcp-filter-btn ${active ? 'active' : ''}" data-mcp-filter="${def.key}" aria-pressed="${active ? 'true' : 'false'}">
+        <span>${esc(def.label)}</span>
+        <span class="mcp-filter-count mono">${count}</span>
+      </button>
+    `
+  }).join('')
+
+  const serversHtml = filteredServers.length
+    ? filteredServers.map(renderMcpServerCardHtml).join('')
+    : `<div class="empty-state mcp-empty-state">${!hubState ? '正在扫描 Claude / Codex / AGY 全局 MCP 配置…' : '当前筛选条件下暂无 MCP 服务条目'}</div>`
+
+  return `
+    <div class="card mcp-hero-card" data-mcp-hero="1">
+      <div class="mcp-hero-head">
+        <span class="card-title inline-icon-text">${iconSvg('plug')}<span>三端 MCP 实时共享中枢</span></span>
+        ${onlinePill}
+      </div>
+      <div class="mcp-hero-metrics">
+        <div class="mcp-metric-box">
+          <span class="mcp-metric-k">净省内存</span>
+          <span class="mcp-metric-v mono is-ok">${esc(fmtBytes(summary.savedMemoryBytes))}</span>
+          <span class="mcp-metric-sub mono">活跃 ${summary.activeChildCount} · 休眠 ${summary.hibernatedChildCount}</span>
+        </div>
+        <div class="mcp-metric-box">
+          <span class="mcp-metric-k">中枢端口</span>
+          <span class="mcp-metric-v mono ${summary.daemonOnline ? 'is-info' : 'is-warn'}">:${port}</span>
+          <span class="mcp-metric-sub">${summary.daemonOnline ? '本地回环复用中' : '已还原原生 stdio'}</span>
+        </div>
+        <div class="mcp-metric-box">
+          <span class="mcp-metric-k">WAL 备份账本</span>
+          <span class="mcp-metric-v mono">${Number(summary.ledgerBackedUpCount) || 0} 条</span>
+          <span class="mcp-metric-sub mono">池化 ${summary.poolableCount} · 豁免 ${summary.exemptCount}</span>
+        </div>
+      </div>
+      <div class="mcp-hero-switch">
+        <div class="mcp-hero-switch-text">
+          <strong>新装全局 stdio 自动智能接管</strong>
+          <small>自动识别 Claude / Codex / AGY 新增可复用服务并共享，豁免隔离项永不改写</small>
+        </div>
+        <label class="toggle sm">
+          <input type="checkbox" data-mcp-auto-takeover="1" ${autoTakeoverChecked ? 'checked' : ''} aria-label="新装全局 stdio 自动智能接管" />
+          <span class="toggle-track"></span>
+        </label>
+      </div>
+      <div class="mcp-hero-actions">
+        <button type="button" class="btn btn-secondary btn-xs" data-mcp-action="rescan" ${isBusy ? 'disabled' : ''}>${iconSvg('refresh')}<span>${state.mcpHubBusyAction === 'rescan' ? '扫描中…' : '重新扫描'}</span></button>
+        <button type="button" class="btn ${isTakenOver ? 'btn-warn-soft' : 'btn-ghost'} btn-xs" data-mcp-action="restore-native" ${isBusy ? 'disabled' : ''}>${iconSvg('arrow-left')}<span>${state.mcpHubBusyAction === 'restore' ? '还原中…' : '一键还原原生 stdio'}</span></button>
+        <button type="button" class="btn ${isTakenOver ? 'btn-secondary' : 'btn-primary'} btn-xs" data-mcp-action="apply-takeover" ${isBusy ? 'disabled' : ''}>${iconSvg('zap')}<span>${state.mcpHubBusyAction === 'takeover' ? '接管中…' : '一键恢复智能接管'}</span></button>
+      </div>
+    </div>
+
+    <div class="mcp-filter-bar" role="group" aria-label="MCP 服务分类筛选">
+      ${filtersHtml}
+    </div>
+
+    <div class="mcp-server-list" data-mcp-server-list="1">
+      ${serversHtml}
+    </div>
+
+    <div class="card mcp-sentinel-bar" data-mcp-sentinel="1">
+      <div class="section-header">
+        <span class="section-title inline-icon-text">${iconSvg('shield')}<span>防死锁哨兵与账本状态</span></span>
+        <span class="pill pill-compact ${summary.sentinelHealthy ? 'pill-ok' : 'pill-muted'}">${summary.sentinelHealthy ? '哨兵守护正常' : '哨兵待机'}</span>
+      </div>
+      <div class="mcp-sentinel-grid mono">
+        <span>守护 PID: <strong>${hubState?.daemonPid ?? '—'}</strong></span>
+        <span>Orca PID: <strong>${hubState?.orcaPid ?? '—'}</strong></span>
+        <span>监听配置: <strong>${Number(hubState?.watchedConfigCount) || 0} 份</strong></span>
+        <span>账本态: <strong>${esc(ledgerLabel)}</strong></span>
+      </div>
+      <div class="mcp-sentinel-note">${esc(hubState?.lastEventNote || 'Orca 退出或崩溃时，哨兵将在秒级自动按 WAL 备份账本无损还原全部原生 stdio 配置。')}</div>
+    </div>
+  `
+}
+
+function renderMcpHubTab() {
+  const view = ensureMcpViewContainer()
+  if (!view) return
+  const mainScroll = $('.main-scroll')
+  const prevScroll = mainScroll ? mainScroll.scrollTop : 0
+  view.innerHTML = renderMcpHubViewHtml()
+  if (mainScroll) mainScroll.scrollTop = prevScroll
+}
+
+let mcpHubFetchSeq = 0
+async function fetchMcpHubState(rescan = false) {
+  if (typeof orca === 'undefined' || !orca?.plugin?.request) return null
+  const seq = ++mcpHubFetchSeq
+  if (rescan) {
+    state.mcpHubBusyAction = 'rescan'
+    if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
+  }
+  try {
+    const next = rescan
+      ? await orca.plugin.request('mcpHub.rescan', { applyTakeover: false })
+      : await orca.plugin.request('mcpHub.getState')
+    if (seq !== mcpHubFetchSeq || !next || typeof next !== 'object') return next
+    state.mcpHubState = next
+    if (next.summary) state.mcpHubSummary = next.summary
+    renderTabBadges()
+    if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
+    return next
+  } catch (err) {
+    if (rescan && seq === mcpHubFetchSeq) showToast(`扫描 MCP 配置失败: ${err?.message || err}`, 'err')
+    return null
+  } finally {
+    if (rescan && state.mcpHubBusyAction === 'rescan') {
+      state.mcpHubBusyAction = ''
+      if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
+    }
+  }
+}
+
+async function handleMcpSetServerEnabled(id, enabled) {
+  if (!id || state.mcpHubBusyAction || typeof orca === 'undefined' || !orca?.plugin?.request) return
+  state.mcpHubBusyAction = `toggle:${id}`
+  renderMcpHubTab()
+  try {
+    const res = await orca.plugin.request('mcpHub.setServerEnabled', { id, enabled: Boolean(enabled) })
+    if (res?.state) {
+      state.mcpHubState = res.state
+      if (res.state.summary) state.mcpHubSummary = res.state.summary
+    }
+    renderTabBadges()
+    showToast(res?.message || (enabled ? `已启用 ${id} 共享复用` : `已停用 ${id} 并还原原生 stdio`), res?.ok === false ? 'warn' : 'ok')
+  } catch (err) {
+    showToast(`更新 MCP 托管状态失败: ${err?.message || err}`, 'err')
+  } finally {
+    state.mcpHubBusyAction = ''
+    if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
+  }
+}
+
+async function handleMcpHibernateServer(id) {
+  if (!id || state.mcpHubBusyAction || typeof orca === 'undefined' || !orca?.plugin?.request) return
+  state.mcpHubBusyAction = `hibernate:${id}`
+  renderMcpHubTab()
+  try {
+    const res = await orca.plugin.request('mcpHub.hibernateServer', { id })
+    if (res?.state) {
+      state.mcpHubState = res.state
+      if (res.state.summary) state.mcpHubSummary = res.state.summary
+    }
+    renderTabBadges()
+    showToast(res?.message || `已休眠 ${id}`, res?.ok === false ? 'warn' : 'ok')
+  } catch (err) {
+    showToast(`休眠 MCP 服务失败: ${err?.message || err}`, 'err')
+  } finally {
+    state.mcpHubBusyAction = ''
+    if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
+  }
+}
+
+async function handleMcpRestoreNative() {
+  if (state.mcpHubBusyAction || typeof orca === 'undefined' || !orca?.plugin?.request) return
+  state.mcpHubBusyAction = 'restore'
+  renderMcpHubTab()
+  try {
+    const res = await orca.plugin.request('mcpHub.restoreNative')
+    if (res?.state) {
+      state.mcpHubState = res.state
+      if (res.state.summary) state.mcpHubSummary = res.state.summary
+    }
+    renderTabBadges()
+    showToast(res?.message || '已按备份账本恢复三端原生 stdio', res?.ok === false ? 'warn' : 'ok')
+  } catch (err) {
+    showToast(`还原原生 stdio 失败: ${err?.message || err}`, 'err')
+  } finally {
+    state.mcpHubBusyAction = ''
+    if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
+  }
+}
+
+async function handleMcpApplyTakeover() {
+  if (state.mcpHubBusyAction || typeof orca === 'undefined' || !orca?.plugin?.request) return
+  state.mcpHubBusyAction = 'takeover'
+  renderMcpHubTab()
+  try {
+    const res = await orca.plugin.request('mcpHub.applyTakeover')
+    if (res?.state) {
+      state.mcpHubState = res.state
+      if (res.state.summary) state.mcpHubSummary = res.state.summary
+    }
+    renderTabBadges()
+    showToast(res?.message || '已完成可池化 MCP 共享接管', res?.ok === false ? 'warn' : 'ok')
+  } catch (err) {
+    showToast(`恢复智能接管失败: ${err?.message || err}`, 'err')
+  } finally {
+    state.mcpHubBusyAction = ''
+    if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
+  }
+}
+
+function bindMcpView(view) {
+  if (!view || typeof view.addEventListener !== 'function' || view.dataset?.mcpBound === '1') return
+  if (view.dataset) view.dataset.mcpBound = '1'
+  view.addEventListener('click', (e) => {
+    const actionBtn = e.target?.closest?.('[data-mcp-action]')
+    if (actionBtn) {
+      const action = actionBtn.dataset?.mcpAction
+      if (action === 'rescan') void fetchMcpHubState(true)
+      else if (action === 'restore-native') void handleMcpRestoreNative()
+      else if (action === 'apply-takeover') void handleMcpApplyTakeover()
+      return
+    }
+    const filterBtn = e.target?.closest?.('[data-mcp-filter]')
+    if (filterBtn) {
+      const nextFilter = filterBtn.dataset?.mcpFilter || 'all'
+      if (state.mcpHubFilter !== nextFilter) {
+        state.mcpHubFilter = nextFilter
+        renderMcpHubTab()
+      }
+      return
+    }
+    const diffBtn = e.target?.closest?.('[data-mcp-toggle-diff]')
+    if (diffBtn) {
+      const id = diffBtn.dataset?.mcpToggleDiff
+      if (id) {
+        if (state.mcpHubExpandedDiffIds.has(id)) state.mcpHubExpandedDiffIds.delete(id)
+        else state.mcpHubExpandedDiffIds.add(id)
+        renderMcpHubTab()
+      }
+      return
+    }
+    const hibBtn = e.target?.closest?.('[data-mcp-hibernate]')
+    if (hibBtn && !hibBtn.disabled) {
+      void handleMcpHibernateServer(hibBtn.dataset?.mcpHibernate)
+    }
+  })
+  view.addEventListener('change', (e) => {
+    const autoToggle = e.target?.closest?.('[data-mcp-auto-takeover]')
+    if (autoToggle) {
+      queueGlobalSettingsPatch({ mcpHubAutoTakeover: Boolean(autoToggle.checked) }, true)
+      return
+    }
+    const serverToggle = e.target?.closest?.('[data-mcp-toggle-enabled]')
+    if (serverToggle) {
+      const id = serverToggle.dataset?.mcpToggleEnabled
+      if (id) void handleMcpSetServerEnabled(id, Boolean(serverToggle.checked))
+    }
+  })
 }
 
 function ensureSettingsViewContainer() {
@@ -4444,6 +5041,33 @@ function mergeGlobalSettings(nextSettings, revision, options = {}) {
     if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
   }
 
+  if (
+    prev.mcpHubEnabled !== normalized.mcpHubEnabled ||
+    prev.mcpHubAutoTakeover !== normalized.mcpHubAutoTakeover ||
+    prev.mcpHubPort !== normalized.mcpHubPort
+  ) {
+    if (state.mcpHubSummary) {
+      state.mcpHubSummary = {
+        ...state.mcpHubSummary,
+        enabled: normalized.mcpHubEnabled,
+        autoTakeover: normalized.mcpHubAutoTakeover,
+        port: state.mcpHubSummary.daemonOnline ? state.mcpHubSummary.port : normalized.mcpHubPort
+      }
+    }
+    if (state.mcpHubState?.summary) {
+      state.mcpHubState = {
+        ...state.mcpHubState,
+        summary: {
+          ...state.mcpHubState.summary,
+          enabled: normalized.mcpHubEnabled,
+          autoTakeover: normalized.mcpHubAutoTakeover,
+          port: state.mcpHubState.summary.daemonOnline ? state.mcpHubState.summary.port : normalized.mcpHubPort
+        }
+      }
+    }
+    if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
+  }
+
   if (state.settingsOpen) {
     if (!syncSettingsDomInPlace(Boolean(options.forceReset))) renderSettingsView(true)
   }
@@ -4514,6 +5138,33 @@ function queueGlobalSettingsPatch(patch, immediate = false) {
     }
     refreshOverviewMemoryCapsule()
     if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
+  }
+
+  if (
+    Object.hasOwn(patch, 'mcpHubEnabled') ||
+    Object.hasOwn(patch, 'mcpHubAutoTakeover') ||
+    Object.hasOwn(patch, 'mcpHubPort')
+  ) {
+    if (state.mcpHubSummary) {
+      state.mcpHubSummary = {
+        ...state.mcpHubSummary,
+        enabled: nextNormalized.mcpHubEnabled,
+        autoTakeover: nextNormalized.mcpHubAutoTakeover,
+        port: state.mcpHubSummary.daemonOnline ? state.mcpHubSummary.port : nextNormalized.mcpHubPort
+      }
+    }
+    if (state.mcpHubState?.summary) {
+      state.mcpHubState = {
+        ...state.mcpHubState,
+        summary: {
+          ...state.mcpHubState.summary,
+          enabled: nextNormalized.mcpHubEnabled,
+          autoTakeover: nextNormalized.mcpHubAutoTakeover,
+          port: state.mcpHubState.summary.daemonOnline ? state.mcpHubState.summary.port : nextNormalized.mcpHubPort
+        }
+      }
+    }
+    if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
   }
 
   if (COCKPIT_SETTING_KEYS.some(key => changedKeys.includes(key))) {
@@ -4620,16 +5271,24 @@ function setSettingsOpen(open, options = {}) {
   if (wasOpen && !next) {
     void flushGlobalSettings()
   }
+  if (next && state.activeTab && state.activeTab !== 'settings') {
+    state.lastNonSettingsTab = state.activeTab
+  }
   state.settingsOpen = next
+  if (next) {
+    state.activeTab = 'settings'
+  } else if (options.targetTab && options.targetTab !== 'settings') {
+    state.activeTab = options.targetTab
+    state.lastNonSettingsTab = options.targetTab
+  } else if (state.activeTab === 'settings') {
+    state.activeTab = state.lastNonSettingsTab || 'anatomy'
+  }
 
   const app = $('#app')
   app?.classList?.toggle?.('settings-open', next)
 
-  const navBtn = ensureSettingsNavButton() || $('[data-action="toggle-settings"]')
-  if (navBtn) {
-    navBtn.classList?.toggle?.('active', next)
-    navBtn.setAttribute?.('aria-pressed', String(next))
-  }
+  const { memBtn: memNav, mcpBtn: mcpNav, settingsBtn: navBtn } = ensurePrimaryNavTabs()
+  const settingsTabBtn = navBtn || $('[data-nav-tab="settings"]') || $('[data-action="toggle-settings"]')
 
   const view = ensureSettingsViewContainer()
   if (view) {
@@ -4637,19 +5296,29 @@ function setSettingsOpen(open, options = {}) {
     view.classList?.toggle?.('active', next)
   }
 
-  const memNav = ensureMemoryNavButton() || $('[data-nav-tab="memory"]')
   const memView = $('[data-memory-view="1"]') || $('[data-memory-view]')
+  const mcpView = $('[data-mcp-view="1"]') || $('[data-mcp-view]')
 
   if (next) {
     clearTpsTicker()
     clearGuardTicker()
     document.querySelectorAll('.tab-btn').forEach(btn => {
-      btn.classList?.remove?.('active')
-      btn.setAttribute?.('aria-selected', 'false')
+      const isSettingsBtn = getBtnTabKey(btn) === 'settings' || btn === settingsTabBtn
+      btn.classList?.toggle?.('active', isSettingsBtn)
+      btn.setAttribute?.('aria-selected', String(isSettingsBtn))
     })
     if (memNav) {
       memNav.classList?.remove?.('active')
       memNav.setAttribute?.('aria-selected', 'false')
+    }
+    if (mcpNav) {
+      mcpNav.classList?.remove?.('active')
+      mcpNav.setAttribute?.('aria-selected', 'false')
+    }
+    if (settingsTabBtn) {
+      settingsTabBtn.classList?.add?.('active')
+      settingsTabBtn.setAttribute?.('aria-selected', 'true')
+      settingsTabBtn.setAttribute?.('aria-pressed', 'true')
     }
     document.querySelectorAll('.tab-panel').forEach(panel => {
       panel.classList?.remove?.('active')
@@ -4658,34 +5327,62 @@ function setSettingsOpen(open, options = {}) {
       memView.classList?.remove?.('active')
       memView.classList?.add?.('hidden')
     }
+    if (mcpView) {
+      mcpView.classList?.remove?.('active')
+      mcpView.classList?.add?.('hidden')
+    }
     renderSettingsView()
     const mainScroll = $('.main-scroll')
     if (mainScroll) mainScroll.scrollTop = 0
   } else {
+    const targetTab = state.activeTab || 'anatomy'
     document.querySelectorAll('.tab-btn').forEach(btn => {
-      const active = getBtnTabKey(btn) === state.activeTab
+      const active = getBtnTabKey(btn) === targetTab
       btn.classList?.toggle?.('active', active)
       btn.setAttribute?.('aria-selected', String(active))
     })
     if (memNav) {
-      const memActive = state.activeTab === 'memory'
+      const memActive = targetTab === 'memory'
       memNav.classList?.toggle?.('active', memActive)
       memNav.setAttribute?.('aria-selected', String(memActive))
     }
+    if (mcpNav) {
+      const mcpActive = targetTab === 'mcp'
+      mcpNav.classList?.toggle?.('active', mcpActive)
+      mcpNav.setAttribute?.('aria-selected', String(mcpActive))
+    }
+    if (settingsTabBtn) {
+      settingsTabBtn.classList?.remove?.('active')
+      settingsTabBtn.setAttribute?.('aria-selected', 'false')
+      settingsTabBtn.setAttribute?.('aria-pressed', 'false')
+    }
     document.querySelectorAll('.tab-panel').forEach(panel => {
       const isMemPanel = panel.dataset?.memoryView === '1'
-      const active = isMemPanel ? state.activeTab === 'memory' : panel.id === `tab-${state.activeTab}`
+      const isMcpPanel = panel.dataset?.mcpView === '1'
+      const active = isMemPanel
+        ? targetTab === 'memory'
+        : isMcpPanel
+          ? targetTab === 'mcp'
+          : panel.id === `tab-${targetTab}`
       panel.classList?.toggle?.('active', active)
-      if (isMemPanel) panel.classList?.toggle?.('hidden', !active)
+      if (isMemPanel || isMcpPanel) panel.classList?.toggle?.('hidden', !active)
     })
     if (memView) {
-      const memActive = state.activeTab === 'memory'
+      const memActive = targetTab === 'memory'
       memView.classList?.toggle?.('active', memActive)
       memView.classList?.toggle?.('hidden', !memActive)
     }
-    if (state.activeTab === 'guard' && state.guard) renderGuardTab()
-    if (state.activeTab === 'memory') renderMemoryTab()
-    syncTpsTicker()
+    if (mcpView) {
+      const mcpActive = targetTab === 'mcp'
+      mcpView.classList?.toggle?.('active', mcpActive)
+      mcpView.classList?.toggle?.('hidden', !mcpActive)
+    }
+    if (!options.skipTabRender) {
+      if (targetTab === 'guard' && state.guard) renderGuardTab()
+      if (targetTab === 'memory') renderMemoryTab()
+      if (targetTab === 'mcp') renderMcpHubTab()
+      syncTpsTicker()
+    }
   }
 
   if (syncHost && typeof orca !== 'undefined' && orca?.plugin?.request) {
@@ -4767,15 +5464,22 @@ function bindSettingsView(view) {
 }
 
 function setActiveTab(tab) {
-  if (state.settingsOpen) {
-    setSettingsOpen(false, { syncHost: true })
+  if (tab === 'settings') {
+    setSettingsOpen(true, { syncHost: true })
+    return
   }
-  if (state.activeTab === 'guard' && tab !== 'guard') for (const agent of GUARD_AGENTS) void flushGuardRule(agent)
+  const prevTab = state.activeTab
+  if (prevTab === 'guard' && tab !== 'guard') for (const agent of GUARD_AGENTS) void flushGuardRule(agent)
+  state.lastNonSettingsTab = tab
+  if (state.settingsOpen) {
+    setSettingsOpen(false, { syncHost: true, targetTab: tab, skipTabRender: true })
+  }
   clearTpsTicker()
   state.activeTab = tab
   if (tab !== 'guard') clearGuardTicker()
-  const memNav = ensureMemoryNavButton() || $('[data-nav-tab="memory"]')
+  const { memBtn: memNav, mcpBtn: mcpNav, settingsBtn } = ensurePrimaryNavTabs()
   const memView = tab === 'memory' ? ensureMemoryViewContainer() : ($('[data-memory-view="1"]') || $('[data-memory-view]'))
+  const mcpView = tab === 'mcp' ? ensureMcpViewContainer() : ($('[data-mcp-view="1"]') || $('[data-mcp-view]'))
   document.querySelectorAll('.tab-btn').forEach(btn => {
     const active = getBtnTabKey(btn) === tab
     btn.classList?.toggle?.('active', active)
@@ -4786,22 +5490,48 @@ function setActiveTab(tab) {
     memNav.classList?.toggle?.('active', memActive)
     memNav.setAttribute?.('aria-selected', String(memActive))
   }
+  if (mcpNav) {
+    const mcpActive = tab === 'mcp'
+    mcpNav.classList?.toggle?.('active', mcpActive)
+    mcpNav.setAttribute?.('aria-selected', String(mcpActive))
+  }
+  if (settingsBtn) {
+    settingsBtn.classList?.remove?.('active')
+    settingsBtn.setAttribute?.('aria-selected', 'false')
+    settingsBtn.setAttribute?.('aria-pressed', 'false')
+  }
   document.querySelectorAll('.tab-panel').forEach(panel => {
     const isMemPanel = panel.dataset?.memoryView === '1'
-    const active = isMemPanel ? tab === 'memory' : panel.id === `tab-${tab}`
+    const isMcpPanel = panel.dataset?.mcpView === '1'
+    const active = isMemPanel
+      ? tab === 'memory'
+      : isMcpPanel
+        ? tab === 'mcp'
+        : panel.id === `tab-${tab}`
     panel.classList?.toggle?.('active', active)
-    if (isMemPanel) panel.classList?.toggle?.('hidden', !active)
+    if (isMemPanel || isMcpPanel) panel.classList?.toggle?.('hidden', !active)
   })
   if (memView) {
     const memActive = tab === 'memory'
     memView.classList?.toggle?.('active', memActive)
     memView.classList?.toggle?.('hidden', !memActive)
   }
+  if (mcpView) {
+    const mcpActive = tab === 'mcp'
+    mcpView.classList?.toggle?.('active', mcpActive)
+    mcpView.classList?.toggle?.('hidden', !mcpActive)
+  }
   if (tab === 'guard') void fetchGuard()
   if (tab === 'memory') {
     renderMemoryTab()
     if (!state.memoryState || state.memoryState.summary?.lastScanAt === null) {
       void fetchMemoryState(false)
+    }
+  }
+  if (tab === 'mcp') {
+    renderMcpHubTab()
+    if (!state.mcpHubState || state.mcpHubState.lastScanAt === null) {
+      void fetchMcpHubState(false)
     }
   }
   const mainScroll = $('.main-scroll')
@@ -4812,26 +5542,34 @@ function setActiveTab(tab) {
 }
 
 function bindEvents() {
-  const memNavBtn = ensureMemoryNavButton()
+  ensureGuardTogglePlacement()
+  const { memBtn: memNavBtn, mcpBtn: mcpNavBtn, settingsBtn: settingsNavBtn } = ensurePrimaryNavTabs()
   const existingMemoryView = ensureMemoryViewContainer()
   if (existingMemoryView) bindMemoryView(existingMemoryView)
-  ensureSettingsNavButton()
+  const existingMcpView = ensureMcpViewContainer()
+  if (existingMcpView) bindMcpView(existingMcpView)
   const existingSettingsView = ensureSettingsViewContainer()
   if (existingSettingsView) bindSettingsView(existingSettingsView)
 
   // Tabs
-  document.querySelectorAll('.tab-btn').forEach(btn => {
-    if (btn.dataset?.tabBound === '1') return
+  const bindTabButton = (btn) => {
+    if (!btn || btn.dataset?.tabBound === '1') return
     if (btn.dataset) btn.dataset.tabBound = '1'
-    btn.addEventListener?.('click', () => {
+    btn.addEventListener?.('click', (e) => {
       const targetTab = getBtnTabKey(btn)
-      if (targetTab) setActiveTab(targetTab)
+      if (!targetTab) return
+      if (targetTab === 'settings') {
+        e?.stopPropagation?.()
+        setActiveTab('settings')
+        return
+      }
+      setActiveTab(targetTab)
     })
-  })
-  if (memNavBtn && memNavBtn.dataset?.tabBound !== '1') {
-    if (memNavBtn.dataset) memNavBtn.dataset.tabBound = '1'
-    memNavBtn.addEventListener?.('click', () => setActiveTab('memory'))
   }
+  document.querySelectorAll('.tab-btn').forEach(bindTabButton)
+  bindTabButton(memNavBtn)
+  bindTabButton(mcpNavBtn)
+  bindTabButton(settingsNavBtn)
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('keydown', (e) => {
@@ -5339,6 +6077,14 @@ function subscribeWorker() {
       refreshOverviewMemoryCapsule()
       if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
     }
+    if (payload?.mcpHubSummary) {
+      state.mcpHubSummary = payload.mcpHubSummary
+      if (state.mcpHubState) {
+        state.mcpHubState = { ...state.mcpHubState, summary: payload.mcpHubSummary }
+      }
+      renderTabBadges()
+      if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
+    }
   })
   orca.plugin.on('memory.changed', (nextState) => {
     if (!nextState || typeof nextState !== 'object') return
@@ -5348,9 +6094,24 @@ function subscribeWorker() {
     refreshOverviewMemoryCapsule()
     if (state.activeTab === 'memory' && !state.settingsOpen) renderMemoryTab()
   })
+  orca.plugin.on('mcpHub.changed', (nextState) => {
+    if (!nextState || typeof nextState !== 'object') return
+    state.mcpHubState = nextState
+    if (nextState.summary) state.mcpHubSummary = nextState.summary
+    renderTabBadges()
+    if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
+  })
   orca.plugin.on('settings.changed', (payload) => {
     if (payload?.globalSettings) {
       mergeGlobalSettings(payload.globalSettings, payload.globalSettingsRevision)
+    }
+    if (payload?.mcpHubSummary) {
+      state.mcpHubSummary = payload.mcpHubSummary
+      if (state.mcpHubState) {
+        state.mcpHubState = { ...state.mcpHubState, summary: payload.mcpHubSummary }
+      }
+      renderTabBadges()
+      if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
     }
   })
   orca.plugin.on('ui', (payload) => {
@@ -5385,7 +6146,8 @@ function subscribeWorker() {
     void Promise.all([
       fetchLedger(),
       fetchGuard(),
-      ...(state.activeTab === 'memory' ? [fetchMemoryState(true)] : [])
+      ...(state.activeTab === 'memory' ? [fetchMemoryState(true)] : []),
+      ...(state.activeTab === 'mcp' ? [fetchMcpHubState(true)] : [])
     ])
     showToast('已触发增量扫描刷新', 'ok')
   })
@@ -5429,11 +6191,16 @@ async function boot() {
   await Promise.all([
     orca.plugin.request('settings.get').then(res => {
       if (res?.globalSettings) mergeGlobalSettings(res.globalSettings, res.globalSettingsRevision, { skipRefetch: true })
+      if (res?.mcpHubSummary) {
+        state.mcpHubSummary = res.mcpHubSummary
+        renderTabBadges()
+      }
     }).catch(() => {}),
     fetchConfigAndModels(),
     fetchLedger(),
     fetchGuard(),
     fetchMemoryState(false),
+    fetchMcpHubState(false),
     orca.plugin.request('dispatch.botSync.get').then(status => {
       state.botSync ??= status
       renderInjections()

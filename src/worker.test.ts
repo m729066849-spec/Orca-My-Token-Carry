@@ -513,7 +513,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.9.3')
+  assert.equal(manifest.version, '0.9.4')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.300')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])

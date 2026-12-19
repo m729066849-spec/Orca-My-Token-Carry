@@ -1322,6 +1322,8 @@ const server = createServer(async (req, res) => {
       if (typeof payload.visible === 'boolean') windowVisible = payload.visible
       else if (visParam === 'true' || visParam === 'false') windowVisible = visParam === 'true'
       else windowVisible = !windowVisible
+      boardWindow = { ...boardWindow, visible: windowVisible, drawerState: windowVisible ? 'expanded' : 'tucked' }
+      pushPresentation()
       emit('ui', { type: 'ui', event: 'visibility', visible: windowVisible })
       if (windowVisible) emit('state', statePayload())
       res.setHeader('content-type', 'application/json')

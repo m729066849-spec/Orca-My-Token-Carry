@@ -316,6 +316,7 @@ function sendText(res: ServerResponse, contentType: string, value: string): void
 
 const FROZEN_SSE_EVENTS = new Set([
   'state',
+  'board.presentation',
   'dispatch.changed',
   'guard.changed',
   'dispatch.config.changed',

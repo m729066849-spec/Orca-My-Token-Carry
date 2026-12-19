@@ -1,5 +1,6 @@
 // Isolated, in-memory HTTP fixture for reproducible floating-card UI checks.
 // Run: node test/guard-ui-server.mjs; open the printed loopback URL at 480x820.
+import { buildBoardTopology } from '../src/board-topology.ts'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { DEFAULT_COMPACT_RULES_BY_AGENT } from '../src/compact-rules.ts'
@@ -131,6 +132,44 @@ let windowVisible = true
 const calls = []
 const clients = new Set()
 let revision = 1
+const boardStarted = Date.now()
+let boardWindow = { visible: false, drawerState: 'closed', pinned: false, handleArmed: false, bounds: null }
+let boardSize = 4
+let idleOnly = false
+let boardRevision = 0
+function boardState(scope) {
+  const now = Date.now()
+  const ledger = Array.from({ length: boardSize }, (_, i) => {
+    const index = i % 5
+    const repo = index === 3 || index === 4
+    const waiting = !idleOnly && index === 1
+    const active = !idleOnly && !waiting && index !== 2
+    const id = ['run', 'wait', 'idle', 'repo-run', 'blocked'][index] + (i < 5 ? '' : '-' + i)
+    const agent = ['codex', 'claude', 'antigravity', 'codex', 'claude'][index]
+    const primary = [164.2 + boardRevision % 7, 62.5, null, 91.5, 31][index]
+    return {
+      key: 'session:' + id, sessionId: id, agent, title: ['运行会话', '静默等待会话', '在线空闲会话', 'UI worktree change', '待确认操作'][index] + (i >= 5 ? ' ' + i : ''),
+      workspaceId: repo ? (index === 4 ? 'sub' : 'feature') : 'main', parentWorktreeId: index === 4 ? 'feature' : null,
+      workspace: repo ? 'omtc-global-board' : 'research', botName: repo ? null : 'Research Bot',
+      liveKind: repo ? 'terminal' : 'chat', orcaSessionId: repo ? null : 'chat-' + id, terminalId: repo ? 'term-' + id : null,
+      model: { codex: 'auto/gpt-6.3-astra', claude: 'claude-opus', antigravity: 'gemini' }[agent],
+      running: true, isActivelyRunning: active, liveState: active ? (index === 4 ? 'blocked' : 'working') : 'done',
+      compactStatus: waiting ? 'waiting_idle' : 'waterline_ok', needsCompact: waiting || index === 3,
+      activeHopStartedAt: active ? boardStarted - 18000 : null, idleRequiredMs: 300000, idleMs: now - boardStarted + 12000, updatedAt: now - i,
+      lastHopTps: primary, effectiveTps: index === 0 ? 158.7 : primary, tpsPrecision: index === 1 ? 'estimated' : 'measured', activeHopIndex: active ? 7 : null, tpsHopCount: 6,
+      currentContext: index === 3 ? 176000 : 74200, peakContext: index === 3 ? 190000 : 96000, totalTokens: 300000, turns: 18, refetchMultiplier: index === 3 ? 120 : 1.2
+    }
+  })
+  return buildBoardTopology({ ledger, scope, windowState: boardWindow, generatedAt: now,
+    settings: { ...globalSettings, maxContextTokens: 200000, maxTurnsInterval: 40 },
+    workspaces: [{ id: 'main', name: 'research', branch: 'main' }, { id: 'feature', name: 'omtc-global-board', branch: 'feature/board' }, { id: 'sub', name: 'omtc-global-board', branch: 'feature/detail' }]
+  })
+}
+function changeBoard(drawerState, pinned = boardWindow.pinned) {
+  boardWindow = { ...boardWindow, drawerState, pinned, visible: drawerState === 'expanded', handleArmed: drawerState !== 'closed' }
+  emit('board.changed', { revision: ++boardRevision, windowState: boardWindow })
+  return boardWindow
+}
 const lastAgentReplyAt = Date.now() - 12_000
 const GB = 1024 * 1024 * 1024
 const MB = 1024 * 1024
@@ -853,6 +892,18 @@ function guard() {
 }
 function request(name, input) {
   calls.push({ name, input })
+  if (name === 'board.getState') return boardState(input?.scope)
+  if (name === 'board.openWindow') return changeBoard('expanded')
+  if (name === 'board.tuckWindow') return changeBoard('tucked')
+  if (name === 'board.closeWindow') return changeBoard('closed')
+  if (name === 'board.setPinned') return changeBoard(boardWindow.drawerState, Boolean(input?.pinned))
+  if (name === 'board.openNode') {
+    const all = boardState('all')
+    const row = all.sessions.find(item => item.key === input?.key)
+    const tree = input?.kind === 'worktree' && all.worktrees.some(item => item.id === input.id)
+    if (!tree && !row) return { ok: false, reason: 'not_found', hint: '目标已离线', windowState: boardWindow }
+    return { ok: true, mode: tree ? 'opened_workspace' : row.terminalId ? 'focused_terminal' : 'focused_chat', hint: '已激活目标', windowState: changeBoard(boardWindow.pinned ? 'expanded' : 'tucked') }
+  }
   if (name === 'dispatch.config.get') return config
   if (name === 'guard.getState') return guard()
   if (name === 'dispatch.get') {
@@ -1216,7 +1267,11 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }); res.write(': ready\n\n'); clients.add(res); res.on('close', () => clients.delete(res)); return
     }
     if (path === '/calls') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(calls)); return }
-    if (path === '/storm') { emit('guard.changed', { revision }); emit('dispatch.config.changed', config); emit('memory.changed', buildMemoryState()); emit('mcpHub.changed', buildMcpHubState()); emit('state', statePayload()); res.end('{}'); return }
+    if (path === '/storm') {
+      if (parsedUrl.searchParams.has('size')) boardSize = clampGlobalInt(Number(parsedUrl.searchParams.get('size')), 4, 0, 200)
+      if (parsedUrl.searchParams.has('idle')) idleOnly = parsedUrl.searchParams.get('idle') === '1'
+      emit('board.changed', { revision: ++boardRevision, windowState: boardWindow })
+      emit('dispatch.changed', { revision }); emit('guard.changed', { revision }); emit('dispatch.config.changed', config); emit('memory.changed', buildMemoryState()); emit('mcpHub.changed', buildMcpHubState()); emit('state', statePayload()); res.end('{}'); return }
     if (path === '/toggle-settings') {
       let body = ''; for await (const chunk of req) body += chunk
       let payload = {}
@@ -1254,10 +1309,11 @@ const server = createServer(async (req, res) => {
     }
     if (path === '/fixture.js') { res.setHeader('content-type', 'text/javascript'); res.end(shim); return }
     if (path === '/favicon.ico') { res.writeHead(204).end(); return }
-    const asset = path === '/' ? 'panel.html' : path.slice(1)
-    if (!['panel.html', 'panel-ui.js', 'panel.css'].includes(asset)) { res.writeHead(404).end(); return }
+    const asset = path === '/' ? 'panel.html' : path === '/board' || path === '/board/' ? 'board.html' : path.slice(1)
+    if (!['panel.html', 'panel-ui.js', 'panel.css', 'board.html', 'board-ui.js', 'board.css'].includes(asset)) { res.writeHead(404).end(); return }
     let body = await readFile(new URL('../src/' + asset, import.meta.url), 'utf8')
     if (asset === 'panel.html') body = body.replace('<script type="module"', '<script src="/fixture.js"></script><script type="module"')
+    if (asset === 'board.html') body = body.replace('<script src="/board-ui.js"></script>', '<script src="/fixture.js"></script><script src="/board-ui.js"></script>')
     res.setHeader('content-type', asset.endsWith('.html') ? 'text/html' : asset.endsWith('.css') ? 'text/css' : 'text/javascript')
     res.end(body)
   } catch (error) { res.writeHead(500).end(error.message) }

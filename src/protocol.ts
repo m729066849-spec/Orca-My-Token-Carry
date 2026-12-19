@@ -334,6 +334,7 @@ export type StateBroadcastPayload = {
 }
 
 export type UiBroadcastEvent =
+  | { type: 'ui'; event: 'fit' | 'refresh' }
   | { type: 'ui'; event: 'visibility'; visible: boolean }
   | { type: 'ui'; event: 'settings-toggle'; open: boolean }
 
@@ -925,6 +926,110 @@ export type CompactActionResult = CompactAssist & {
 
 export type OpenSessionResult = { ok: boolean; mode?: 'focused_chat' | 'focused_terminal' | 'opened_workspace'; reason?: string; hint: string }
 
+export type BoardScopeMode = 'active' | 'all'
+export type BoardCardMode = 'lod' | 'telemetry' | 'compact'
+
+export type BoardWindowState = {
+  visible: boolean
+  drawerState: 'expanded' | 'tucked' | 'closed'
+  pinned: boolean
+  handleArmed: boolean
+  bounds?: { x: number; y: number; width: number; height: number } | null
+}
+
+export type BoardRootNode = {
+  id: string
+  kind: 'bot' | 'repo'
+  label: string
+  subtitle: string
+  botName: string | null
+  repoName: string | null
+  runningCount: number
+  waitingCount: number
+  idleCount: number
+  totalActiveTps: number
+  hasRedlineAlert: boolean
+}
+
+export type BoardWorktreeNode = {
+  id: string
+  rootId: string
+  parentWorktreeId: string | null
+  worktreeId: string | null
+  workspacePath: string | null
+  repoName: string
+  branchLabel: string
+  isMainWorktree: boolean
+  runningCount: number
+  waitingCount: number
+  idleCount: number
+  isActive: boolean
+}
+
+export type BoardSessionNode = {
+  key: string
+  sessionId: string
+  orcaSessionId: string | null
+  terminalId: string | null
+  chatTabId: string | null
+  dispatchId: string | null
+  rootId: string
+  worktreeNodeId: string
+  agent: AgentKind
+  model: string | null
+  title: string
+  workspace: string
+  botName: string | null
+  liveKind: SessionRow['liveKind']
+  boardStatus: 'running' | 'waiting_idle' | 'idle'
+  gearLabel: 'D · RUN' | 'B · BLOCK' | 'W · 静默' | 'P · IDLE'
+  liveState: SessionRow['liveState']
+  activeHopStartedAt: number | null
+  idleMs: number
+  idleRequiredMs: number
+  updatedAt: number
+  primaryTps: number | null
+  effectiveTps: number | null
+  lastHopTps: number | null
+  tpsPrecision: NonNullable<SessionRow['tpsPrecision']>
+  activeHopIndex: number | null
+  tpsHopCount: number
+  tpsZone: 'red' | 'amber' | 'green' | 'blue' | 'rainbow' | 'idle'
+  currentContext: number | null
+  peakContext: number | null
+  maxContextTokens: number
+  contextPct: number | null
+  peakContextPct: number | null
+  redlinePct: number
+  waterlineTone: NonNullable<SessionRow['waterlineTone']>
+  needsCompact: boolean
+  turns: number
+  maxTurns: number
+  toolSteps: number
+  totalTokens: number
+  cachedInputTokens: number
+  freshInputTokens: number
+  totalOutputTokens: number
+  hasTokenBreakdown: boolean
+  refetchMultiplier: number
+}
+
+export type BoardTopologySnapshot = {
+  tpsGaugeMax?: number
+  refetchHotMultiplier?: number
+  generatedAt: number
+  windowState: BoardWindowState
+  roots: BoardRootNode[]
+  worktrees: BoardWorktreeNode[]
+  sessions: BoardSessionNode[]
+  counts: { running: number; waiting: number; idle: number; foldedIdle: number; totalActiveTps: number }
+}
+
+export type BoardOpenNodeRequest =
+  | { kind: 'session'; key: string }
+  | { kind: 'worktree'; id: string }
+export type BoardOpenNodeResult = OpenSessionResult & { windowState: BoardWindowState }
+
 export type OmczRoutesExportPayload = {
   format: 'omcz-routes.v1'
   rules: RoutingRule[]
@@ -958,6 +1063,12 @@ export type AgentRoutesFileResult = Partial<Omit<RoutesImportResult, 'saved'>> &
 
 declare module 'orca' {
   interface PluginRequests {
+    'board.getState': { input: { scope?: BoardScopeMode } | undefined; output: BoardTopologySnapshot }
+    'board.openWindow': { output: BoardWindowState }
+    'board.tuckWindow': { output: BoardWindowState }
+    'board.closeWindow': { output: BoardWindowState }
+    'board.setPinned': { input: { pinned: boolean }; output: BoardWindowState }
+    'board.openNode': { input: BoardOpenNodeRequest; output: BoardOpenNodeResult }
     'guard.rules.patch': { input: { agent: CompactAgent; patch: Partial<CompactRule>; expectedRevision?: number; mutationId?: string }; output: GuardRulesResult }
     'guard.rules.reset': { input: { agent: CompactAgent; expectedRevision?: number; mutationId?: string }; output: GuardRulesResult }
     'guard.preferences.patch': { input: { guardShowWaiting?: boolean }; output: { guardShowWaiting: boolean } }
@@ -998,6 +1109,8 @@ declare module 'orca' {
     'mcpHub.applyTakeover': { input: Record<string, never> | undefined; output: McpHubActionResult }
   }
   interface PluginPanelEvents {
+    'board.changed': { revision: number; windowState: BoardWindowState }
+    'board.fit': { windowState: BoardWindowState }
     'dispatch.changed': { revision: number }
     'dispatch.config.changed': DispatchConfig
     'dispatch.botSync.changed': BotSyncStatus

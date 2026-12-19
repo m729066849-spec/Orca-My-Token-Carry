@@ -24,6 +24,7 @@ const ICONS = {
   shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
   route: '<circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/>',
   layers: '<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>',
+  columns: '<rect x="3" y="3" width="7" height="18" rx="1"/><rect x="14" y="3" width="7" height="18" rx="1"/>',
   refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
   upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>',
@@ -917,6 +918,8 @@ function renderOverview() {
   }).join('')
 
   const focusRows = getOverviewFocusSessions()
+  const overviewBoardCount = state.overviewPool.filter(row => row.isActivelyRunning).length
+  const overviewBoardBadge = overviewBoardCount > 0 ? '<span class="overview-board-count">' + Math.min(99, overviewBoardCount) + '</span>' : ''
   const focusHtml = focusRows.length
     ? `
       <div class="overview-top-list">
@@ -950,7 +953,7 @@ function renderOverview() {
     : ''
 
   el.innerHTML = `
-    ${renderOverviewMemoryCapsuleHtml()}
+    <div class="overview-header-actions">${renderOverviewMemoryCapsuleHtml()}<button type="button" class="overview-board-btn" data-action="open-board" title="进入全局看板">${iconSvg('columns')}<span>进入全局看板</span>${overviewBoardBadge}</button></div>
     <div class="kpi-grid">
       <div class="kpi-box" data-quick-depth="">
         <span class="kpi-label">会话总数</span>
@@ -5670,6 +5673,7 @@ function setActiveTab(tab) {
   syncTpsTicker()
 }
 
+let openingBoard = false
 function bindEvents() {
   ensureGuardTogglePlacement()
   const { memBtn: memNavBtn, mcpBtn: mcpNavBtn, settingsBtn: settingsNavBtn } = ensurePrimaryNavTabs()
@@ -5723,6 +5727,18 @@ function bindEvents() {
 
   // Global deep-link, settings toggle & compact button delegation (stopPropagation prevents card drawer toggle)
   $('#app').addEventListener('click', (e) => {
+    const boardBtn = e.target.closest?.('[data-action="open-board"]')
+    if (boardBtn) {
+      e.stopPropagation?.()
+      if (openingBoard) return
+      openingBoard = true
+      boardBtn.disabled = true
+      void orca.plugin.request('board.openWindow', {}).catch(() => showToast('暂时无法打开全局看板', 'warn')).finally(() => {
+        openingBoard = false
+        boardBtn.disabled = false
+      })
+      return
+    }
     const settingsBtn = e.target.closest?.('[data-action="toggle-settings"]')
     if (settingsBtn) {
       e.stopPropagation?.()
@@ -5806,6 +5822,7 @@ function bindEvents() {
 
   // Overview clicks (memory capsule + KPI quick filter + legend filter)
   $('#global-overview').addEventListener('click', (e) => {
+    if (e.target.closest?.('[data-action="open-board"]')) return
     if (e.target.closest?.('[data-overview-memory-capsule]')) {
       setActiveTab('memory')
       return

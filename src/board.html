@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>omtc 全局看板</title>
+  <link rel="stylesheet" href="/board.css">
+</head>
+<body>
+  <main id="board-root" aria-label="omtc 全局看板">
+    <section class="board-toolbar" aria-label="看板控制">
+      <div class="board-summary" aria-live="polite"><span>运行 <b data-count="running">0</b></span><span>静默 <b data-count="waiting">0</b></span><span>空闲 <b data-count="idle">0</b></span><span>总吞吐 <b data-count="tps">0 tok/s</b></span></div>
+      <div class="board-controls">
+        <div class="board-segment" aria-label="会话范围"><button type="button" data-board-scope="active" aria-pressed="true">仅运行中</button><button type="button" data-board-scope="all" aria-pressed="false">含空闲</button></div>
+        <div class="board-segment" aria-label="卡片形态"><button type="button" data-board-card-mode="lod" aria-pressed="true">自动 LOD</button><button type="button" data-board-card-mode="telemetry" aria-pressed="false">双轨遥测</button><button type="button" data-board-card-mode="compact" aria-pressed="false">两行航显</button></div>
+        <div class="board-zoom"><button type="button" data-board-zoom="out" aria-label="缩小">−</button><output data-board-zoom-readout>100%</output><button type="button" data-board-zoom="in" aria-label="放大">+</button><button type="button" data-board-zoom="fit">Fit</button></div>
+      </div>
+    </section>
+    <section class="board-canvas" aria-label="全局工作树导图">
+      <svg width="0" height="0" aria-hidden="true"><defs><linearGradient id="agy-spectrum"><stop stop-color="#4285f4"/><stop offset=".4" stop-color="#34a853"/><stop offset=".65" stop-color="#fbbc04"/><stop offset="1" stop-color="#ea4335"/></linearGradient></defs></svg>
+      <div class="board-world"><svg class="board-links" aria-hidden="true"></svg><div class="board-nodes"></div></div>
+      <div class="board-empty" hidden><strong>当前没有运行会话</strong><button type="button" data-board-toggle-idle>展开在线空闲会话</button></div>
+      <div role="status" class="board-notice" hidden></div>
+    </section>
+  </main>
+  <script src="/board-ui.js"></script>
+</body>
+</html>

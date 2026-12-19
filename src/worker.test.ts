@@ -64,6 +64,7 @@ import {
   validateRouteTargetAgainstCatalog,
   stripModelRouteGroupPrefix,
   type CallerIdentityKind,
+  type BoardWindowState,
   type GlobalSettings,
   type KernelCatalog,
   type McpHubState,
@@ -99,7 +100,7 @@ import { planCompact } from './compact-channel'
 import {
   CONTROLLER_SCRIPT, createFloatingHttpServer, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
   initialFloatingState, resetFloatingPrefs, resolvePanelAssetDir, within,
-  type FloatingBounds, type FloatingControllerEvent, type FloatingLayoutResetMode, type FloatingWindowController, type FloatingWindowSnapshot
+  type FloatingBounds, type FloatingControllerEvent, type FloatingLayoutResetMode, type FloatingWindowController, type FloatingWindowSnapshot, type BoardWindowController
 } from './floating-window'
 import { readSessionLinks, type SessionLink } from './session-links'
 import * as main from './worker'
@@ -107,6 +108,7 @@ import { assembleLedger, evaluateCompactNeed } from './audit'
 import { createFileAudit, discoverAgy } from './audit-files'
 import { compileRoutingMatrix, normalizeInjections } from './orchestration.mjs'
 import { compactAgent, normalizeCompactRules, validateCompactPatch, waterlineTone, type CompactAgent } from './compact-rules'
+import { buildBoardTopology } from './board-topology'
 
 
 function immediateTestRules(syncNativeConfig = true) {
@@ -311,6 +313,24 @@ function fakeFloatingController() {
   }
 }
 
+function fakeBoardWindowController(): { controller: BoardWindowController; calls: Record<string, number> } {
+  let state: BoardWindowState = { visible: false, drawerState: 'closed', pinned: false, handleArmed: false, bounds: null }
+  const calls = { open: 0, tuck: 0, close: 0, setPinned: 0, afterJump: 0, dispose: 0 }
+  const listeners = new Set<(next: typeof state) => void>()
+  const update = (patch: Partial<typeof state>) => { state = { ...state, ...patch }; for (const listener of listeners) listener(state); return state }
+  const controller: BoardWindowController = {
+    async open() { calls.open++; return update({ visible: true, drawerState: 'expanded', handleArmed: true }) },
+    async tuck() { calls.tuck++; return update({ visible: false, drawerState: 'tucked', handleArmed: true }) },
+    async close() { calls.close++; return update({ visible: false, drawerState: 'closed', handleArmed: false, bounds: null }) },
+    async setPinned(pinned) { calls.setPinned++; return update({ pinned }) },
+    async getState() { return state },
+    async afterJump() { calls.afterJump++; return state.pinned ? update({ visible: true, drawerState: 'expanded' }) : update({ visible: false, drawerState: 'tucked' }) },
+    onEvent(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
+    async dispose() { calls.dispose++ }
+  }
+  return { controller, calls }
+}
+
 async function createFixture(options?: {
   raw?: Measurement[]
   extraHistory?: HistorySession[]
@@ -330,6 +350,7 @@ async function createFixture(options?: {
   settings?: Record<string, JsonValue>
   codexConfigPath?: string
   floating?: FloatingWindowController
+  boardWindow?: BoardWindowController
   panelBridge?: ReturnType<typeof createPanelBridge>
   skipPanelRequests?: boolean
   agyRetryDelayMs?: number
@@ -422,6 +443,7 @@ async function createFixture(options?: {
         orcaBotsDir,
         codexConfigPath,
         floating: options?.floating ?? fakeFloatingController().controller,
+        boardWindow: options?.boardWindow,
         floatingHttpPort: 0,
         panelBridge: bridge,
         agyRetryDelayMs: options?.agyRetryDelayMs,
@@ -452,6 +474,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   const filesToCheck = [
     'orca-plugin.json',
     'src/protocol.ts',
+    'src/board-topology.ts', 'src/board.html', 'src/board-ui.js', 'src/board.css', 'test/guard-ui-server.mjs',
     'src/audit.ts',
     'src/audit-files.ts',
     'src/kernel.ts',
@@ -467,28 +490,29 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   const legacyProxyWord = 'Gate' + 'way'
   const legacyLaunchHook = 'agent.launch.' + 'before'
   const forbidden = [
-    '免费池',
-    '付费池',
-    '订阅池占比',
-    '可剥离额度',
+    '免' + '费池',
+    '付' + '费池',
+    '订阅池' + '占比',
+    '可剥离' + '额度',
     legacyProxyWord,
-    'hard-deny',
-    'soft-handoff',
-    'injectOnLaunch',
-    'defaultCodexModel',
+    'hard-' + 'deny',
+    'soft-' + 'handoff',
+    'inject' + 'OnLaunch',
+    'default' + 'CodexModel',
     legacyLaunchHook,
-    'HANDOFF_MARKER',
-    'wasteCategory'
+    'HANDOFF_' + 'MARKER',
+    'waste' + 'Category', 'WS_EX_' + 'APPWINDOW'
   ]
   for (const rel of filesToCheck) {
     const content = readFileSync(join(root, rel), 'utf8')
+    if (rel.startsWith('src/board')) nodeAssert.doesNotMatch(content, /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u)
     for (const term of forbidden) {
       assert.equal(content.toLowerCase().includes(term.toLowerCase()), false, `Found forbidden term "${term}" in ${rel}`)
     }
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.8.2')
+  assert.equal(manifest.version, '0.9.0')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -616,7 +640,7 @@ $raw = $ast.Extent.Text
 foreach ($token in @('OmtcHostWindow', 'SetParent(window, clip)', 'WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN', 'WM_NCCALCSIZE', 'WM_EXITSIZEMOVE', 'HTTOP', 'HTBOTTOM', 'DwmSetWindowAttribute')) {
   if (-not $raw.Contains($token)) { throw "Missing native window contract: $token" }
 }
-if ($raw.Contains('WS_EX_APPWINDOW')) { throw 'Legacy outer Edge frame is still present' }
+if ($raw.Contains('WS_EX_' + 'APPWINDOW')) { throw 'Legacy outer Edge frame is still present' }
 `
     const parsed = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
       Buffer.from(parse, 'utf16le').toString('base64')
@@ -2558,7 +2582,7 @@ test('panel has four tabs, separate injections, one scrolling region and no simu
   nodeAssert.doesNotMatch(css, /\.topbar|\.float-ctl-btn|\.injection-scope-row/)
   for (const token of ['WS_EX_TOOLWINDOW', 'WS_POPUP', 'WS_CLIPCHILDREN', 'SetParent(window, clip)', 'Chrome_RenderWidgetHostHWND',
     'WM_NCHITTEST', 'WM_GETMINMAXINFO', 'WM_EXITSIZEMOVE', '"cmd":"refresh"', "cmd = 'topmost'", 'DwmSetWindowAttribute']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
-  nodeAssert.doesNotMatch(CONTROLLER_SCRIPT, /WS_EX_APPWINDOW/)
+  assert.equal(CONTROLLER_SCRIPT.includes('WS_EX_' + 'APPWINDOW'), false)
 })
 
 test('clearing the managed Codex threshold preserves BOM, comments and table-local settings', async () => {
@@ -8753,4 +8777,107 @@ test('v0.8.1 prevents #tab-routing expanded header wrapping, replaces truncated 
   assert.equal(api.state.routingDirty, true)
   assert.ok(previewEl.innerHTML.includes(api.ICONS.palette), 'Expected .rule-icon-preview SVG to update synchronously on icon change')
   assert.ok(summaryIconEl.outerHTML.includes(api.ICONS.palette), 'Expected .rule-summary-icon SVG to update synchronously on icon change')
+})
+
+test('board topology: active folds only online idle and keeps mixed roots and telemetry thresholds', () => {
+  const base = assembleLedger([history('sample')], workspaces, [measured('sample')], [], [], configDefaults)[0]
+  const row = { ...base, running: true, isActivelyRunning: false, liveKind: 'chat' as const, liveState: 'done' as const,
+    currentContext: 170000, peakContext: 190000, effectiveRule: null, lastHopTps: null, compactStatus: 'waterline_ok' as const }
+  const ledger = [
+    { ...row, key: 'idle', botName: 'review-bot' },
+    { ...row, key: 'wait', botName: 'review-bot', compactStatus: 'waiting_idle' as const },
+    { ...row, key: 'offline', liveState: 'offline' as const },
+    { ...row, key: 'closed', botChatClosed: true },
+    ...[39, 40, 90, 150, 300].map((effectiveTps, i) => ({ ...row, key: 'repo-' + i, effectiveTps, liveState: 'working' as const, updatedAt: 10 - i }))
+  ]
+  const input = { ledger, settings: { ...DEFAULT_GLOBAL_SETTINGS, maxContextTokens: 200000 } }
+  const active = buildBoardTopology(input)
+  assert.deepEqual(active.roots.map(root => root.kind).sort(), ['bot', 'repo'])
+  assert.deepEqual(active.counts, { running: 5, waiting: 1, idle: 0, foldedIdle: 1, totalActiveTps: 619 })
+  assert.deepEqual(active.sessions.slice(0, 5).map(row => row.tpsZone), ['red', 'amber', 'green', 'blue', 'rainbow'])
+  assert.equal(active.sessions[0].contextPct, 85)
+  assert.equal(active.sessions[0].peakContextPct, 95)
+  assert.equal(active.sessions[0].redlinePct, 85)
+  assert.equal(active.sessions.at(-1)?.gearLabel, 'W · 静默')
+  const all = buildBoardTopology({ ...input, scope: 'all' })
+  assert.equal(all.sessions.at(-1)?.key, 'idle')
+  assert.equal(all.counts.idle, 1)
+  assert.equal(all.counts.foldedIdle, 0)
+})
+
+test('board RPC persists pin, focuses terminals and idle worktrees and tucks only after successful unpinned jumps', async () => {
+  const board = fakeBoardWindowController()
+  const { worker, host, runtime } = await createFixture({
+    extraHistory: [history('board-hop')],
+    results: { 'terminal.focus': { focused: true }, 'workspace.open': { opened: true } },
+    boardWindow: board.controller, now: () => 5000
+  })
+  try {
+    const initial = await worker.request('board.getState')
+    assert.equal(initial.counts.foldedIdle, 1)
+    assert.equal(initial.sessions.length, 0)
+    const opened = await worker.request('board.openWindow')
+    assert.equal(opened.drawerState, 'expanded')
+    const http = runtime.floatingHttp
+    const launch = new URL(http.launchUrl)
+    launch.pathname = '/board'
+    const response = await fetch(launch, { headers: browserHeaders, redirect: 'manual' })
+    assert.equal(response.status, 303)
+    assert.equal(response.headers.get('location'), '/board')
+    const html = await (await fetch(http.origin + '/board', { headers: { ...browserHeaders, Cookie: response.headers.get('set-cookie')!.split(';')[0] } })).text()
+    assert.ok(html.includes('<title>' + http.title + '-board</title>'))
+    assert.ok(html.includes('/shim.js') && html.indexOf('/shim.js') < html.indexOf('/board-ui.js'))
+    const pinned = await worker.request('board.setPinned', { pinned: true })
+    assert.equal(pinned.pinned, true)
+    assert.deepEqual(host.data().storage.boardWindow, pinned)
+    const all = await worker.request('board.getState', { scope: 'all' })
+    assert.equal(all.sessions[0].boardStatus, 'idle')
+    const jumped = await worker.request('board.openNode', { kind: 'session', key: 'codex:board-hop' })
+    assert.equal(jumped.mode, 'focused_terminal')
+    assert.equal(jumped.windowState.drawerState, 'expanded')
+    assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 't-board-hop' }])
+    await worker.request('board.setPinned', { pinned: false })
+    const missing = await worker.request('board.openNode', { kind: 'worktree', id: 'missing' })
+    assert.equal(missing.ok, false)
+    assert.equal(missing.windowState.drawerState, 'expanded')
+    const tree = await worker.request('board.openNode', { kind: 'worktree', id: all.worktrees[0].id })
+    assert.equal(tree.mode, 'opened_workspace')
+    assert.equal(tree.windowState.drawerState, 'tucked')
+    assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'local' }])
+    assert.equal(board.calls.afterJump, 2)
+    await worker.request('board.openWindow')
+    const tucked = await worker.request('board.tuckWindow')
+    assert.equal(tucked.drawerState, 'tucked')
+    assert.deepEqual(host.data().storage.boardWindow, tucked)
+    assert.equal((await worker.request('board.closeWindow')).drawerState, 'closed')
+  } finally { await worker.deactivate() }
+})
+
+test('v0.8.1 board markup, neutral palette, LOD threshold, viewport retention, panel entry and static ID invariant', () => {
+  const boardUi = readFileSync('src/board-ui.js', 'utf8')
+  const boardCss = readFileSync('src/board.css', 'utf8')
+  const panelUi = readFileSync('src/panel-ui.js', 'utf8')
+  const panelHtml = readFileSync('src/panel.html', 'utf8')
+  const cssRoot = boardCss.match(/:root\s*\{([^}]+)\}/)?.[1] || ''
+  const colors = [...cssRoot.matchAll(/#[0-9a-fA-F]{3,8}\b/g)].map(match => match[0])
+  assert.ok(colors.length >= 10)
+  for (const color of colors) {
+    const full = color.length === 4 ? '#' + [...color.slice(1)].map(char => char + char).join('') : color
+    assert.equal(full.slice(1, 3), full.slice(3, 5), color)
+    assert.equal(full.slice(3, 5), full.slice(5, 7), color)
+  }
+  assert.equal(/<circle|\.cockpit-svg/.test(boardUi), false)
+  assert.match(boardUi, /scale\s*<\s*0\.78/)
+  assert.match(boardUi, /data-board-elapsed/)
+  assert.match(boardUi, /userViewportDirty\s*=\s*true/)
+  assert.match(boardUi, /translate3d\(/)
+  assert.match(boardUi, /board\.changed/)
+  assert.match(panelUi, /class="overview-board-btn" data-action="open-board"/)
+  assert.match(panelUi, /board\.openWindow/)
+  const ids = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
+  assert.equal(ids.length, 100)
+  assert.equal(new Set(ids).size, 100)
+  for (const token of ['OmtcBoardWindow', 'OmtcBoardEdgeHandle', 'WM_SETFOCUS', 'WM_ACTIVATE', 'WM_PARENTNOTIFY', 'WM_MOUSEACTIVATE', 'Chrome_RenderWidgetHostHWND', 'boardMode']) {
+    assert.ok(CONTROLLER_SCRIPT.includes(token), `Missing board contract token: ${token}`)
+  }
 })

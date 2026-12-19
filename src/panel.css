@@ -3668,6 +3668,58 @@ html, body {
 }
 
 /* v0.7.0 Memory Governance Capsule, 5th Tab & Settings Controls */
+.overview-header-actions {
+  display: flex;
+  align-items: stretch;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: nowrap;
+}
+
+.overview-header-actions > .overview-memory-capsule {
+  flex-wrap: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.overview-header-actions .memory-capsule-cta > span { display: none; }
+
+.overview-board-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 11px;
+  border: 1px solid #ffffff1f;
+  border-radius: 6px;
+  background: #272727;
+  color: #e5e5e5;
+  font: 560 11.5px var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.overview-board-btn:hover { background: #373737; }
+.overview-board-btn:disabled { opacity: 0.65; cursor: default; }
+.overview-board-btn .ui-icon { width: 13px; height: 13px; flex: 0 0 auto; }
+.overview-board-count {
+  display: inline-grid;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  place-items: center;
+  border-radius: 4px;
+  background: #404040;
+  color: #e5e5e5;
+  font: 10px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 .overview-memory-capsule {
   appearance: none;
   width: 100%;
@@ -4537,6 +4589,11 @@ html, body {
 }
 
 @media (max-width: 439px) {
+  .overview-header-actions { gap: 5px; }
+  .overview-board-btn { gap: 4px; padding: 0 7px; font-size: 10px; }
+  .overview-header-actions .memory-capsule-icon { display: none; }
+  .overview-board-count { min-width: 16px; height: 16px; font-size: 9px; }
+  .overview-header-actions > .overview-memory-capsule { width: 0; flex: 1 1 0; max-width: none; }
   .memory-cockpit-grid {
     grid-template-columns: minmax(0, 1fr);
   }

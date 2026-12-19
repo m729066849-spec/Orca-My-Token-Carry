@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import type { JsonValue, PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca/host'
 import type { OrcaWorkerApi, PanelCaller } from 'orca/worker'
+import type { BoardWindowState } from './protocol'
 
 type RpcContext = { signal: AbortSignal; caller: PanelCaller }
 type RpcInput<K> = K extends keyof PluginRequests ? PluginRequestInput<K> : unknown
@@ -115,7 +116,7 @@ export type FloatingWindowSnapshot = FloatingWindowPrefs & {
 export type FloatingControllerEvent =
   | { type: 'state'; snapshot: FloatingWindowSnapshot }
   | { type: 'connection'; connected: boolean }
-  | { type: 'command'; cmd: 'refresh' }
+  | { type: 'command'; cmd: 'refresh' | 'fit' }
   | { type: 'command'; cmd: 'topmost'; topmost: boolean; snapshot: FloatingWindowSnapshot }
   | { type: 'command'; cmd: 'settings-toggle'; open: boolean; snapshot: FloatingWindowSnapshot }
   | { type: 'placement'; snapshot: FloatingWindowSnapshot }
@@ -126,6 +127,7 @@ export type FloatingWindowController = {
   hide(): Promise<FloatingWindowSnapshot>
   close(): Promise<FloatingWindowSnapshot>
   setTopmost(value: boolean): Promise<FloatingWindowSnapshot>
+  afterJump?(pinned: boolean): Promise<FloatingWindowSnapshot>
   move(x: number, y: number): Promise<FloatingWindowSnapshot>
   getState(): Promise<FloatingWindowSnapshot>
   restore(prefs: FloatingWindowPrefs): Promise<FloatingWindowSnapshot>
@@ -209,7 +211,9 @@ const SESSION_SECONDS = 86400
 const WINDOW_EVENT = 'window.state.changed'
 const STATIC_ASSETS = {
   '/panel.css': 'text/css',
-  '/panel-ui.js': 'text/javascript'
+  '/panel-ui.js': 'text/javascript',
+  '/board.css': 'text/css',
+  '/board-ui.js': 'text/javascript'
 } as const
 const PANEL_FILES = ['panel.html', 'panel.css', 'panel-ui.js']
 
@@ -479,8 +483,9 @@ export function createFloatingHttpServer(options: {
       return forbidden()
     }
     const target = req.url ?? ''
-    if (req.method === 'GET' && target.startsWith('/?')) {
-      const query = new URLSearchParams(target.slice(2))
+    const boardLaunch = target.startsWith('/board?')
+    if (req.method === 'GET' && (target.startsWith('/?') || boardLaunch)) {
+      const query = new URLSearchParams(target.slice(target.indexOf('?') + 1))
       const values = query.getAll('token')
       const candidate = Buffer.from(values[0] ?? '')
       if (query.size !== 1 || candidate.length !== token.length || !timingSafeEqual(candidate, token)) return forbidden()
@@ -490,7 +495,7 @@ export function createFloatingHttpServer(options: {
       sessions.set(sid, now + SESSION_SECONDS * 1000)
       res.writeHead(303, {
         'Set-Cookie': `omtc_sid=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_SECONDS}`,
-        Location: '/'
+        Location: boardLaunch ? '/board' : '/'
       }).end()
       return
     }
@@ -511,9 +516,15 @@ export function createFloatingHttpServer(options: {
           .replace('</head>', '<script src="/shim.js"></script>\n  </head>'))
         return
       }
+      case '/board':
+      case '/board/': return sendText(res, 'text/html', (await readFile(join(assetDir, 'board.html'), 'utf8'))
+        .replace('<title>omtc 全局看板</title>', `<title>${title}-board</title>`)
+        .replace('</head>', '<script src="/shim.js"></script></head>'))
       case '/panel.css':
-      case '/panel-ui.js': {
-        return sendText(res, STATIC_ASSETS[target], await readFile(join(assetDir, target.slice(1)), 'utf8'))
+      case '/panel-ui.js':
+      case '/board.css':
+      case '/board-ui.js': {
+        return sendText(res, STATIC_ASSETS[target as keyof typeof STATIC_ASSETS], await readFile(join(assetDir, target.slice(1)), 'utf8'))
       }
       default: return forbidden()
     }
@@ -649,12 +660,14 @@ public static class OmtcWindow {
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern IntPtr GetFocus();
   [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint command);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT rect);
   [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr h, out RECT rect);
-  [StructLayout(LayoutKind.Sequential)] internal struct POINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
   [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT point);
   [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int Size; public RECT Monitor, Work; public uint Flags; }
   [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
@@ -662,6 +675,7 @@ public static class OmtcWindow {
   [DllImport("user32.dll", CharSet=CharSet.Auto)] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT rect, int size);
   [DllImport("user32.dll", SetLastError=true)] internal static extern int SetWindowLong(IntPtr h, int index, int value);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
@@ -679,7 +693,7 @@ public static class OmtcWindow {
   [DllImport("user32.dll", SetLastError=true)] internal static extern IntPtr SetParent(IntPtr child, IntPtr parent);
   [DllImport("user32.dll")] internal static extern IntPtr GetParent(IntPtr child);
   [DllImport("user32.dll")] internal static extern IntPtr SetFocus(IntPtr window);
-  [DllImport("user32.dll")] internal static extern bool GetCursorPos(out POINT point);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
   [DllImport("user32.dll")] internal static extern bool ScreenToClient(IntPtr window, ref POINT point);
   [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int kind, out uint x, out uint y);
 
@@ -701,17 +715,33 @@ public static class OmtcWindow {
 
   public static uint Owner(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); return pid; }
 
-  public static IntPtr OrcaWindow() {
-    IntPtr foreground = GetForegroundWindow(), result = IntPtr.Zero;
+  public static RECT ExtendedFrameBounds(IntPtr window) {
+    RECT rect;
+    if (DwmGetWindowAttribute(window, 9, out rect, Marshal.SizeOf(typeof(RECT))) == 0) return rect;
+    if (GetWindowRect(window, out rect)) return rect;
+    return new RECT();
+  }
+
+  public static IntPtr FindOrcaMainWindow() {
+    IntPtr result = IntPtr.Zero;
+    long largest = 0;
     EnumWindows((h, param) => {
       if (!IsWindowVisible(h)) return true;
+      if ((GetWindowLong(h, -20) & 0x80) != 0 || GetWindow(h, 4) != IntPtr.Zero) return true;
       try {
         if (!String.Equals(System.Diagnostics.Process.GetProcessById((int)Owner(h)).ProcessName, "orca", StringComparison.OrdinalIgnoreCase)) return true;
-        result = h;
-        return h != foreground;
+        RECT rect = ExtendedFrameBounds(h);
+        long area = (long)Math.Max(0, rect.Right - rect.Left) * Math.Max(0, rect.Bottom - rect.Top);
+        if (area > largest) { largest = area; result = h; }
       } catch { return true; }
+      return true;
     }, IntPtr.Zero);
-    return result == IntPtr.Zero ? foreground : result;
+    return result;
+  }
+
+  public static IntPtr OrcaWindow() {
+    IntPtr result = FindOrcaMainWindow();
+    return result == IntPtr.Zero ? GetForegroundWindow() : result;
   }
 
   public static int Scale(int dip, uint dpi) { return (int)Math.Round(dip * dpi / 96.0); }
@@ -933,6 +963,173 @@ public static class OmtcWindow {
   }
 }
 
+public sealed class OmtcBoardEdgeHandle : IDisposable {
+  public const int WS_POPUP = unchecked((int)0x80000000);
+  public const int WS_EX_TOOLWINDOW = 0x80;
+  public const int WS_EX_NOACTIVATE = 0x08000000;
+  public const int SW_SHOWNOACTIVATE = 4;
+  public const int WidthDip = 4;
+  public const int HeightDip = 68;
+  public const int ResidenceMs = 200;
+  public const int HoverGraceMs = 900;
+  public const int Background = 0x2d2d2d;
+  public const int Border = 0x484848;
+  public const int Style = WS_POPUP;
+  public const int ExtendedStyle = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+  const uint WM_PAINT = 0x000F, WM_ERASEBKGND = 0x0014, WM_MOUSEACTIVATE = 0x0021, WM_LBUTTONDOWN = 0x0201, WM_DESTROY = 0x0002;
+  const uint InvokeMessage = 0x8001;
+  const int MA_NOACTIVATE = 3;
+  delegate IntPtr WindowProc(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct WindowClass {
+    internal uint Size, Style;
+    internal WindowProc Procedure;
+    internal int ClassExtra, WindowExtra;
+    internal IntPtr Instance, Icon, Cursor, Background;
+    internal string Menu, Name;
+    internal IntPtr SmallIcon;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct Message {
+    internal IntPtr Hwnd;
+    internal uint Id;
+    internal IntPtr WParam, LParam;
+    internal uint Time;
+    internal OmtcWindow.POINT Point;
+    internal uint Reserved;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct PaintInfo {
+    internal IntPtr Dc;
+    internal int Erase;
+    internal OmtcWindow.RECT Paint;
+    internal int Restore, Incremental;
+    [MarshalAs(UnmanagedType.ByValArray, SizeConst=32)] internal byte[] Reserved;
+  }
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern ushort RegisterClassEx(ref WindowClass windowClass);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool UnregisterClass(string name, IntPtr instance);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateWindowEx(int ex, string cls, string name,
+    int style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr data);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr DefWindowProc(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetMessage(out Message message, IntPtr h, uint min, uint max);
+  [DllImport("user32.dll")] static extern bool TranslateMessage(ref Message message);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr DispatchMessage(ref Message message);
+  [DllImport("user32.dll")] static extern void PostQuitMessage(int code);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
+  [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr module, IntPtr cursor);
+  [DllImport("user32.dll")] static extern bool InvalidateRect(IntPtr h, IntPtr rect, bool erase);
+  [DllImport("user32.dll")] static extern IntPtr BeginPaint(IntPtr h, out PaintInfo info);
+  [DllImport("user32.dll")] static extern bool EndPaint(IntPtr h, ref PaintInfo info);
+  [DllImport("user32.dll")] static extern int FillRect(IntPtr dc, ref OmtcWindow.RECT rect, IntPtr brush);
+  [DllImport("user32.dll")] static extern int FrameRect(IntPtr dc, ref OmtcWindow.RECT rect, IntPtr brush);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateSolidBrush(uint color);
+  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr handle);
+
+  readonly System.Threading.Thread thread;
+  readonly System.Threading.ManualResetEventSlim ready = new System.Threading.ManualResetEventSlim();
+  readonly WindowProc procedure;
+  readonly string className = "OmtcBoardEdgeHandle-" + Guid.NewGuid().ToString("N");
+  Exception startupError;
+  Action pending;
+  IntPtr handle;
+  volatile bool clicked;
+
+  public IntPtr Handle { get { return handle; } }
+  static uint Color(uint rgb) { return ((rgb & 255) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 255); }
+
+  public OmtcBoardEdgeHandle() {
+    procedure = ProcessMessage;
+    thread = new System.Threading.Thread(Run);
+    thread.IsBackground = true;
+    thread.SetApartmentState(System.Threading.ApartmentState.STA);
+    thread.Start();
+    ready.Wait();
+    ready.Dispose();
+    if (startupError != null) throw startupError;
+  }
+
+  void Run() {
+    OmtcWindow.SetThreadDpiAwarenessContext(new IntPtr(-4));
+    IntPtr instance = GetModuleHandle(null);
+    try {
+      var definition = new WindowClass { Size = (uint)Marshal.SizeOf(typeof(WindowClass)), Procedure = procedure,
+        Instance = instance, Cursor = LoadCursor(IntPtr.Zero, new IntPtr(32649)), Name = className };
+      if (RegisterClassEx(ref definition) == 0) throw new Win32Exception();
+      handle = CreateWindowEx(ExtendedStyle, className, "omtc-edge-handle", Style,
+        0, 0, WidthDip, HeightDip, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
+      if (handle == IntPtr.Zero) throw new Win32Exception();
+    } catch (Exception error) {
+      startupError = error;
+    } finally { ready.Set(); }
+    if (startupError == null) {
+      Message message;
+      while (GetMessage(out message, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref message); DispatchMessage(ref message); }
+    }
+    if (OmtcWindow.IsWindow(handle)) OmtcWindow.DestroyWindow(handle);
+    UnregisterClass(className, instance);
+  }
+
+  void OnHandle(Action action) {
+    if (!OmtcWindow.IsWindow(handle)) return;
+    Exception failure = null;
+    pending = () => { try { action(); } catch (Exception error) { failure = error; } };
+    try { SendMessage(handle, InvokeMessage, IntPtr.Zero, IntPtr.Zero); }
+    finally { pending = null; }
+    if (failure != null) throw failure;
+  }
+
+  public void ShowAt(int x, int y, int width, int height) {
+    OnHandle(() => {
+      OmtcWindow.SetWindowPos(handle, new IntPtr(-1), x, y, Math.Max(1, width), Math.Max(1, height), 0x0010 | 0x0040);
+      InvalidateRect(handle, IntPtr.Zero, false);
+    });
+  }
+
+  public void Hide() {
+    OnHandle(() => OmtcWindow.ShowWindow(handle, 0));
+  }
+
+  public bool TakeClick() {
+    if (!clicked) return false;
+    clicked = false;
+    return true;
+  }
+
+  public void Dispose() {
+    OnHandle(() => OmtcWindow.DestroyWindow(handle));
+    thread.Join();
+  }
+
+  IntPtr ProcessMessage(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam) {
+    try {
+      switch (message) {
+      case InvokeMessage: if (pending != null) pending(); return IntPtr.Zero;
+      case WM_MOUSEACTIVATE: return new IntPtr(MA_NOACTIVATE);
+      case WM_LBUTTONDOWN: clicked = true; return IntPtr.Zero;
+      case WM_ERASEBKGND: return new IntPtr(1);
+      case WM_PAINT:
+        PaintInfo paint;
+        IntPtr dc = BeginPaint(hwnd, out paint);
+        try {
+          OmtcWindow.RECT rect;
+          OmtcWindow.GetClientRect(hwnd, out rect);
+          IntPtr bg = CreateSolidBrush(Color((uint)Background));
+          IntPtr border = CreateSolidBrush(Color((uint)Border));
+          try {
+            if (bg != IntPtr.Zero) FillRect(dc, ref rect, bg);
+            if (border != IntPtr.Zero) FrameRect(dc, ref rect, border);
+          } finally {
+            if (border != IntPtr.Zero) DeleteObject(border);
+            if (bg != IntPtr.Zero) DeleteObject(bg);
+          }
+        } finally { EndPaint(hwnd, ref paint); }
+        return IntPtr.Zero;
+      case WM_DESTROY: PostQuitMessage(0); return IntPtr.Zero;
+      }
+    } catch (Exception error) { Console.Error.WriteLine("omtc edge handle: " + error.Message); }
+    return DefWindowProc(hwnd, message, wparam, lparam);
+  }
+}
+
 public sealed class OmtcHostWindow : IDisposable {
   const int WS_POPUP = unchecked((int)0x80000000), WS_CHILD = 0x40000000;
   const int WS_CLIPCHILDREN = 0x02000000, WS_CLIPSIBLINGS = 0x04000000, WS_VISIBLE = 0x10000000;
@@ -1020,7 +1217,8 @@ public sealed class OmtcHostWindow : IDisposable {
   readonly System.Collections.Concurrent.ConcurrentQueue<string> events = new System.Collections.Concurrent.ConcurrentQueue<string>();
   readonly WindowProc procedure, gripProcedure;
   readonly string version;
-  readonly string className = "OmtcHostWindow-" + Guid.NewGuid().ToString("N");
+  readonly bool boardMode;
+  readonly string className;
   const int ButtonCount = 5;
   Exception startupError;
   Action pending;
@@ -1038,8 +1236,10 @@ public sealed class OmtcHostWindow : IDisposable {
   int Px(int dip) { return OmtcWindow.Scale(dip, dpi); }
   static IntPtr Result(int code) { return new IntPtr(code); }
 
-  public OmtcHostWindow(OmtcWindow.RECT bounds, string versionLabel) {
+  public OmtcHostWindow(OmtcWindow.RECT bounds, string versionLabel, bool isBoard = false) {
     version = versionLabel;
+    boardMode = isBoard;
+    className = (isBoard ? "OmtcBoardWindow-" : "OmtcHostWindow-") + Guid.NewGuid().ToString("N");
     procedure = ProcessMessage;
     gripProcedure = ProcessGripMessage;
     thread = new System.Threading.Thread(() => Run(bounds));
@@ -1059,7 +1259,7 @@ public sealed class OmtcHostWindow : IDisposable {
       var definition = new WindowClass { Size = (uint)Marshal.SizeOf(typeof(WindowClass)), Procedure = procedure,
         Instance = instance, Cursor = LoadCursor(IntPtr.Zero, Result(32512)), Name = className };
       if (RegisterClassEx(ref definition) == 0) throw new Win32Exception();
-      handle = CreateWindowEx(WS_EX_TOOLWINDOW, className, "omtc", WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+      handle = CreateWindowEx(WS_EX_TOOLWINDOW, className, boardMode ? "omtc board" : "omtc", WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
       if (handle == IntPtr.Zero) throw new Win32Exception();
       dpi = Math.Max(96u, OmtcWindow.GetDpiForWindow(handle));
@@ -1067,13 +1267,15 @@ public sealed class OmtcHostWindow : IDisposable {
       clip = CreateWindowEx(0, "STATIC", "", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         0, 0, 0, 0, handle, IntPtr.Zero, instance, IntPtr.Zero);
       if (clip == IntPtr.Zero) throw new Win32Exception();
-      definition.Name = className + "-grip";
-      definition.Procedure = gripProcedure;
-      definition.Cursor = LoadCursor(IntPtr.Zero, Result(32645));
-      if (RegisterClassEx(ref definition) == 0) throw new Win32Exception();
-      grip = CreateWindowEx(0, definition.Name, "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-        0, 0, 0, 0, handle, IntPtr.Zero, instance, IntPtr.Zero);
-      if (grip == IntPtr.Zero) throw new Win32Exception();
+      if (!boardMode) {
+        definition.Name = className + "-grip";
+        definition.Procedure = gripProcedure;
+        definition.Cursor = LoadCursor(IntPtr.Zero, Result(32645));
+        if (RegisterClassEx(ref definition) == 0) throw new Win32Exception();
+        grip = CreateWindowEx(0, definition.Name, "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+          0, 0, 0, 0, handle, IntPtr.Zero, instance, IntPtr.Zero);
+        if (grip == IntPtr.Zero) throw new Win32Exception();
+      }
       Layout(handle);
     } catch (Exception error) {
       startupError = error;
@@ -1083,7 +1285,7 @@ public sealed class OmtcHostWindow : IDisposable {
       while (GetMessage(out message, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref message); DispatchMessage(ref message); }
     }
     if (OmtcWindow.IsWindow(handle)) OmtcWindow.DestroyWindow(handle);
-    UnregisterClass(className + "-grip", instance);
+    if (!boardMode) UnregisterClass(className + "-grip", instance);
     UnregisterClass(className, instance);
   }
 
@@ -1271,6 +1473,7 @@ public sealed class OmtcHostWindow : IDisposable {
     PlaceOnHost(handle, target);
   }
   void ClampToWorkArea(IntPtr hwnd) {
+    if (boardMode) return;
     OmtcWindow.RECT existing;
     if (!OmtcWindow.GetWindowRect(hwnd, out existing)) return;
     var target = OmtcWindow.CalculatePlacement(OmtcWindow.WorkArea(hwnd), existing, dpi, true,
@@ -1295,19 +1498,20 @@ public sealed class OmtcHostWindow : IDisposable {
         if ((wparam.ToInt64() & 0xffff) != 0 && edge != IntPtr.Zero && !OmtcWindow.FocusWithin(edge)) OmtcWindow.FocusEdge(edge);
         break;
       case WM_PARENTNOTIFY:
-        if ((wparam.ToInt64() & 0xffff) == WM_LBUTTONDOWN && topmost && OmtcWindow.IsWindowVisible(handle) && OmtcWindow.GetForegroundWindow() != handle) {
+        if ((wparam.ToInt64() & 0xffff) == WM_LBUTTONDOWN && (topmost || boardMode) && OmtcWindow.IsWindowVisible(handle) && OmtcWindow.GetForegroundWindow() != handle) {
           OmtcWindow.Activate(handle);
           return IntPtr.Zero;
         }
         break;
       case WM_MOUSEACTIVATE:
-        if (topmost && OmtcWindow.IsWindowVisible(handle) && OmtcWindow.GetForegroundWindow() != handle) {
+        if ((topmost || boardMode) && OmtcWindow.IsWindowVisible(handle) && OmtcWindow.GetForegroundWindow() != handle) {
           OmtcWindow.Activate(handle);
           return Result(MA_ACTIVATE);
         }
         break;
       case WM_NCCALCSIZE: return IntPtr.Zero;
       case WM_NCHITTEST:
+        if (boardMode) return Result(HTCLIENT);
         var point = MousePoint(lparam);
         OmtcWindow.ScreenToClient(hwnd, ref point);
         OmtcWindow.RECT rect;
@@ -1319,10 +1523,10 @@ public sealed class OmtcHostWindow : IDisposable {
         }
         return Result(HTCLIENT);
       case 0x00A1:
-        if (wparam.ToInt64() == HTTOP || wparam.ToInt64() == HTBOTTOM) { BeginResize(wparam.ToInt32()); return IntPtr.Zero; }
+        if (!boardMode && (wparam.ToInt64() == HTTOP || wparam.ToInt64() == HTBOTTOM)) { BeginResize(wparam.ToInt32()); return IntPtr.Zero; }
         break;
       case 0x0020:
-        if (resizeHit != 0 || (lparam.ToInt64() & 0xffff) == HTTOP || (lparam.ToInt64() & 0xffff) == HTBOTTOM) {
+        if (!boardMode && (resizeHit != 0 || (lparam.ToInt64() & 0xffff) == HTTOP || (lparam.ToInt64() & 0xffff) == HTBOTTOM)) {
           SetCursor(LoadCursor(IntPtr.Zero, Result(32645)));
           return Result(1);
         }
@@ -1330,12 +1534,24 @@ public sealed class OmtcHostWindow : IDisposable {
       case WM_GETMINMAXINFO:
         var limits = (MinMaxInfo)Marshal.PtrToStructure(lparam, typeof(MinMaxInfo));
         var work = OmtcWindow.WorkArea(hwnd);
-        limits.MinTrackSize.X = limits.MaxTrackSize.X = Px(480);
-        limits.MaxTrackSize.Y = work.Bottom - work.Top;
-        limits.MinTrackSize.Y = Math.Min(Px(520), limits.MaxTrackSize.Y);
+        if (boardMode) {
+          limits.MinTrackSize.X = 1;
+          limits.MaxTrackSize.X = Math.Max(Px(480), work.Right - work.Left);
+          limits.MinTrackSize.Y = 1;
+          limits.MaxTrackSize.Y = Math.Max(Px(320), work.Bottom - work.Top);
+        } else {
+          limits.MinTrackSize.X = limits.MaxTrackSize.X = Px(480);
+          limits.MaxTrackSize.Y = work.Bottom - work.Top;
+          limits.MinTrackSize.Y = Math.Min(Px(520), limits.MaxTrackSize.Y);
+        }
         Marshal.StructureToPtr(limits, lparam, false);
         return IntPtr.Zero;
       case WM_DPICHANGED:
+        if (boardMode) {
+          dpi = (uint)(wparam.ToInt64() & 0xffff);
+          InvalidateRect(hwnd, IntPtr.Zero, false);
+          return IntPtr.Zero;
+        }
         var suggested = (OmtcWindow.RECT)Marshal.PtrToStructure(lparam, typeof(OmtcWindow.RECT));
         OmtcWindow.RECT previous;
         OmtcWindow.GetWindowRect(hwnd, out previous);
@@ -1381,13 +1597,16 @@ public sealed class OmtcHostWindow : IDisposable {
         InvalidateRect(hwnd, IntPtr.Zero, false);
         if (clicked != ButtonAt(hwnd, MousePoint(lparam))) return IntPtr.Zero;
         if (clicked == 0) {
-          if (!OmtcWindow.IsWindowVisible(hwnd)) OmtcWindow.ShowWindow(hwnd, SW_SHOW);
-          ChangeSettingsOpen(hwnd, !settingsOpen);
-          events.Enqueue(settingsOpen ? "settings-open" : "settings-close");
+          if (boardMode) { events.Enqueue("fit"); }
+          else {
+            if (!OmtcWindow.IsWindowVisible(hwnd)) OmtcWindow.ShowWindow(hwnd, SW_SHOW);
+            ChangeSettingsOpen(hwnd, !settingsOpen);
+            events.Enqueue(settingsOpen ? "settings-open" : "settings-close");
+          }
         }
         if (clicked == 1) events.Enqueue("refresh");
         if (clicked == 2) { ChangeTopmost(hwnd, !topmost); events.Enqueue(topmost ? "topmost-on" : "topmost-off"); }
-        if (clicked == 3) { Hide(); events.Enqueue("minimize"); }
+        if (clicked == 3) { Hide(); events.Enqueue(boardMode ? "tuck" : "minimize"); }
         if (clicked == 4) { Hide(); events.Enqueue("close"); }
         return IntPtr.Zero;
       case 0x0215:
@@ -1531,12 +1750,20 @@ if (-not [OmtcWindow]::SetProcessDpiAwarenessContext([IntPtr](-4))) {
 }
 
 $script:hostWindow = $null
+$script:edgeHandle = $null
 $script:edgeJob = [IntPtr]::Zero
 $script:prefs = $null
 $script:settingsOpen = $false
 $script:edgePath = ''
 $script:title = ''
 $script:version = ''
+$script:boardMode = $false
+$script:boardHandleArmed = $false
+$script:boardHoverStartedAt = 0L
+$script:boardTuckedAt = 0L
+$script:boardUrl = $null
+$script:lastBoardRect = $null
+$script:lastHandleRect = $null
 $script:anchorWindow = [OmtcWindow]::OrcaWindow()
 
 function Find-EdgeWindow {
@@ -1570,12 +1797,25 @@ function Save-Bounds {
   $window = $script:hostWindow.Handle
   $rect = New-Object OmtcWindow+RECT
   if ([OmtcWindow]::GetWindowRect($window, [ref]$rect)) {
-    $dpi = [OmtcWindow]::GetDpiForWindow($window)
-    $script:prefs.compactBounds = @{ x = $rect.Left; y = $rect.Top; w = 480; h = [OmtcWindow]::ToDip(($rect.Bottom - $rect.Top), $dpi) }
+    $dpi = [Math]::Max([uint32]96, [OmtcWindow]::GetDpiForWindow($window))
+    if ($script:boardMode) {
+      $script:prefs.compactBounds = @{ x = $rect.Left; y = $rect.Top; w = [Math]::Max(0, $rect.Right - $rect.Left); h = [Math]::Max(0, $rect.Bottom - $rect.Top) }
+    } else {
+      $script:prefs.compactBounds = @{ x = $rect.Left; y = $rect.Top; w = 480; h = [OmtcWindow]::ToDip(($rect.Bottom - $rect.Top), $dpi) }
+    }
   }
 }
 
 function Get-Bounds {
+  if ($script:boardMode) {
+    $orca = [OmtcWindow]::FindOrcaMainWindow()
+    if ($orca -eq [IntPtr]::Zero -or [OmtcWindow]::IsIconic($orca)) { return New-Object OmtcWindow+RECT }
+    $orcaBounds = [OmtcWindow]::ExtendedFrameBounds($orca)
+    $dpi = [Math]::Max([uint32]96, [OmtcWindow]::GetDpiForWindow($orca))
+    $fullWidth = [Math]::Max([OmtcWindow]::Scale(360, $dpi), [int](($orcaBounds.Right - $orcaBounds.Left) / 2))
+    $fullHeight = [Math]::Max([OmtcWindow]::Scale(320, $dpi), $orcaBounds.Bottom - $orcaBounds.Top)
+    return New-Object OmtcWindow+RECT -Property @{ Left = $orcaBounds.Right - $fullWidth; Top = $orcaBounds.Top; Right = $orcaBounds.Right; Bottom = $orcaBounds.Top + $fullHeight }
+  }
   $saved = $script:prefs.compactBounds
   $positioned = [bool]($saved -and $script:prefs.positionedByUser)
   $resized = [bool]$script:prefs.resizedByUser
@@ -1605,7 +1845,15 @@ function Get-Bounds {
   return $rect
 }
 
+function Same-Rect($a, $b) {
+  if ($null -eq $a -or $null -eq $b) { return $false }
+  return $a.Left -eq $b.Left -and $a.Top -eq $b.Top -and $a.Right -eq $b.Right -and $a.Bottom -eq $b.Bottom
+}
+
 function Destroy-Floating {
+  if ($script:edgeHandle) { $script:edgeHandle.Dispose(); $script:edgeHandle = $null }
+  $script:lastHandleRect = $null
+  $script:lastBoardRect = $null
   if ($script:hostWindow) { Save-Bounds; $script:hostWindow.RequestEdgeClose() }
   if ($script:edgeJob -ne [IntPtr]::Zero) { [OmtcWindow]::CloseHandle($script:edgeJob) | Out-Null }
   $script:edgeJob = [IntPtr]::Zero
@@ -1615,7 +1863,10 @@ function Destroy-Floating {
 
 function Launch-Window([string]$url) {
   Destroy-Floating
+  if ([string]::IsNullOrEmpty($url)) { $url = $script:boardUrl }
+  if ($script:boardMode) { $script:boardUrl = $url }
   $bounds = Get-Bounds
+  if ($script:boardMode -and ($bounds.Right -le $bounds.Left -or $bounds.Bottom -le $bounds.Top)) { throw 'orca_window_unavailable' }
   $width = $bounds.Right - $bounds.Left
   $height = $bounds.Bottom - $bounds.Top
   $arguments = @(
@@ -1625,7 +1876,7 @@ function Launch-Window([string]$url) {
     '--disable-background-mode', '--disable-features=msEdgeStartupBoost'
   )
   try {
-    $script:hostWindow = [OmtcHostWindow]::new($bounds, $script:version)
+    $script:hostWindow = [OmtcHostWindow]::new($bounds, $script:version, $script:boardMode)
     $script:edgeJob = [OmtcWindow]::CreateEdgeJob()
     [OmtcWindow]::StartEdge($script:edgeJob, $script:edgePath, ($arguments -join ' '))
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -1639,6 +1890,9 @@ function Launch-Window([string]$url) {
     $script:hostWindow.SetTopmost($script:prefs.topmost)
     $script:hostWindow.SetSettingsOpen($script:settingsOpen)
     $script:hostWindow.Show()
+    $script:lastBoardRect = $bounds
+    $script:boardHoverStartedAt = 0L
+    if ($script:edgeHandle) { $script:edgeHandle.Hide() }
     Save-Bounds
   } catch {
     Destroy-Floating
@@ -1647,22 +1901,128 @@ function Launch-Window([string]$url) {
 }
 
 function Show-Floating([string]$url) {
+  if (-not [string]::IsNullOrEmpty($url) -and $script:boardMode) { $script:boardUrl = $url }
+  if ([string]::IsNullOrEmpty($url) -and $script:boardMode) { $url = $script:boardUrl }
   if (-not $script:hostWindow -or -not $script:hostWindow.HasEdge) { Launch-Window $url; return }
-  $script:hostWindow.Place((Get-Bounds))
+  $bounds = Get-Bounds
+  if ($script:boardMode -and ($bounds.Right -le $bounds.Left -or $bounds.Bottom -le $bounds.Top)) { return }
+  $script:hostWindow.Place($bounds)
+  $script:lastBoardRect = $bounds
+  $script:boardHoverStartedAt = 0L
+  if ($script:edgeHandle) { $script:edgeHandle.Hide() }
   $script:hostWindow.SetTopmost($script:prefs.topmost)
   $script:hostWindow.SetSettingsOpen($script:settingsOpen)
   $script:hostWindow.Show()
   Save-Bounds
 }
 
+function Sync-BoardPlacement {
+  if (-not $script:boardMode -or -not $script:hostWindow) { return }
+  if (-not [OmtcWindow]::IsWindowVisible($script:hostWindow.Handle)) { return }
+  $next = Get-Bounds
+  if ($next.Right -le $next.Left -or $next.Bottom -le $next.Top) {
+    $script:hostWindow.Hide()
+    $script:lastBoardRect = $null
+    return
+  }
+  if (-not (Same-Rect $script:lastBoardRect $next)) {
+    $script:hostWindow.Place($next)
+    $script:lastBoardRect = $next
+  }
+}
+
+function Animate-BoardTuck {
+  if (-not $script:hostWindow) { return }
+  $bounds = Get-Bounds
+  $width = $bounds.Right - $bounds.Left
+  if ([OmtcWindow]::IsWindowVisible($script:hostWindow.Handle) -and $width -gt 0 -and $bounds.Bottom -gt $bounds.Top) {
+    $started = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    while ($true) {
+      $progress = [Math]::Min(1.0, ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $started) / 180.0)
+      $easeOutCubic = 1.0 - [Math]::Pow(1.0 - $progress, 3.0)
+      $currentWidth = [Math]::Max(1, [int][Math]::Round($width * (1.0 - $easeOutCubic)))
+      $script:hostWindow.Place((New-Object OmtcWindow+RECT -Property @{ Left = $bounds.Right - $currentWidth; Top = $bounds.Top; Right = $bounds.Right; Bottom = $bounds.Bottom }))
+      if ($progress -ge 1.0) { break }
+      Start-Sleep -Milliseconds 12
+    }
+  }
+  $script:hostWindow.Hide()
+  if ($width -gt 0 -and $bounds.Bottom -gt $bounds.Top) { $script:hostWindow.Place($bounds) }
+  $script:lastBoardRect = $null
+  $script:boardHoverStartedAt = 0L
+  $script:boardTuckedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  Update-BoardEdgeHandle
+}
+
+function Update-BoardEdgeHandle {
+  if (-not $script:boardMode -or -not $script:boardHandleArmed -or -not $script:hostWindow) {
+    if ($script:edgeHandle) { $script:edgeHandle.Hide() }
+    $script:boardHoverStartedAt = 0L
+    return
+  }
+  if ([OmtcWindow]::IsWindowVisible($script:hostWindow.Handle)) {
+    if ($script:edgeHandle) { $script:edgeHandle.Hide() }
+    $script:boardHoverStartedAt = 0L
+    return
+  }
+  $orca = [OmtcWindow]::FindOrcaMainWindow()
+  $fgRoot = [OmtcWindow]::GetForegroundWindow()
+  if ($orca -eq [IntPtr]::Zero -or [OmtcWindow]::IsIconic($orca) -or $fgRoot -ne $orca) {
+    if ($script:edgeHandle) { $script:edgeHandle.Hide() }
+    $script:boardHoverStartedAt = 0L
+    return
+  }
+  $orcaBounds = [OmtcWindow]::ExtendedFrameBounds($orca)
+  $dpi = [Math]::Max([uint32]96, [OmtcWindow]::GetDpiForWindow($orca))
+  $w = [Math]::Max(1, [OmtcWindow]::Scale([OmtcBoardEdgeHandle]::WidthDip, $dpi))
+  $h = [Math]::Max(1, [OmtcWindow]::Scale([OmtcBoardEdgeHandle]::HeightDip, $dpi))
+  $x = $orcaBounds.Right - $w
+  $y = $orcaBounds.Top + [int]((($orcaBounds.Bottom - $orcaBounds.Top) - $h) / 2)
+  $nextHandleRect = New-Object OmtcWindow+RECT -Property @{ Left = $x; Top = $y; Right = $x + $w; Bottom = $y + $h }
+  if (-not $script:edgeHandle) { $script:edgeHandle = [OmtcBoardEdgeHandle]::new() }
+  if (-not [OmtcWindow]::IsWindowVisible($script:edgeHandle.Handle) -or -not (Same-Rect $script:lastHandleRect $nextHandleRect)) {
+    $script:edgeHandle.ShowAt($x, $y, $w, $h)
+    $script:lastHandleRect = $nextHandleRect
+  }
+  if ($script:edgeHandle.TakeClick()) {
+    $script:boardHoverStartedAt = 0L
+    $script:edgeHandle.Hide()
+    Show-Floating $null
+    [Console]::WriteLine((@{ event = 'state'; state = (Get-Snapshot) } | ConvertTo-Json -Depth 6 -Compress))
+    return
+  }
+  $leftDown = ([OmtcWindow]::GetAsyncKeyState(0x01) -band 0x8000) -ne 0
+  $rightDown = ([OmtcWindow]::GetAsyncKeyState(0x02) -band 0x8000) -ne 0
+  if ($leftDown -or $rightDown) { $script:boardHoverStartedAt = 0L; return }
+  $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  if (($nowMs - $script:boardTuckedAt) -lt [OmtcBoardEdgeHandle]::HoverGraceMs) { $script:boardHoverStartedAt = 0L; return }
+  $cursor = New-Object OmtcWindow+POINT
+  if (-not [OmtcWindow]::GetCursorPos([ref]$cursor)) { $script:boardHoverStartedAt = 0L; return }
+  $inZone = ($cursor.X -ge ($x - 2)) -and ($cursor.X -le $orcaBounds.Right) -and ($cursor.Y -ge $y) -and ($cursor.Y -le ($y + $h))
+  if (-not $inZone) { $script:boardHoverStartedAt = 0L; return }
+  if ($script:boardHoverStartedAt -eq 0L) { $script:boardHoverStartedAt = $nowMs; return }
+  if (($nowMs - $script:boardHoverStartedAt) -ge [OmtcBoardEdgeHandle]::ResidenceMs) {
+    $script:boardHoverStartedAt = 0L
+    $script:edgeHandle.Hide()
+    Show-Floating $null
+    [Console]::WriteLine((@{ event = 'state'; state = (Get-Snapshot) } | ConvertTo-Json -Depth 6 -Compress))
+  }
+}
+
 function Read-NativeEvents {
   while ($script:hostWindow -and ($message = $script:hostWindow.TakeEvent())) {
     switch ($message) {
+      'fit' { [Console]::WriteLine('{"event":"command","cmd":"fit"}') }
       'refresh' { [Console]::WriteLine('{"event":"command","cmd":"refresh"}') }
       'settings-open' { $script:settingsOpen = $true }
       'settings-close' { $script:settingsOpen = $false }
       'topmost-on' { $script:prefs.topmost = $true }
       'topmost-off' { $script:prefs.topmost = $false }
+      'tuck' {
+        $script:lastBoardRect = $null
+        $script:boardHoverStartedAt = 0L
+        $script:boardTuckedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+      }
       'move' { $script:prefs | Add-Member -NotePropertyName positionedByUser -NotePropertyValue $true -Force }
       'resize' {
         $script:prefs | Add-Member -NotePropertyName positionedByUser -NotePropertyValue $true -Force
@@ -1674,7 +2034,7 @@ function Read-NativeEvents {
         return $true
       }
     }
-    if ($message -eq 'refresh') { continue }
+    if ($message -eq 'refresh' -or $message -eq 'fit') { continue }
     if ($message -eq 'settings-open' -or $message -eq 'settings-close') {
       if ($script:hostWindow -and -not [OmtcWindow]::IsWindowVisible($script:hostWindow.Handle)) {
         $script:hostWindow.Show()
@@ -1687,7 +2047,7 @@ function Read-NativeEvents {
     Save-Bounds
     if ($message -like 'topmost-*') {
       $event = @{ event = 'command'; cmd = 'topmost'; topmost = $script:prefs.topmost; state = (Get-Snapshot) }
-    } elseif ($message -eq 'minimize') {
+    } elseif ($message -eq 'minimize' -or $message -eq 'tuck') {
       $event = @{ event = 'state'; state = (Get-Snapshot) }
     } else {
       $event = @{ event = 'placement'; state = (Get-Snapshot) }
@@ -1716,6 +2076,7 @@ try {
   $commandInput = [OmtcInput]::new()
   while (-not $commandInput.Ended) {
     if (Read-NativeEvents) { return }
+    if ($script:boardMode) { Sync-BoardPlacement; Update-BoardEdgeHandle }
     $line = $commandInput.Read()
     if ($null -eq $line) { continue }
     $request = $null
@@ -1730,6 +2091,8 @@ try {
           $script:version = $parameters.version
           $script:prefs = $parameters.prefs
           $script:settingsOpen = [bool]$parameters.settingsOpen
+          $script:boardMode = [bool]$parameters.boardMode
+          $script:boardHandleArmed = [bool]$parameters.boardMode
         }
         'toggle' {
           if ($window -ne [IntPtr]::Zero -and $script:hostWindow.HasEdge -and [OmtcWindow]::IsWindowVisible($window) -and
@@ -1739,6 +2102,11 @@ try {
         }
         'show' { Show-Floating $parameters.url }
         'hide' { if ($script:hostWindow) { $script:hostWindow.Hide() } }
+        'after-jump' {
+          $script:anchorWindow = [OmtcWindow]::FindOrcaMainWindow()
+          if ($script:anchorWindow -ne [IntPtr]::Zero) { [OmtcWindow]::Activate($script:anchorWindow) }
+          if ($script:hostWindow -and -not [bool]$parameters.pinned) { Animate-BoardTuck }
+        }
         'state' { if ($script:hostWindow -and -not $script:hostWindow.HasEdge) { Destroy-Floating } }
         'setTopmost' {
           if ($script:hostWindow) { $script:hostWindow.SetTopmost($parameters.value) }
@@ -1917,6 +2285,7 @@ export function createFloatingWindowController(options: {
   getLaunchUrl(): string
   title: string
   profileDir?: string
+  boardMode?: boolean
   log?(message: string): void
 }): FloatingWindowController {
   const profileDir = options.profileDir ?? PROFILE_DIR
@@ -1960,7 +2329,7 @@ export function createFloatingWindowController(options: {
     if (disposed) throw rpcError('cancelled')
     const current = connectController(controllerPath, profileDir, controllerBase + '.dll', reply => {
       if (connection !== current || disposed) return
-      if (reply.event === 'command' && reply.cmd === 'refresh') emit({ type: 'command', cmd: 'refresh' })
+      if (reply.event === 'command' && (reply.cmd === 'refresh' || reply.cmd === 'fit')) emit({ type: 'command', cmd: reply.cmd })
       if (!reply.state) return
       const snapshot = update(reply.state)
       if (reply.event === 'placement') emit({ type: 'placement', snapshot })
@@ -1986,6 +2355,7 @@ export function createFloatingWindowController(options: {
         edgePath,
         title: options.title,
         version,
+        boardMode: options.boardMode === true,
         prefs: floatingPrefs(state),
         settingsOpen: state.settingsOpen === true
       }))
@@ -2041,6 +2411,7 @@ export function createFloatingWindowController(options: {
       return update({ ...state, ...EMPTY_WINDOW })
     }),
     setTopmost: value => action('setTopmost', { value }),
+    afterJump: pinned => action('after-jump', { pinned }),
     move: (x, y) => action('move', { x, y }),
     getState: () => run(async () => connection ? update(await connection.request('state')) : state),
     restore: prefs => run(async () => connection
@@ -2080,5 +2451,59 @@ export function createFloatingWindowController(options: {
         await connection?.dispose()
       })
     }
+  }
+}
+
+export type BoardWindowController = {
+  open(): Promise<BoardWindowState>
+  tuck(): Promise<BoardWindowState>
+  close(): Promise<BoardWindowState>
+  setPinned(value: boolean): Promise<BoardWindowState>
+  getState(): Promise<BoardWindowState>
+  afterJump(): Promise<BoardWindowState>
+  onEvent(listener: (state: BoardWindowState) => void): () => void
+  dispose(): Promise<void>
+}
+
+const BOARD_PROFILE_DIR = join(tmpdir(), 'omtc-board-edge-profile')
+
+export function createBoardWindowController(options: {
+  onCommand?(event: 'fit' | 'refresh'): void
+  getLaunchUrl(): string
+  title: string
+  profileDir?: string
+  log?(message: string): void
+}): BoardWindowController {
+  const floating = createFloatingWindowController({
+    getLaunchUrl: options.getLaunchUrl,
+    title: options.title,
+    profileDir: options.profileDir ?? BOARD_PROFILE_DIR,
+    boardMode: true,
+    log: options.log
+  })
+  let state: BoardWindowState = { visible: false, drawerState: 'closed', pinned: false, handleArmed: false, bounds: null }
+  let disposed: Promise<void> | undefined
+  const listeners = new Set<(next: BoardWindowState) => void>()
+  const emit = () => { for (const listener of listeners) { try { listener(state) } catch {} } }
+  const apply = (patch: Partial<BoardWindowState>) => { state = { ...state, ...patch }; emit(); return state }
+  const bounds = (snapshot: FloatingWindowSnapshot): BoardWindowState['bounds'] => snapshot.compactBounds
+    ? { x: snapshot.compactBounds.x, y: snapshot.compactBounds.y, width: snapshot.compactBounds.w, height: snapshot.compactBounds.h }
+    : null
+  const sync = (snapshot: FloatingWindowSnapshot) => apply({ visible: snapshot.visible, bounds: bounds(snapshot), drawerState: snapshot.visible ? 'expanded' : state.drawerState === 'expanded' ? 'tucked' : state.drawerState })
+  const unlisten = floating.onEvent(event => {
+    if (event.type === 'state' || event.type === 'placement') sync(event.snapshot)
+    if (event.type !== 'command') return
+    if (event.cmd === 'topmost') apply({ pinned: event.topmost })
+    else options.onCommand?.(event.cmd === 'refresh' ? 'refresh' : 'fit')
+  })
+  return {
+    async open() { if (disposed) throw rpcError('cancelled'); await floating.show(); const snapshot = await floating.setTopmost(state.pinned); sync(snapshot); return apply({ visible: true, drawerState: 'expanded', handleArmed: true }) },
+    async tuck() { const snapshot = floating.afterJump ? await floating.afterJump(false) : await floating.hide(); sync(snapshot); return apply({ visible: false, drawerState: 'tucked', handleArmed: true }) },
+    async close() { const snapshot = await floating.close(); sync(snapshot); return apply({ visible: false, drawerState: 'closed', handleArmed: false, bounds: null }) },
+    async setPinned(value) { const snapshot = await floating.setTopmost(value); sync(snapshot); return apply({ pinned: value }) },
+    async getState() { sync(await floating.getState()); return state },
+    async afterJump() { if (floating.afterJump) { sync(await floating.afterJump(state.pinned)); return apply({ visible: state.pinned, drawerState: state.pinned ? 'expanded' : 'tucked', handleArmed: true }) }; if (state.pinned) return this.open(); return this.tuck() },
+    onEvent(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
+    dispose() { return disposed ??= Promise.resolve().then(async () => { unlisten(); listeners.clear(); await floating.dispose() }) }
   }
 }

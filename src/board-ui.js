@@ -1,26 +1,24 @@
 (() => {
   const canvas = document.querySelector('.board-canvas')
-  const world = document.querySelector('.board-world')
   const nodes = document.querySelector('.board-nodes')
-  const links = document.querySelector('.board-links')
+  const edges = document.querySelector('.board-edges')
   const empty = document.querySelector('.board-empty')
   const notice = document.querySelector('.board-notice')
   const readout = document.querySelector('[data-board-zoom-readout]')
   const plugin = window.orca.plugin
-  const cards = new Map(), paths = new Map()
+  const cards = new Map(), pool = [], clocks = new Map(), expandedLimits = Object.create(null)
+  let selected, focusBranch, queryRevision = 0
   let snapshot, layout, scope = 'active', cardMode = 'lod'
   let panX = 0, panY = 0, scale = 1, userViewportDirty = false, fitPending = true
   const compactAt = scale => cardMode === 'compact' || (cardMode === 'lod' && scale < 0.78)
-  const clamp = value => Math.max(0.40, Math.min(1.65, value))
+  const clamp = value => Math.max(0.42, Math.min(1.65, value))
   const pct = value => Math.max(0, Math.min(100, Number(value) || 0)) + '%'
   const tokens = value => !Number.isFinite(value) ? '—' : value >= 1e6 ? +(value / 1e6).toFixed(1) + 'm' : value >= 1000 ? +(value / 1000).toFixed(1) + 'k' : String(value)
   const rate = (value, digits = 1) => (Number.isFinite(value) ? value.toFixed(digits) : '—') + ' tok/s'
   const text = (node, value) => { if (node.textContent !== String(value)) node.textContent = value }
   const attr = (node, name, value) => { if (node.getAttribute(name) !== String(value)) node.setAttribute(name, value) }
-
-  // Allocate sibling envelopes bottom-up. Each session column has a side lane for links to lower rows.
+  // Resolve parent chains once, including cycles, then measure bottom-up without recursion.
   function buildLayout(data, compact) {
-    const visibleSessions = data.sessions
     const gap = 24, cardHeight = compact ? 64 : 136
     const roots = new Map(), trees = new Map()
     const branch = (row, kind, width, height) => ({ row, kind, width, height, key: kind + ':' + row.id, children: [], sessions: [] })
@@ -28,74 +26,138 @@
     for (const row of data.worktrees) trees.set(row.id, branch(row, 'worktree', 220, 62))
     for (const tree of trees.values()) {
       const parent = trees.get(tree.row.parentWorktreeId)
-      const seen = new Set([tree])
-      let cursor = parent
-      while (cursor && !seen.has(cursor)) {
-        seen.add(cursor)
-        cursor = trees.get(cursor.row.parentWorktreeId)
+      if (parent?.row.rootId === tree.row.rootId) tree.parent = parent
+    }
+    for (const tree of trees.values()) {
+      const path = []
+      for (let node = tree; node && !node.visited; node = node.parent) {
+        node.visited = true
+        path.push(node)
+        if (node.parent?.visited && !node.parent.linked) node.parent = null
       }
-      const owner = parent?.row.rootId === tree.row.rootId && !cursor ? parent : roots.get(tree.row.rootId)
-      owner?.children.push(tree)
+      for (const node of path) node.linked = true
+      ;(tree.parent || roots.get(tree.row.rootId))?.children.push(tree)
     }
-    for (const row of visibleSessions) trees.get(row.worktreeNodeId)?.sessions.push(row)
-    const byKey = (a, b) => a.key.localeCompare(b.key)
-    const span = children => children.reduce((sum, child) => sum + child.span, 0) + gap * Math.max(0, children.length - 1)
-    function measure(node) {
-      node.children.sort(byKey)
-      node.children.forEach(measure)
-      const columns = Math.min(2, node.sessions.length)
-      const sessionColumns = Array.from({ length: columns }, () => ({ kind: 'column', span: 296, children: [] }))
-      node.children.push(...sessionColumns)
-      node.sessions.sort(byKey).forEach((row, i) => sessionColumns[i % columns].children.push({ kind: 'session', row, key: 'session:' + row.key, width: 296, height: cardHeight, status: row.boardStatus }))
-      node.span = Math.max(node.width, span(node.children))
-      const statuses = node.children.flatMap(child => child.kind === 'column' ? child.children.map(card => card.status) : [child.status])
-      node.status = statuses.includes('running') ? 'running' : statuses.includes('waiting_idle') ? 'waiting_idle' : 'idle'
+    for (const row of data.sessions) trees.get(row.worktreeNodeId)?.sessions.push(row)
+    const forest = [...roots.values()], queue = [...forest]
+    for (const node of queue) for (const child of node.children) queue.push(child)
+    const span = children => children.reduce((sum, child) => sum + child.span + gap, -gap)
+    for (let i = queue.length - 1; i >= 0; i--) {
+      const node = queue[i]
+      node.columns = Math.min(2, node.sessions.length)
+      node.sessionWidth = node.columns ? node.columns * (296 + gap) - gap : 0
+      node.span = Math.max(node.width, span(node.children) + (node.columns ? gap + node.sessionWidth : 0))
+      node.status = node.row.runningCount || node.children.some(c => c.status === 'running') ? 'running'
+        : node.row.waitingCount || node.children.some(c => c.status === 'waiting_idle') ? 'waiting_idle' : 'idle'
     }
-    const output = [], edges = []
-    let height = 0
-    function place(node, center, y, parent, lane) {
-      node.x = center - node.width / 2
+    const output = [], edges = [], byKey = new Map()
+    let height = 0, left = 0
+    function place(node, x, y, parent, lane) {
+      node.x = x
       node.y = y
       output.push(node)
+      byKey.set(node.key, node)
       height = Math.max(height, y + node.height)
       if (parent) edges.push({ parent, node, lane })
-      if (!node.children) return
-      let x = center - span(node.children) / 2
-      const top = y + node.height + 46
+    }
+    for (const root of forest) {
+      place(root, left + (root.span - root.width) / 2, 0)
+      left += root.span + gap
+    }
+    for (const node of queue) {
+      let x = node.x + (node.width - node.span) / 2
+      const top = node.y + node.height + 46
       for (const child of node.children) {
-        const cx = x + child.span / 2
-        if (child.kind === 'column') {
-          child.children.forEach((card, i) => place(card, cx, top + i * (cardHeight + gap), node, i ? x + child.span + 10 : null))
-        } else place(child, cx, top, node)
+        place(child, x + (child.span - child.width) / 2, top, node)
         x += child.span + gap
       }
+      node.sessions.forEach((row, i) => {
+        const col = x + i % node.columns * (296 + gap), line = Math.floor(i / node.columns)
+        place({ kind: 'session', row, key: 'session:' + row.key, width: 296, height: cardHeight, status: row.boardStatus },
+          col, top + line * (cardHeight + gap), node, line ? col + 306 : null)
+      })
+      if (node.row.hiddenIdleCount) {
+        place({ kind: 'more', key: 'more:' + node.row.id, row: node.row, width: 244, height: 34 },
+          x + (node.sessionWidth - 244) / 2, top + Math.ceil(node.sessions.length / node.columns) * (cardHeight + gap))
+      }
     }
-    const forest = [...roots.values()].sort(byKey)
-    forest.forEach(measure)
-    const width = span(forest)
-    let x = 0
-    for (const root of forest) {
-      place(root, x + root.span / 2, 0)
-      x += root.span + gap
-    }
+    const width = Math.max(0, left - gap)
     const idle = data.counts.idle + data.counts.foldedIdle
-    if (idle && output.length) {
-      output.push({ kind: 'idle', key: 'idle', row: { idle }, x: width / 2 - 122, y: height + gap, width: 244, height: 34 })
-      height += gap + 34
-    }
-    return { output, edges, width, height, compact }
+    if (idle && output.length) place({ kind: 'idle', key: 'idle', row: { idle }, width: 244, height: 34 }, width / 2 - 122, height + gap)
+    return { output, edges, width, height, compact, byKey }
   }
 
-  function connector({ parent, node, lane }) {
+  const MAX_CARDS = 70
+  function visibleCards(output, box, selected) {
+    const priority = [], branches = [], idle = new Map(), buffer = []
+    for (const item of output) {
+      const dx = Math.max(box.left - item.x - item.width, item.x - box.right)
+      const dy = Math.max(box.top - item.y - item.height, item.y - box.bottom)
+      if (dx > 96 || dy > 96) continue
+      if (dx > 0 || dy > 0) buffer.push(item)
+      else if (item.key === selected) priority.unshift(item)
+      else if (item.kind !== 'session' || item.status !== 'idle') (item.kind === 'session' ? priority : branches).push(item)
+      else {
+        const id = item.row.worktreeNodeId
+        if (!idle.has(id)) idle.set(id, [])
+        idle.get(id).push(item)
+      }
+    }
+    const result = priority.concat(branches).slice(0, MAX_CARDS)
+    let remaining = idle.size
+    for (const [id, group] of idle) {
+      if (result.length >= MAX_CARDS) break
+      const slots = Math.max(1, MAX_CARDS - result.length - --remaining)
+      if (group.length <= slots) result.push(...group)
+      else {
+        const first = group[slots - 1]
+        result.push(...group.slice(0, slots - 1), { ...first, kind: 'summary', key: 'summary:' + id, height: 34,
+          row: { id, count: group.length - slots + 1, target: first.key } })
+      }
+    }
+    return result.concat(buffer.slice(0, MAX_CARDS - result.length))
+  }
+
+  const motion = matchMedia('(prefers-reduced-motion: reduce)')
+  const ctx = edges.getContext('2d')
+  let edgeFrame, flows = []
+  function traceEdge({ parent, node, lane }) {
     const x = parent.x + parent.width / 2, y = parent.y + parent.height
     const end = node.x + node.width / 2, mid = y + 22, turn = lane ?? end
     const r = Math.min(8, Math.abs(turn - x) / 2), dx = Math.sign(turn - x) * r
-    let path = `M ${x} ${y} V ${mid - r} Q ${x} ${mid} ${x + dx} ${mid} H ${turn - dx} Q ${turn} ${mid} ${turn} ${mid + r}`
+    ctx.moveTo(x, y)
+    ctx.lineTo(x, mid - r)
+    ctx.quadraticCurveTo(x, mid, x + dx, mid)
+    ctx.lineTo(turn - dx, mid)
+    ctx.quadraticCurveTo(turn, mid, turn, mid + r)
     if (lane != null) {
       const bottom = node.y - 12
-      path += ` V ${bottom - 6} Q ${lane} ${bottom} ${lane - 6} ${bottom} H ${end + 6} Q ${end} ${bottom} ${end} ${bottom + 6}`
+      ctx.lineTo(lane, bottom - 6)
+      ctx.quadraticCurveTo(lane, bottom, lane - 6, bottom)
+      ctx.lineTo(end + 6, bottom)
+      ctx.quadraticCurveTo(end, bottom, end, bottom + 6)
     }
-    return path + ' V ' + node.y
+    ctx.lineTo(end, node.y)
+  }
+  function paintEdges(time = 0) {
+    clearTimeout(edgeFrame)
+    const ratio = window.devicePixelRatio || 1
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.clearRect(0, 0, edges.width, edges.height)
+    ctx.setTransform(scale * ratio, 0, 0, scale * ratio, panX * ratio, panY * ratio)
+    let animated = false
+    for (const edge of flows) {
+      const status = edge.node.status, active = status !== 'idle'
+      animated ||= active
+      ctx.beginPath()
+      ctx.strokeStyle = status === 'running' ? '#34d399' : active ? '#f59e0b' : '#454545'
+      ctx.lineWidth = (active ? 1.7 : 1.2) / scale
+      ctx.setLineDash(active ? [5, 7] : [])
+      ctx.lineDashOffset = motion.matches ? 0 : -time / (status === 'running' ? 52 : 104)
+      traceEdge(edge)
+      ctx.stroke()
+    }
+    if (animated && !motion.matches && !document.hidden) edgeFrame = setTimeout(() => paintEdges(performance.now()), 50)
   }
 
   const icon = kind => kind === 'bot' ? '<svg viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2m16 0h2m-13-1v2m6-2v2"/></svg>' : '<svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 9h18"/></svg>'
@@ -122,21 +184,36 @@
   function createCard(item) {
     const el = document.createElement(item.kind === 'root' ? 'article' : 'button')
     if (item.kind !== 'root') el.type = 'button'
-    el.className = item.kind === 'idle' ? 'board-idle-toggle' : 'board-node board-node-' + item.kind
-    el.dataset.boardKey = item.key
-    el.innerHTML = templates[item.kind]
-    if (item.kind === 'session') el.dataset.boardOpenSession = item.row.key
-    if (item.kind === 'worktree') el.dataset.boardOpenWorktree = item.row.id
-    if (item.kind === 'idle') el.dataset.boardToggleIdle = ''
-    nodes.appendChild(el)
-    return el
+    el.className = templates[item.kind] ? 'board-node board-node-' + item.kind : 'board-idle-toggle'
+    el.innerHTML = templates[item.kind] || ''
+    const fields = Object.create(null)
+    for (const node of el.querySelectorAll('[class]')) for (const name of node.classList) fields[name] = node
+    return { el, kind: item.kind, fields, elapsed: el.querySelector('[data-board-elapsed]') }
   }
 
-  function updateCard(el, item) {
+  function updateCard(card, item) {
+    const { el, fields, elapsed } = card
     const { row, kind } = item
-    const field = name => el.querySelector('.' + name)
-    for (const [name, value] of Object.entries({ left: item.x, top: item.y, width: item.width, height: item.height })) {
-      if (el.style[name] !== value + 'px') el.style[name] = value + 'px'
+    const field = name => fields[name]
+    el.dataset.boardKey = item.key
+    el.style.width = item.width + 'px'
+    el.style.height = item.height + 'px'
+    if (kind === 'session') {
+      el.dataset.boardOpenSession = row.key
+      if (row.boardStatus !== 'idle') clocks.set(elapsed, row)
+      else { clocks.delete(elapsed); text(elapsed, '') }
+    }
+    if (kind === 'worktree') el.dataset.boardOpenWorktree = row.id
+    if (kind === 'idle') el.dataset.boardToggleIdle = ''
+    if (kind === 'more') {
+      el.dataset.boardMore = row.id
+      text(el, '+' + row.hiddenIdleCount + ' 更多空闲')
+      return
+    }
+    if (kind === 'summary') {
+      el.dataset.boardFocus = row.target
+      text(el, '+' + row.count + ' 空闲 · 放大分支')
+      return
     }
     if (kind === 'idle') {
       text(el, scope === 'active' ? `+${row.idle} 空闲在线 · 点击展开` : `收起 ${row.idle} 个空闲会话`)
@@ -146,7 +223,10 @@
     text(field('node-title'), title)
     attr(el, 'title', kind === 'worktree' ? title + ' · ' + row.branchLabel : title)
     if (kind === 'root') {
-      if (!field('node-icon').firstChild) field('node-icon').innerHTML = icon(row.kind)
+      if (card.icon !== row.kind) {
+        field('node-icon').innerHTML = icon(row.kind)
+        card.icon = row.kind
+      }
       text(field('node-kind'), row.kind.toUpperCase())
       text(field('node-count'), row.runningCount + ' 活跃')
       text(field('root-rate'), rate(row.totalActiveTps))
@@ -193,10 +273,7 @@
   function tickElapsed() {
     if (!snapshot || document.hidden) return
     const now = Date.now()
-    for (const row of snapshot.sessions) {
-      const card = cards.get('session:' + row.key)
-      const node = card?.querySelector('[data-board-elapsed]')
-      if (!node) continue
+    for (const [node, row] of clocks) {
       let seconds
       if (row.boardStatus === 'running' && row.activeHopStartedAt != null) seconds = Math.floor((now - row.activeHopStartedAt) / 1000)
       if (row.boardStatus === 'waiting_idle') seconds = Math.ceil((row.idleRequiredMs - row.idleMs - (now - snapshot.generatedAt)) / 1000)
@@ -204,54 +281,50 @@
     }
   }
 
-  function reconcile(map, items, keyOf, create, update) {
-    const obsolete = new Set(map.keys())
+  function mount(items) {
+    const keep = new Set(items.map(item => item.key))
+    for (const [key, card] of cards) {
+      if (keep.has(key)) continue
+      card.el.remove()
+      clocks.delete(card.elapsed)
+      card.item = null
+      cards.delete(key)
+      pool.push(card)
+    }
     for (const item of items) {
-      const key = keyOf(item)
-      obsolete.delete(key)
-      if (!map.has(key)) map.set(key, create(item))
-      update(map.get(key), item)
-    }
-    for (const key of obsolete) {
-      map.get(key).remove()
-      map.delete(key)
-    }
-  }
-
-  function draw(next) {
-    layout = next
-    canvas.classList.toggle('is-lod-compact', layout.compact)
-    world.style.width = (layout.width + 32) + 'px'
-    world.style.height = (layout.height + 32) + 'px'
-    links.setAttribute('width', String(layout.width + 32))
-    links.setAttribute('height', String(layout.height + 32))
-    reconcile(cards, layout.output, item => item.key, createCard, updateCard)
-    reconcile(paths, layout.edges, edge => edge.node.key, () => {
-      const group = document.createElementNS('http://www.w3.org/2000/svg', 'g')
-      for (const name of ['board-link', 'board-pulse']) {
-        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
-        path.setAttribute('class', name)
-        group.appendChild(path)
+      let card = cards.get(item.key)
+      if (!card) {
+        const index = pool.findIndex(entry => entry.kind === item.kind)
+        if (index < 0 && cards.size + pool.length >= MAX_CARDS) pool.pop()
+        card = index < 0 ? createCard(item) : pool.splice(index, 1)[0]
+        cards.set(item.key, card)
+        nodes.appendChild(card.el)
       }
-      links.appendChild(group)
-      return group
-    }, (group, edge) => {
-      const d = connector(edge)
-      attr(group, 'data-flow', edge.node.status)
-      for (const path of group.children) {
-        attr(path, 'd', d)
-        if (path.classList.contains('board-pulse')) {
-          path.classList.toggle('is-running', edge.node.status === 'running')
-          path.classList.toggle('is-waiting', edge.node.status === 'waiting_idle')
-        }
+      if (card.item !== item) {
+        updateCard(card, item)
+        card.item = item
       }
-    })
+      card.el.style.transform = 'translate3d(' + (panX + item.x * scale) + 'px,' + (panY + item.y * scale) + 'px,0) scale(' + scale + ')'
+    }
     tickElapsed()
   }
 
   let inFlight, reloadQueued = false
   function viewport() {
-    world.style.transform = 'translate3d(' + panX + 'px,' + panY + 'px,0) scale(' + scale + ')'
+    if (!layout) return
+    const w = canvas.clientWidth, h = canvas.clientHeight, ratio = window.devicePixelRatio || 1
+    const box = { left: -panX / scale, top: -panY / scale, right: (w - panX) / scale, bottom: (h - panY) / scale }
+    canvas.classList.toggle('is-lod-compact', layout.compact)
+    mount(visibleCards(layout.output, box, selected))
+    if (edges.width !== Math.round(w * ratio)) edges.width = Math.round(w * ratio)
+    if (edges.height !== Math.round(h * ratio)) edges.height = Math.round(h * ratio)
+    flows = layout.edges.filter(({ parent, node, lane }) => {
+      const start = parent.x + parent.width / 2, end = node.x + node.width / 2
+      if (node.y < box.top || parent.y + parent.height > box.bottom || Math.min(start, end) > box.right || Math.max(start, end, lane ?? end) < box.left) return false
+      if (node.y >= box.top && node.x <= box.right && node.x + node.width >= box.left && !cards.has(node.key)) return false
+      return lane == null || node.y - 12 <= box.bottom || parent.y + parent.height + 22 >= box.top || (lane >= box.left && lane <= box.right)
+    })
+    paintEdges(performance.now())
     readout.value = Math.round(scale * 100) + '%'
     canvas.style.backgroundPosition = panX + 'px ' + panY + 'px'
     canvas.style.backgroundSize = 22 * scale + 'px ' + 22 * scale + 'px'
@@ -259,19 +332,35 @@
 
   function fitToView() {
     fitPending = true
-    if (!snapshot?.sessions.length || !canvas.clientWidth || !canvas.clientHeight) return
-    const available = box => clamp(Math.min((canvas.clientWidth - 56) / box.width, (canvas.clientHeight - 56) / box.height))
-    let box = buildLayout(snapshot, cardMode === 'compact')
-    scale = available(box)
+    const w = canvas.clientWidth, h = canvas.clientHeight
+    if (!snapshot?.sessions.length || !w || !h) return
+    layout = buildLayout(snapshot, cardMode === 'compact')
+    const available = () => Math.min((w - 56) / layout.width, (h - 56) / layout.height)
+    scale = clamp(available())
     if (cardMode === 'lod' && scale < 0.78) {
-      box = buildLayout(snapshot, true)
-      scale = Math.min(0.77, available(box))
+      layout = buildLayout(snapshot, true)
+      scale = clamp(Math.min(0.77, available()))
     }
-    draw(box)
-    panX = (canvas.clientWidth - box.width * scale) / 2
-    panY = (canvas.clientHeight - box.height * scale) / 2
+    const target = layout.byKey.get('session:' + snapshot.sessions[0].key)
+    panX = (w - layout.width * scale) / 2
+    panY = (h - layout.height * scale) / 2
+    if (target && panX < 0) panX = Math.min(24, Math.max(w - layout.width * scale - 24, w / 2 - (target.x + target.width / 2) * scale))
+    if (target && panY < 0) panY = Math.min(24, h - (target.y + target.height) * scale - 24)
     fitPending = false
     userViewportDirty = false
+    viewport()
+  }
+
+  function focusCard(key) {
+    scale = Math.max(0.9, scale)
+    layout = buildLayout(snapshot, compactAt(scale))
+    const item = layout.byKey.get(key)
+    if (!item) return fitToView()
+    selected = key
+    panX = canvas.clientWidth / 2 - (item.x + item.width / 2) * scale
+    panY = canvas.clientHeight / 2 - (item.y + item.height / 2) * scale
+    fitPending = false
+    userViewportDirty = true
     viewport()
   }
 
@@ -285,15 +374,23 @@
     for (const button of document.querySelectorAll('[data-board-scope]')) attr(button, 'aria-pressed', button.dataset.boardScope === scope)
     empty.hidden = next.sessions.length > 0 || scope === 'all'
     empty.querySelector('[data-board-toggle-idle]').hidden = !c.foldedIdle
-    if (fitPending && !userViewportDirty && next.sessions.length && canvas.clientWidth && canvas.clientHeight) fitToView()
-    else draw(buildLayout(next, compactAt(scale)))
+    if (focusBranch) {
+      const { id, offset } = focusBranch
+      focusBranch = null
+      const rows = next.sessions.filter(row => row.worktreeNodeId === id && row.boardStatus === 'idle')
+      focusCard('session:' + rows[offset]?.key)
+    } else if (fitPending && !userViewportDirty && next.sessions.length && canvas.clientWidth && canvas.clientHeight) fitToView()
+    else {
+      layout = buildLayout(next, compactAt(scale))
+      viewport()
+    }
   }
 
   function load() {
     if (inFlight) { reloadQueued = true; return inFlight }
-    const requested = scope
-    inFlight = plugin.request('board.getState', { scope: requested }).then(next => {
-      if (requested === scope) render(next)
+    const requested = queryRevision
+    inFlight = plugin.request('board.getState', { scope, idleLimit: 6, expandedLimits: { ...expandedLimits } }).then(next => {
+      if (requested === queryRevision) render(next)
     }).catch(() => {
       notice.hidden = false
       text(notice, '看板暂时无法刷新')
@@ -311,7 +408,14 @@
     panX = px - wx * scale
     panY = py - wy * scale
     userViewportDirty = true
-    if (beforeCompact !== compactAt(scale) && snapshot) draw(buildLayout(snapshot, compactAt(scale)))
+    if (beforeCompact !== compactAt(scale) && snapshot) {
+      const anchor = layout.output.find(item => wx >= item.x && wx <= item.x + item.width && wy >= item.y && wy <= item.y + item.height)
+      layout = buildLayout(snapshot, compactAt(scale))
+      if (anchor) {
+        const nextItem = layout.byKey.get(anchor.key)
+        panY = py - (nextItem.y + (wy - anchor.y) * nextItem.height / anchor.height) * scale
+      }
+    }
     viewport()
   }
   let drag = null
@@ -343,18 +447,31 @@
     const button = event.target.closest('button')
     if (!button) return
     const data = button.dataset
+    if (data.boardFocus) return focusCard(data.boardFocus)
+    if (data.boardMore) {
+      const id = data.boardMore, offset = expandedLimits[id] || 6
+      focusBranch = { id, offset }
+      expandedLimits[id] = offset + 6
+      queryRevision++
+      return load()
+    }
     if (data.boardScope || data.boardToggleIdle != null) {
       scope = data.boardScope || (scope === 'all' ? 'active' : 'all')
+      fitPending = true
+      userViewportDirty = false
+      focusBranch = selected = null
+      queryRevision++
       void load()
     } else if (data.boardCardMode) {
       cardMode = data.boardCardMode
       for (const mode of document.querySelectorAll('[data-board-card-mode]')) attr(mode, 'aria-pressed', button === mode)
-      if (snapshot) draw(buildLayout(snapshot, compactAt(scale)))
+      if (snapshot) fitToView()
     } else if (data.boardZoom === 'fit') fitToView()
     else if (data.boardZoom) {
       const rect = canvas.getBoundingClientRect()
       setZoom(scale * (data.boardZoom === 'in' ? 1.15 : 1 / 1.15), rect.left + rect.width / 2, rect.top + rect.height / 2)
     } else if (!jumping && (data.boardOpenSession || data.boardOpenWorktree)) {
+      selected = data.boardKey
       jumping = true
       try {
         const target = data.boardOpenSession ? { kind: 'session', key: data.boardOpenSession } : { kind: 'worktree', id: data.boardOpenWorktree }
@@ -366,8 +483,9 @@
       } finally { jumping = false }
     }
   })
-  new ResizeObserver(() => { if (fitPending && !userViewportDirty) fitToView() }).observe(canvas)
-  for (const event of ['board.changed', 'dispatch.changed', 'guard.changed']) plugin.on(event, load)
+  new ResizeObserver(() => { if (fitPending && !userViewportDirty) fitToView(); else viewport() }).observe(canvas)
+  motion.addEventListener('change', viewport)
+  plugin.on('board.changed', load)
   plugin.on('board.fit', fitToView)
   plugin.on('ui', event => {
     if (event?.event === 'fit') fitToView()
@@ -377,7 +495,7 @@
   function syncTimer() {
     clearInterval(timer)
     if (!document.hidden) {
-      tickElapsed()
+      viewport()
       timer = setInterval(tickElapsed, 1000)
     }
   }

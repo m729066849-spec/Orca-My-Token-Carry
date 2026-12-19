@@ -305,6 +305,7 @@ export type GlobalSettings = {
   minTurnsContextFloorK: number
   bootDormantSkipHours: number
   guardShowWaiting: boolean
+  boardEdgeAutoOpen: boolean
   agyAutoRetryOnZeroSecFail: boolean
   memoryAutoT0Enabled: boolean
   memoryAutoT1Enabled: boolean
@@ -357,6 +358,7 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   minTurnsContextFloorK: 50,
   bootDormantSkipHours: 2,
   guardShowWaiting: false,
+  boardEdgeAutoOpen: true,
   agyAutoRetryOnZeroSecFail: true,
   memoryAutoT0Enabled: true,
   memoryAutoT1Enabled: true,
@@ -413,6 +415,7 @@ export function normalizeGlobalSettings(
     minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
     bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
     guardShowWaiting: pickBool('guardShowWaiting'),
+    boardEdgeAutoOpen: pickBool('boardEdgeAutoOpen'),
     agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail'),
     memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
     memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
@@ -927,6 +930,7 @@ export type CompactActionResult = CompactAssist & {
 export type OpenSessionResult = { ok: boolean; mode?: 'focused_chat' | 'focused_terminal' | 'opened_workspace'; reason?: string; hint: string }
 
 export type BoardScopeMode = 'active' | 'all'
+export type BoardQuery = { scope?: BoardScopeMode; idleLimit?: number; expandedLimits?: Record<string, number> }
 export type BoardCardMode = 'lod' | 'telemetry' | 'compact'
 
 export type BoardWindowState = {
@@ -963,6 +967,7 @@ export type BoardWorktreeNode = {
   runningCount: number
   waitingCount: number
   idleCount: number
+  hiddenIdleCount: number
   isActive: boolean
 }
 
@@ -1063,7 +1068,7 @@ export type AgentRoutesFileResult = Partial<Omit<RoutesImportResult, 'saved'>> &
 
 declare module 'orca' {
   interface PluginRequests {
-    'board.getState': { input: { scope?: BoardScopeMode } | undefined; output: BoardTopologySnapshot }
+    'board.getState': { input: BoardQuery | undefined; output: BoardTopologySnapshot }
     'board.openWindow': { output: BoardWindowState }
     'board.tuckWindow': { output: BoardWindowState }
     'board.closeWindow': { output: BoardWindowState }

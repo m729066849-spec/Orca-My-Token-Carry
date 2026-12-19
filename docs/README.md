@@ -1,4 +1,10 @@
-# omtc v0.9.0
+# omtc v0.9.1
+## v0.9.1 全局看板千级会话虚拟化与右边缘自动呼出加固
+
+- **千级会话视口虚拟化与单层 Canvas 连线**：移除巨型 `.board-world` 与海量 `<svg><path>` 连线层，改为视口级 `<canvas class="board-edges">` 绘制，并在任意缩放档位将实际挂载卡片 DOM 节点严格控制在 `<= 70`；按工作树分页展示最近空闲会话（支持 `+N 更多空闲` 局部展开）并保留全部阻塞/静默会话；`Fit` 自适应缩放增加 `0.42` 下限保护，SSE 更新保留当前视口缩放与偏移。
+- **冷启动预布防与低 CPU 边缘呼出**：插件就绪后自动在后台预布防 `OmtcBoardEdgeHandle`（`8×96 DIP` 圆角拉手，支持按 DPI 缩放的右边缘区域与 `130ms` 驻留防误触，且仅在鼠标按键抬起时响应），并将轮询迁入 C# `ReadBoard` 阻塞循环以消除空转高 CPU；设置页新增 `boardEdgeAutoOpen` 开关。
+- **顶栏关闭复用不断联**：看板展开态点击顶栏 `×` 或触发 `WM_CLOSE` 时，开启 `boardEdgeAutoOpen` 会平滑退回 `tucked` 隐藏待命态并保持控制器进程存活，再次靠近 Orca 右边缘即可重新滑出展开。
+
 ## v0.9.0 独立全局看板与 1/2 Orca 灵性右抽屉
 
 - **独立全局看板与 1/2 Orca 跟随右抽屉**：在主面板总览头部新增「进入全局看板」入口，拉起独立 `OmtcBoardWindow`（严格跟随 `Orca.exe` 主窗口 `DWMWA_EXTENDED_FRAME_BOUNDS` 的右侧 `1/2` 宽度与全高，保持 `WS_EX_TOOLWINDOW`、Win11 硬件圆角、`#222222` 纯中性顶栏及跨进程 `Chrome_RenderWidgetHostHWND` 焦点接力）。
@@ -103,7 +109,7 @@ omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` �
    - 导出抽屉预取 `omcz-routes.v1`（自动剥离模型路由组前缀），支持同步保存或一键复制；导入支持文件选择/文本粘贴与三层智能匹配并标红空选未匹配项；一键生成脱敏会话摘要 `~/.orca/omcz-session-digest.json` 与提示词并监听 `~/.orca/omcz-agent-routes.json`。
 5. **自动与手动压缩（三端独立规则）**：
    - 分别为 Antigravity、Codex、Claude 保存规则：默认为 **160k / 35轮、200k / 50轮、240k / 50轮**（轮次触发需当前上下文 ≥50k，默认冷却 180 秒 / 8 轮）。
-   - 总闸暂停全部自动动作与提醒，保留三端规则。Manifest 版本为 `0.8.1`，沿用原有 `contributes` 与 9 项权限以支持免重授权热更新。
+   - 总闸暂停全部自动动作与提醒，保留三端规则。Manifest 版本为 `0.9.1`，沿用原有 `contributes` 与 9 项权限以支持免重授权热更新。
 
 ## 隔离夹具与开发校验
 

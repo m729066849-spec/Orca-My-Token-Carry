@@ -32,13 +32,8 @@ button { color: var(--text); font: inherit; cursor: pointer; }
 .board-zoom output { min-width: 44px; text-align: center; color: var(--muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .board-canvas { position: relative; width: 100%; min-height: 0; overflow: hidden; cursor: grab; background-color: var(--canvas); background-image: radial-gradient(#373737 0.65px, transparent 0.65px); background-size: 22px 22px; touch-action: none; }
 .board-canvas.is-panning { cursor: grabbing; }
-.board-world { position: absolute; left: 0; top: 0; width: 1px; height: 1px; transform-origin: 0 0; will-change: transform; }
-.board-links, .board-nodes { position: absolute; left: 0; top: 0; overflow: visible; }
-.board-link { fill: none; stroke: #343434; stroke-width: 1.5; }
-.board-pulse { fill: none; stroke-width: 2; stroke-dasharray: 5 7; opacity: 0; }
-.board-pulse.is-running { stroke: #34d399; opacity: 0.9; animation: link-flow 2.5s linear infinite; }
-.board-pulse.is-waiting { stroke: #f59e0b; opacity: 0.75; animation: link-flow 5s linear infinite; }
-@keyframes link-flow { to { stroke-dashoffset: -48; } }
+.board-edges, .board-nodes { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.board-nodes > * { left: 0; top: 0; transform-origin: 0 0; pointer-events: auto; }
 .board-node { position: absolute; width: 296px; min-height: 82px; padding: 11px 12px; overflow: hidden; border: 1px solid var(--line); border-radius: 5px; background: var(--node); box-shadow: 0 8px 24px #0005; }
 .board-node-root { width: 252px; min-height: 82px; background: var(--root-node); }
 .board-node-worktree { width: 220px; min-height: 62px; padding: 9px 11px; cursor: pointer; }
@@ -70,7 +65,6 @@ button { color: var(--text); font: inherit; cursor: pointer; }
 .ctx { background: #a3a3a3; }
 .is-alert .ctx-waterline, .is-alert .ctx { background: #ef4444; }
 .average { background: #ffffff; }
-.board-links { pointer-events: none; }
 .board-node { display: flex; flex-direction: column; justify-content: center; text-align: left; min-height: 0; }
 .board-node:hover, button:focus-visible { border-color: var(--weak); }
 .node-title, .model { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

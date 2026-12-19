@@ -27,8 +27,8 @@ import {
   floatingPrefs, initialFloatingState, resetFloatingPrefs, within,
   type BoardWindowController, type FloatingLayoutResetMode, type FloatingWindowController, type FloatingWindowSnapshot
 } from './floating-window'
-import type { BoardWindowState } from './protocol'
-import { buildBoardTopology, type BoardTopologyInput } from './board-topology'
+import type { BoardQuery, BoardWindowState } from './protocol'
+import { boardOnline, buildBoardTopology, type BoardTopologyInput } from './board-topology'
 import {
   createKernelBridge, normalizeCatalog, runOrcaJson,
   type BotChatInfo, type InjectionScopeIndex, type KernelBridge, type KernelDeps, type TerminalIdentity
@@ -558,22 +558,48 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
           runOrcaJson(cli, ['worktree', 'ps', '--limit', '300', '--json'], 8_000, signal).catch(() => undefined),
           runOrcaJson(cli, ['orchestration', 'worker-list', '--limit', '200', '--json'], 8_000, signal).catch(() => undefined)
         ])
+        if (JSON.stringify([worktreePs, workerList]) !== JSON.stringify([boardCache.worktreePs, boardCache.workerList])) boardSnapshots.clear()
         boardCache = { at: now(), worktreePs, workerList }
       } finally { boardCacheFlight = undefined }
     })()
     return boardCacheFlight
   }
-  function boardSnapshot(scope: BoardTopologyInput['scope'] = 'active'): ReturnType<typeof buildBoardTopology> & { tpsGaugeMax: number; refetchHotMultiplier: number } {
-    const snapshot = buildBoardTopology({
-      ledger: ledger.filter(row => row.liveState !== 'offline' && !row.botChatClosed)
-        .map(row => ({ ...row, ...toSessionRow(row) })),
+  let boardQuery: BoardQuery = { scope: 'active' }
+  let lastBoardSignature = ''
+  let boardRows: BoardTopologyInput['ledger'] | undefined
+  let boardRowsAt = 0
+  type BoardSnapshot = ReturnType<typeof buildBoardTopology>
+  const boardSnapshots = new Map<string, { snapshot: BoardSnapshot; signature: string }>()
+  let boardTrees = new Map<string, BoardSnapshot['worktrees'][number]>()
+  function boardSnapshot() {
+    const key = JSON.stringify(boardQuery)
+    const cached = boardSnapshots.get(key)
+    if (cached) return cached
+    if (!boardRows) {
+      boardRowsAt = now()
+      boardRows = ledger.filter(row => row.liveState !== 'offline' && !row.botChatClosed)
+        .map(row => ({ ...toSessionRow(row), workspaceId: row.workspaceId, workspacePath: row.workspacePath }))
+    }
+    const snapshot = buildBoardTopology({ ...boardQuery, ledger: boardRows,
       workspaces, settings: { ...globalSettings, maxContextTokens: config.maxContextTokens, maxTurnsInterval: config.maxTurnsInterval },
-      windowState: boardWindowState, worktreePs: boardCache.worktreePs, workerList: boardCache.workerList, scope, generatedAt: now()
+      worktreePs: boardCache.worktreePs, workerList: boardCache.workerList, generatedAt: boardRowsAt
     })
-    return { ...snapshot, tpsGaugeMax: globalSettings.tpsGaugeMax, refetchHotMultiplier: globalSettings.refetchHotMultiplier }
+    snapshot.tpsGaugeMax = globalSettings.tpsGaugeMax
+    snapshot.refetchHotMultiplier = globalSettings.refetchHotMultiplier
+    // Elapsed times advance locally. Only a changed deadline needs a refresh.
+    const signature = JSON.stringify({ ...snapshot, generatedAt: undefined, windowState: undefined,
+      sessions: snapshot.sessions.map(({ idleMs, updatedAt, ...row }) => ({ ...row,
+        deadline: row.boardStatus === 'waiting_idle' ? Math.round((snapshot.generatedAt + row.idleRequiredMs - idleMs) / 1000) : undefined })) })
+    if (boardSnapshots.size >= 4) boardSnapshots.clear()
+    const result = { snapshot, signature }
+    boardSnapshots.set(key, result)
+    return result
   }
   function publishBoard(): void {
     if (signal.aborted || boardWindowState.drawerState !== 'expanded') return
+    const { signature } = boardSnapshot()
+    if (lastBoardSignature === signature) return
+    lastBoardSignature = signature
     bridge.events.emit('board.changed', { revision: ++boardRevision, windowState: boardWindowState })
   }
   async function persistBoardState(): Promise<void> {
@@ -604,6 +630,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (pinChanged) void persistBoardState()
     publishBoard()
   })
+  async function configureBoardEdge() {
+    if (signal.aborted || !boardWindow.arm || process.platform !== 'win32' || deps.panelBridge || deps.floating) return
+    if (!globalSettings.boardEdgeAutoOpen) {
+      await boardWindow.close()
+      return
+    }
+    await ensureFloatingStarted()
+    if (globalSettings.boardEdgeAutoOpen) await boardWindow.arm(boardWindowState.pinned)
+  }
   let botSyncStatus: BotSyncStatus = { syncedBots: 0, totalBots: 0, watching: false, lastError: null }
   let committedBotText: string | null | undefined
   function publishBotSync(next: BotSyncStatus) {
@@ -881,13 +916,18 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       botChats
     )
     byKey = new Map(ledger.map(row => [row.key, row]))
+    boardRows = undefined
+    boardSnapshots.clear()
     bindTerminals()
     trackActivity()
     summary = summarize(ledger)
     updateStatus()
     bridge.events.emit('dispatch.changed', { revision: ++revision })
     bridge.events.emit('guard.changed', { revision: ++guardRevision })
-    if (boardWindowState.drawerState === 'expanded') void refreshBoardCache().then(publishBoard).catch(() => {})
+    if (boardWindowState.drawerState === 'expanded') {
+      publishBoard()
+      void refreshBoardCache().then(publishBoard).catch(() => {})
+    }
     emitStateBroadcast()
     if (!scanning) reconcileIdleGates()
   }
@@ -988,6 +1028,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     await orca.storage.set(STORAGE_GLOBAL_SETTINGS, next as unknown as JsonValue)
     globalSettings = next
     globalSettingsRevision++
+    if (previous.boardEdgeAutoOpen !== next.boardEdgeAutoOpen) await configureBoardEdge().catch(error => logError('看板边缘开关', error))
 
     if (previous.guardShowWaiting !== next.guardShowWaiting) {
       config = { ...config, guardShowWaiting: next.guardShowWaiting }
@@ -2406,6 +2447,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     applyConfig({ ...config, autoCompactEnabled: false })
     logError('自动压缩配置初始化', error)
   }).then(() => refreshHost(true))
+  void ready.then(configureBoardEdge).catch(error => logError('看板边缘启动', error))
   scheduleScan(2000)
   void localCatalogReady.then(() => {
     if (!signal.aborted) void syncKernelModels()
@@ -2648,8 +2690,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   bridge.rpc.register('board.getState', async input => {
     await ready
-    void refreshBoardCache().catch(() => {})
-    return boardSnapshot(input?.scope === 'all' ? 'all' : 'active')
+    boardQuery = input?.scope === 'all' ? { scope: 'all', idleLimit: input.idleLimit, expandedLimits: input.expandedLimits } : { scope: 'active' }
+    const { snapshot, signature } = boardSnapshot()
+    lastBoardSignature = signature
+    boardTrees = new Map(snapshot.worktrees.map(tree => [tree.id, tree]))
+    void refreshBoardCache().then(publishBoard).catch(() => {})
+    return { ...snapshot, windowState: boardWindowState }
   })
   bridge.rpc.register('board.openWindow', async () => {
     await ensureFloatingStarted()
@@ -2664,7 +2710,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return boardWindowState
   })
   bridge.rpc.register('board.closeWindow', async () => {
-    boardWindowState = await boardWindow.close()
+    boardWindowState = globalSettings.boardEdgeAutoOpen ? await boardWindow.tuck() : await boardWindow.close()
     await persistBoardState()
     return boardWindowState
   })
@@ -2677,12 +2723,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   bridge.rpc.register('board.openNode', async (input, { signal: requestSignal }) => {
     if (!input || input.kind !== 'session' && input.kind !== 'worktree') throw Object.assign(new Error('看板目标无效'), { code: 'invalid_params' })
     await ready
-    const snapshot = boardSnapshot('all')
+    const row = input.kind === 'session' ? byKey.get(input.key) : undefined
     let opened: OpenSessionResult = { ok: false, reason: 'not_found', hint: '看板目标已更新，请刷新后重试' }
-    if (input.kind === 'session' && snapshot.sessions.some(session => session.key === input.key)) {
+    if (input.kind === 'session' && row && boardOnline(toSessionRow(row), now())) {
       opened = await openSession({ key: input.key }, requestSignal)
     } else if (input.kind === 'worktree') {
-      const node = snapshot.worktrees.find(tree => tree.id === input.id)
+      const node = boardTrees.get(input.id)
       const workspace = node && workspaceLookup(workspaces)([node.worktreeId], node.workspacePath)
       if (workspace && orca.host.has('workspace.open')) {
         const result = await orca.host.call('workspace.open', { workspaceId: workspace.id }, { signal: requestSignal })

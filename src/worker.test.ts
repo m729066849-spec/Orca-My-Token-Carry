@@ -512,7 +512,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.9.0')
+  assert.equal(manifest.version, '0.9.1')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -4998,6 +4998,7 @@ test('v0.6.1 normalizeGlobalSettings clamps bounds and monotonic TPS gaps; setti
     minTurnsContextFloorK: 10,
     bootDormantSkipHours: 48,
     guardShowWaiting: true,
+    boardEdgeAutoOpen: true,
     agyAutoRetryOnZeroSecFail: false,
     memoryAutoT0Enabled: true,
     memoryAutoT1Enabled: true,
@@ -8782,7 +8783,8 @@ test('v0.8.1 prevents #tab-routing expanded header wrapping, replaces truncated 
 test('board topology: active folds only online idle and keeps mixed roots and telemetry thresholds', () => {
   const base = assembleLedger([history('sample')], workspaces, [measured('sample')], [], [], configDefaults)[0]
   const row = { ...base, running: true, isActivelyRunning: false, liveKind: 'chat' as const, liveState: 'done' as const,
-    currentContext: 170000, peakContext: 190000, effectiveRule: null, lastHopTps: null, compactStatus: 'waterline_ok' as const }
+    currentContext: 170000, peakContext: 190000, effectiveRule: null, lastHopTps: null,
+    compactCapability: 'auto_supported' as const, compactStatus: 'waterline_ok' as const }
   const ledger = [
     { ...row, key: 'idle', botName: 'review-bot' },
     { ...row, key: 'wait', botName: 'review-bot', compactStatus: 'waiting_idle' as const },
@@ -8790,7 +8792,7 @@ test('board topology: active folds only online idle and keeps mixed roots and te
     { ...row, key: 'closed', botChatClosed: true },
     ...[39, 40, 90, 150, 300].map((effectiveTps, i) => ({ ...row, key: 'repo-' + i, effectiveTps, liveState: 'working' as const, updatedAt: 10 - i }))
   ]
-  const input = { ledger, settings: { ...DEFAULT_GLOBAL_SETTINGS, maxContextTokens: 200000 } }
+  const input = { ledger, generatedAt: 5000, settings: { ...DEFAULT_GLOBAL_SETTINGS, maxContextTokens: 200000 } }
   const active = buildBoardTopology(input)
   assert.deepEqual(active.roots.map(root => root.kind).sort(), ['bot', 'repo'])
   assert.deepEqual(active.counts, { running: 5, waiting: 1, idle: 0, foldedIdle: 1, totalActiveTps: 619 })
@@ -8849,6 +8851,8 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
     const tucked = await worker.request('board.tuckWindow')
     assert.equal(tucked.drawerState, 'tucked')
     assert.deepEqual(host.data().storage.boardWindow, tucked)
+    assert.equal((await worker.request('board.closeWindow')).drawerState, 'tucked')
+    await worker.request('settings.patch', { patch: { boardEdgeAutoOpen: false } })
     assert.equal((await worker.request('board.closeWindow')).drawerState, 'closed')
   } finally { await worker.deactivate() }
 })
@@ -8880,4 +8884,69 @@ test('v0.8.1 board markup, neutral palette, LOD threshold, viewport retention, p
   for (const token of ['OmtcBoardWindow', 'OmtcBoardEdgeHandle', 'WM_SETFOCUS', 'WM_ACTIVATE', 'WM_PARENTNOTIFY', 'WM_MOUSEACTIVATE', 'Chrome_RenderWidgetHostHWND', 'boardMode']) {
     assert.ok(CONTROLLER_SCRIPT.includes(token), `Missing board contract token: ${token}`)
   }
+})
+
+test('board pages recent idle per worktree while retaining blocked and waiting sessions', () => {
+  const base = assembleLedger([history('sample')], workspaces, [measured('sample')], [], [], configDefaults)[0]
+  const generatedAt = 100_000_000
+  const row = { ...base, botName: 'bot', liveKind: 'chat' as const, liveState: 'done' as const, isActivelyRunning: false,
+    compactCapability: 'auto_supported' as const, compactStatus: 'waterline_ok' as const }
+  const recent = Array.from({ length: 20 }, (_, i) => ({ ...row, workspaceId: String(i % 2), key: String(i), updatedAt: generatedAt - 20 + i }))
+  const old = { ...row, updatedAt: generatedAt - 86_400_001 }
+  const ledger = [...recent, { ...old, key: 'old' }, { ...old, key: 'wait', compactStatus: 'waiting_idle' as const }, { ...old, key: 'block', liveState: 'blocked' as const }]
+  const input = { ledger, generatedAt, scope: 'all' as const }
+  const page = buildBoardTopology(input)
+  assert.equal(page.counts.idle, 12)
+  assert.equal(page.counts.foldedIdle, 8)
+  assert.equal(page.counts.waiting, 1)
+  assert.equal(page.counts.running, 1)
+  assert.deepEqual(page.sessions.slice(2).map(row => row.key), recent.slice(8).reverse().map(row => row.key))
+  const branch = page.worktrees.find(tree => tree.worktreeId === '1')!
+  assert.equal(branch.hiddenIdleCount, 4)
+  const expanded = buildBoardTopology({ ...input, expandedLimits: { [branch.id]: 9 } })
+  assert.equal(expanded.counts.idle, 15)
+  assert.equal(expanded.counts.foldedIdle, 5)
+})
+
+test('board viewport caps mounted cards and aggregates idle overflow at every zoom', () => {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const html = readFileSync('src/board.html', 'utf8')
+  assert.match(html, /<canvas class="board-edges"/)
+  nodeAssert.doesNotMatch(html, /board-links|board-world/)
+  const math = source.slice(source.indexOf('function buildLayout'), source.indexOf('const motion'))
+  const mount = source.slice(source.indexOf('function mount('), source.indexOf('let inFlight'))
+  const mounted = new Set<object>()
+  const api = runInNewContext(math + mount + '\n;({buildLayout, visibleCards, mount})', {
+    cards: new Map(), pool: [], clocks: new Map(), panX: 0, panY: 0, scale: 1,
+    createCard: (item: any) => ({ kind: item.kind, el: { style: {}, remove() { mounted.delete(this) } } }),
+    nodes: { appendChild(el: object) { mounted.add(el); assert.ok(mounted.size <= 70) } }, updateCard() {}, tickElapsed() {}
+  })
+  const data = { roots: [{ id: 'r' }], worktrees: [{ id: 'w', rootId: 'r' }], counts: { idle: 4999, foldedIdle: 0 },
+    sessions: Array.from({ length: 5000 }, (_, i) => ({ key: String(i), boardStatus: i ? 'idle' : 'running', worktreeNodeId: 'w' })) }
+  for (const zoom of [0.01, 0.42, 0.77, 0.78, 1, 1.65]) {
+    const { output } = api.buildLayout(data, zoom < 0.78)
+    for (const top of [0, 500, 20000, 1000000]) {
+      const visible = api.visibleCards(output, { left: 0, right: 1920 / zoom, top, bottom: top + 1600 / zoom }, 'session:75')
+      api.mount(visible)
+      assert.equal(mounted.size, visible.length)
+      if (!top && zoom <= 0.42) {
+        assert.ok(visible.some((node: any) => node.kind === 'summary'))
+        assert.ok(visible.some((node: any) => node.key === 'session:0'))
+        assert.ok(visible.some((node: any) => node.key === 'session:75'))
+      }
+    }
+  }
+})
+
+test('board edge stays armed on title close and accepts DPI-scaled hover only with buttons up', () => {
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.boardEdgeAutoOpen, true)
+  assert.match(readFileSync('src/panel-ui.js', 'utf8'), /data-settings-field="boardEdgeAutoOpen"/)
+  for (const token of ['clicked == 4) CloseFromChrome()', 'case WM_CLOSE: CloseFromChrome()', 'boardMode ? "tuck" : "close"',
+    'boardMode && !topmost', 'ResidenceMs = 130', 'WidthDip = 8', 'HeightDip = 96', 'MA_NOACTIVATE', 'GetAsyncKeyState(1)', 'GetAsyncKeyState(2)',
+    'rect.Right - OmtcWindow.Scale(18, dpi)', 'rect.Right + OmtcWindow.Scale(14, dpi)', '* 0.11', 'nextOrcaCheck = now + 1000']) {
+    assert.ok(CONTROLLER_SCRIPT.includes(token), token)
+  }
+  const arm = CONTROLLER_SCRIPT.split("'arm-board' {")[1].split("'toggle' {")[0]
+  assert.match(arm, /Update-BoardEdgeHandle/)
+  nodeAssert.doesNotMatch(arm, /StartEdge|Launch-Window/)
 })

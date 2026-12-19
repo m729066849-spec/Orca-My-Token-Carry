@@ -267,6 +267,7 @@ const DEFAULT_GLOBAL_SETTINGS = {
   minTurnsContextFloorK: 50,
   bootDormantSkipHours: 2,
   guardShowWaiting: false,
+  boardEdgeAutoOpen: true,
   agyAutoRetryOnZeroSecFail: true,
   memoryAutoT0Enabled: true,
   memoryAutoT1Enabled: true,
@@ -361,6 +362,7 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
     bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
     guardShowWaiting: pickBool('guardShowWaiting'),
+    boardEdgeAutoOpen: pickBool('boardEdgeAutoOpen'),
     agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail'),
     memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
     memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
@@ -3687,6 +3689,16 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
           </span>
           <label class="toggle sm">
             <input type="checkbox" data-settings-field="lowPowerRender" ${cfg.lowPowerRender ? 'checked' : ''} aria-label="低功耗渲染" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+        <div class="switch-row settings-switch-row">
+          <span class="settings-switch-text">
+            <strong>右边缘呼出全局看板</strong>
+            <small class="muted-text">鼠标停留在 Orca 右边缘或点击拉手时展开看板</small>
+          </span>
+          <label class="toggle sm">
+            <input type="checkbox" data-settings-field="boardEdgeAutoOpen" ${cfg.boardEdgeAutoOpen ? 'checked' : ''} aria-label="右边缘呼出全局看板" />
             <span class="toggle-track"></span>
           </label>
         </div>

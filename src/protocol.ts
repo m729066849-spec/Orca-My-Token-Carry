@@ -306,6 +306,7 @@ export type GlobalSettings = {
   bootDormantSkipHours: number
   guardShowWaiting: boolean
   boardEdgeAutoOpen: boolean
+  boardShortcut: string
   agyAutoRetryOnZeroSecFail: boolean
   memoryAutoT0Enabled: boolean
   memoryAutoT1Enabled: boolean
@@ -359,6 +360,7 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   bootDormantSkipHours: 2,
   guardShowWaiting: false,
   boardEdgeAutoOpen: true,
+  boardShortcut: 'Alt+B',
   agyAutoRetryOnZeroSecFail: true,
   memoryAutoT0Enabled: true,
   memoryAutoT1Enabled: true,
@@ -373,6 +375,31 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
 function clampGlobalInt(value: unknown, fallback: number, min: number, max: number): number {
   const num = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : Math.round(fallback)
   return Math.min(max, Math.max(min, num))
+}
+
+export function normalizeBoardShortcut(value: unknown, fallback = 'Alt+B'): string {
+  if (typeof value !== 'string') return fallback
+  const raw = value.trim()
+  if (!raw) return value === '' ? '' : fallback
+  const parts = raw.split('+').map(part => part.trim())
+  if (parts.length < 2 || parts.some(part => !part)) return fallback
+  const modifiers = new Set<string>()
+  let key = ''
+  for (const part of parts) {
+    const normalized = part.toLowerCase()
+    if (normalized === 'ctrl' || normalized === 'alt' || normalized === 'shift') {
+      if (modifiers.has(normalized)) return fallback
+      modifiers.add(normalized)
+      continue
+    }
+    if (key || part !== parts.at(-1)) return fallback
+    const upper = part.toUpperCase()
+    if (/^[A-Z0-9]$/.test(upper) || /^F(?:[1-9]|1[0-2])$/.test(upper)) key = upper
+    else if (/^[\x60\-=\[\]\\;',./]$/.test(part)) key = part
+    else return fallback
+  }
+  if (!key || !modifiers.size) return fallback
+  return [...['ctrl', 'alt', 'shift'].filter(modifier => modifiers.has(modifier)).map(modifier => modifier.charAt(0).toUpperCase() + modifier.slice(1)), key].join('+')
 }
 
 export function normalizeGlobalSettings(
@@ -416,6 +443,7 @@ export function normalizeGlobalSettings(
     bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
     guardShowWaiting: pickBool('guardShowWaiting'),
     boardEdgeAutoOpen: pickBool('boardEdgeAutoOpen'),
+    boardShortcut: normalizeBoardShortcut(source.boardShortcut, typeof fb.boardShortcut === 'string' ? fb.boardShortcut : 'Alt+B'),
     agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail'),
     memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
     memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
@@ -938,37 +966,51 @@ export type BoardWindowState = {
   drawerState: 'expanded' | 'tucked' | 'closed'
   pinned: boolean
   handleArmed: boolean
+  width?: number
   bounds?: { x: number; y: number; width: number; height: number } | null
 }
 
-export type BoardRootNode = {
-  id: string
-  kind: 'bot' | 'repo'
-  label: string
-  subtitle: string
-  botName: string | null
-  repoName: string | null
+export type BoardCounts = {
   runningCount: number
   waitingCount: number
   idleCount: number
+  foldedIdleCount: number
   totalActiveTps: number
+}
+
+export type BoardHubNode = BoardCounts & {
+  id: 'hub:orca'
+  title: 'Orca 运行中枢'
+  botCount: number
+  standaloneWorktreeCount: number
+  managedWorktreeCount: number
+  loadRatio: number
+}
+
+export type BoardBotNode = BoardCounts & {
+  id: string
+  botName: string
+  managedWorktreeCount: number
+  homeWorktreeId: string | null
+  botFolder: string | null
   hasRedlineAlert: boolean
 }
 
-export type BoardWorktreeNode = {
+export type BoardWorktreeNode = BoardCounts & {
   id: string
   rootId: string
+  parentBotId: string | null
+  isStandalone: boolean
+  botName: string | null
   parentWorktreeId: string | null
   worktreeId: string | null
   workspacePath: string | null
   repoName: string
   branchLabel: string
   isMainWorktree: boolean
-  runningCount: number
-  waitingCount: number
-  idleCount: number
   hiddenIdleCount: number
   isActive: boolean
+  hasRedlineAlert: boolean
 }
 
 export type BoardSessionNode = {
@@ -987,7 +1029,7 @@ export type BoardSessionNode = {
   botName: string | null
   liveKind: SessionRow['liveKind']
   boardStatus: 'running' | 'waiting_idle' | 'idle'
-  gearLabel: 'D · RUN' | 'B · BLOCK' | 'W · 静默' | 'P · IDLE'
+  gearLabel: 'D · RUN' | 'B · BLOCK' | 'N · WAIT' | 'P · IDLE'
   liveState: SessionRow['liveState']
   activeHopStartedAt: number | null
   idleMs: number
@@ -1024,13 +1066,16 @@ export type BoardTopologySnapshot = {
   refetchHotMultiplier?: number
   generatedAt: number
   windowState: BoardWindowState
-  roots: BoardRootNode[]
-  worktrees: BoardWorktreeNode[]
+  orcaHub: BoardHubNode
+  bots: BoardBotNode[]
+  standaloneWorktrees: BoardWorktreeNode[]
+  managedWorktrees: BoardWorktreeNode[]
   sessions: BoardSessionNode[]
   counts: { running: number; waiting: number; idle: number; foldedIdle: number; totalActiveTps: number }
 }
 
 export type BoardOpenNodeRequest =
+  | { kind: 'bot'; id: string }
   | { kind: 'session'; key: string }
   | { kind: 'worktree'; id: string }
 export type BoardOpenNodeResult = OpenSessionResult & { windowState: BoardWindowState }

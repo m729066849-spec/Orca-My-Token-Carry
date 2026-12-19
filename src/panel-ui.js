@@ -267,7 +267,7 @@ const DEFAULT_GLOBAL_SETTINGS = {
   minTurnsContextFloorK: 50,
   bootDormantSkipHours: 2,
   guardShowWaiting: false,
-  boardEdgeAutoOpen: true,
+  boardShortcut: 'Alt+B',
   agyAutoRetryOnZeroSecFail: true,
   memoryAutoT0Enabled: true,
   memoryAutoT1Enabled: true,
@@ -362,7 +362,7 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
     bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
     guardShowWaiting: pickBool('guardShowWaiting'),
-    boardEdgeAutoOpen: pickBool('boardEdgeAutoOpen'),
+    boardShortcut: typeof source.boardShortcut === 'string' ? source.boardShortcut : fb.boardShortcut ?? 'Alt+B',
     agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail'),
     memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
     memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
@@ -3691,15 +3691,12 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
             <span class="toggle-track"></span>
           </label>
         </div>
-        <div class="switch-row settings-switch-row">
-          <span class="settings-switch-text">
-            <strong>右边缘呼出全局看板</strong>
-            <small class="muted-text">鼠标停留在 Orca 右边缘或点击拉手时展开看板</small>
-          </span>
-          <label class="toggle sm">
-            <input type="checkbox" data-settings-field="boardEdgeAutoOpen" ${cfg.boardEdgeAutoOpen ? 'checked' : ''} aria-label="右边缘呼出全局看板" />
-            <span class="toggle-track"></span>
-          </label>
+        <div class="settings-row board-shortcut">
+          <strong class="settings-row-label">全局看板快捷键</strong>
+          <kbd data-board-shortcut-value>${esc(cfg.boardShortcut || '已禁用')}</kbd>
+          <button type="button" class="chip-btn" data-board-shortcut="record" aria-pressed="false" title="Esc 取消录制">录制</button>
+          <button type="button" class="chip-btn" data-board-shortcut="reset">重置</button>
+          <button type="button" class="chip-btn" data-board-shortcut="clear">清空</button>
         </div>
       </div>
     </div>
@@ -5076,6 +5073,8 @@ function syncSettingsDomInPlace(forceAll = false) {
   const activePreset = getActiveTpsPresetKey(cfg)
   const activeEl = typeof document !== 'undefined' ? document.activeElement : null
 
+  const badge = view.querySelector?.('[data-board-shortcut-value]')
+  if (badge) badge.textContent = cfg.boardShortcut || '已禁用'
   const statusEl = view.querySelector?.('[data-settings-save-status]')
   if (statusEl) {
     const dirtyCount = Object.keys(state.settingsDirtyFields || {}).length
@@ -5536,8 +5535,43 @@ function setSettingsOpen(open, options = {}) {
 function bindSettingsView(view) {
   if (!view || typeof view.addEventListener !== 'function' || view.dataset?.settingsBound === '1') return
   if (view.dataset) view.dataset.settingsBound = '1'
+  let recorder
+  const stopRecording = () => {
+    if (!recorder) return
+    recorder.textContent = '录制'
+    recorder.setAttribute('aria-pressed', 'false')
+    recorder = null
+  }
+  const punctuation = { Backquote: '\x60', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
+    Backslash: '\\', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/' }
+  view.addEventListener('keydown', event => {
+    if (!recorder) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.key === 'Escape') return stopRecording()
+    if (event.repeat || event.metaKey || event.isComposing) return
+    const modifiers = [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift'].filter(Boolean)
+    const key = punctuation[event.code] || event.code?.replace(/^(Key|Digit)/, '') || event.key.toUpperCase()
+    if (!modifiers.length || (!punctuation[event.code] && !/^(?:[A-Z0-9]|F(?:[1-9]|1[0-2]))$/.test(key))) return
+    stopRecording()
+    queueGlobalSettingsPatch({ boardShortcut: [...modifiers, key].join('+') }, true)
+  }, true)
+  view.addEventListener('focusout', event => { if (event.target === recorder) stopRecording() })
 
   view.addEventListener('click', (e) => {
+    const action = e.target.closest?.('[data-board-shortcut]')
+    if (action) {
+      const recording = recorder === action
+      stopRecording()
+      if (action.dataset.boardShortcut === 'record') {
+        if (recording) return
+        recorder = action
+        recorder.focus()
+        recorder.textContent = '按键...'
+        recorder.setAttribute('aria-pressed', 'true')
+      } else queueGlobalSettingsPatch({ boardShortcut: action.dataset.boardShortcut === 'clear' ? '' : 'Alt+B' }, true)
+      return
+    }
     if (e.target.closest?.('[data-settings-back]')) {
       setSettingsOpen(false)
       return

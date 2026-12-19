@@ -16,7 +16,6 @@
   --muted-foreground: #acacac;
   --accent: #373737;
   --accent-foreground: #f0f0f0;
-  --destructive: #e2725b;
   --border: rgba(255, 255, 255, 0.08);
   --menu-border-default: rgba(255, 255, 255, 0.10);
   --input: rgba(255, 255, 255, 0.15);
@@ -41,6 +40,10 @@
   --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "SF Mono", SFMono-Regular, "Cascadia Mono", "Cascadia Code", Menlo, Consolas, ui-monospace, "Microsoft YaHei", monospace;
 
+}
+
+body {
+  --destructive: #e2725b;
   /* Instrument and status colors */
   --omtc-tone-run: #78c2b4;
   --omtc-tone-run-bg: rgba(120, 194, 180, 0.16);
@@ -3599,6 +3602,9 @@ html, body {
   gap: 6px;
 }
 
+.board-shortcut { flex-wrap: wrap; gap: 6px; }
+.board-shortcut kbd { padding: 3px 6px; border: 1px solid var(--border); border-radius: 4px; background: #101010; color: var(--omtc-tone-warn); font: 11px var(--font-mono); }
+.board-shortcut button[aria-pressed="true"] { color: var(--omtc-tone-run); border-color: var(--omtc-tone-run-bd); }
 .settings-switch-row {
   display: flex;
   align-items: center;

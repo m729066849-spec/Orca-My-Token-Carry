@@ -25,7 +25,7 @@ const DEFAULT_GLOBAL_SETTINGS = {
   minTurnsContextFloorK: 50,
   bootDormantSkipHours: 2,
   guardShowWaiting: false,
-  boardEdgeAutoOpen: true,
+  boardShortcut: 'Alt+B',
   agyAutoRetryOnZeroSecFail: true,
   memoryAutoT0Enabled: true,
   memoryAutoT1Enabled: true,
@@ -72,7 +72,7 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
     bootDormantSkipHours: clampGlobalInt(source.bootDormantSkipHours, baseInt('bootDormantSkipHours'), 1, 48),
     guardShowWaiting: pickBool('guardShowWaiting'),
-    boardEdgeAutoOpen: pickBool('boardEdgeAutoOpen'),
+    boardShortcut: typeof source.boardShortcut === 'string' ? source.boardShortcut : fb.boardShortcut,
     agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail'),
     memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
     memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
@@ -135,7 +135,7 @@ const calls = []
 const clients = new Set()
 let revision = 1
 const boardStarted = Date.now()
-let boardWindow = { visible: false, drawerState: 'closed', pinned: false, handleArmed: false, bounds: null }
+let boardWindow = { width: 650, visible: true, drawerState: 'expanded', pinned: false, handleArmed: false, bounds: null }
 let boardSize = 4
 let idleOnly = false
 let boardRevision = 0
@@ -143,7 +143,8 @@ function boardState(scope, query = {}) {
   const now = Date.now()
   const ledger = Array.from({ length: boardSize }, (_, i) => {
     const index = i % 5
-    const repo = index === 3 || index === 4
+    const group = Math.floor(i / 20)
+    const repo = boardSize > 200 ? group % 3 === 2 : index === 3 || index === 4
     const waiting = !idleOnly && index === 1
     const active = !idleOnly && !waiting && index !== 2
     const id = ['run', 'wait', 'idle', 'repo-run', 'blocked'][index] + (i < 5 ? '' : '-' + i)
@@ -152,19 +153,19 @@ function boardState(scope, query = {}) {
     return {
       key: 'session:' + id, sessionId: id, agent, title: ['运行会话', '静默等待会话', '在线空闲会话', 'UI worktree change', '待确认操作'][index] + (i >= 5 ? ' ' + i : ''),
       workspaceId: boardSize > 200 ? 'stress-' + Math.floor(i / 20) : repo ? (index === 4 ? 'sub' : 'feature') : 'main', parentWorktreeId: boardSize <= 200 && index === 4 ? 'feature' : null,
-      workspace: repo ? 'omtc-global-board' : 'research', botName: repo ? null : 'Research Bot',
+      workspace: repo ? 'omtc-global-board' : 'research', botName: repo ? null : boardSize > 200 ? 'Research Bot ' + Math.floor(group / 3) : 'Research Bot',
       liveKind: repo ? 'terminal' : 'chat', orcaSessionId: repo ? null : 'chat-' + id, terminalId: repo ? 'term-' + id : null,
       model: { codex: 'auto/gpt-6.3-astra', claude: 'claude-opus', antigravity: 'gemini' }[agent],
       running: true, isActivelyRunning: active, liveState: active ? (index === 4 ? 'blocked' : 'working') : 'done',
       compactStatus: waiting ? 'waiting_idle' : 'waterline_ok', needsCompact: waiting || index === 3,
       activeHopStartedAt: active ? boardStarted - 18000 : null, idleRequiredMs: 300000, idleMs: now - boardStarted + 12000, updatedAt: now - i,
       lastHopTps: primary, effectiveTps: index === 0 ? 158.7 : primary, tpsPrecision: index === 1 ? 'estimated' : 'measured', activeHopIndex: active ? 7 : null, tpsHopCount: 6,
-      currentContext: index === 3 ? 176000 : 74200, peakContext: index === 3 ? 190000 : 96000, totalTokens: 300000, turns: 18, refetchMultiplier: index === 3 ? 120 : 1.2
+      currentContext: index === 3 ? 176000 : 74200, peakContext: index === 3 ? 190000 : 96000, totalTokens: 300000, cachedInputTokens: 160000, freshInputTokens: 95000, totalOutputTokens: 45000, hasTokenBreakdown: true, turns: 18, refetchMultiplier: index === 3 ? 120 : 1.2
     }
   })
   return buildBoardTopology({ ledger, scope, idleLimit: query.idleLimit, expandedLimits: query.expandedLimits, windowState: boardWindow, generatedAt: now,
     settings: { ...globalSettings, maxContextTokens: 200000, maxTurnsInterval: 40 },
-    workspaces: boardSize > 200 ? Array.from({ length: Math.ceil(boardSize / 20) }, (_, i) => ({ id: 'stress-' + i, name: 'bench', branch: 'branch/' + i })) : [{ id: 'main', name: 'research', branch: 'main' }, { id: 'feature', name: 'omtc-global-board', branch: 'feature/board' }, { id: 'sub', name: 'omtc-global-board', branch: 'feature/detail' }]
+    workspaces: boardSize > 200 ? Array.from({ length: Math.ceil(boardSize / 20) }, (_, i) => ({ id: 'stress-' + i, name: 'bench', branch: 'branch/' + i })) : [{ id: 'main', name: 'research', branch: 'main', isBotHome: true }, { id: 'feature', name: 'omtc-global-board', branch: 'feature/board' }, { id: 'sub', name: 'omtc-global-board', branch: 'feature/detail' }]
   })
 }
 function changeBoard(drawerState, pinned = boardWindow.pinned) {
@@ -897,12 +898,13 @@ function request(name, input) {
   if (name === 'board.getState') return boardState(input?.scope, input)
   if (name === 'board.openWindow') return changeBoard('expanded')
   if (name === 'board.tuckWindow') return changeBoard('tucked')
-  if (name === 'board.closeWindow') return changeBoard('closed')
+  if (name === 'board.closeWindow') return changeBoard('tucked')
   if (name === 'board.setPinned') return changeBoard(boardWindow.drawerState, Boolean(input?.pinned))
   if (name === 'board.openNode') {
     const all = boardState('all', { idleLimit: boardSize })
     const row = all.sessions.find(item => item.key === input?.key)
-    const tree = input?.kind === 'worktree' && all.worktrees.some(item => item.id === input.id)
+    const tree = input?.kind === 'bot' ? all.bots.some(item => item.id === input.id)
+      : input?.kind === 'worktree' && [...all.standaloneWorktrees, ...all.managedWorktrees].some(item => item.id === input.id)
     if (!tree && !row) return { ok: false, reason: 'not_found', hint: '目标已离线', windowState: boardWindow }
     return { ok: true, mode: tree ? 'opened_workspace' : row.terminalId ? 'focused_terminal' : 'focused_chat', hint: '已激活目标', windowState: changeBoard(boardWindow.pinned ? 'expanded' : 'tucked') }
   }
@@ -1265,8 +1267,8 @@ const server = createServer(async (req, res) => {
   try {
     const parsedUrl = new URL(req.url, 'http://localhost')
     const path = parsedUrl.pathname
-    if ((path === '/board' || path === '/board/') && parsedUrl.searchParams.has('stress')) {
-      boardSize = clampGlobalInt(Number(parsedUrl.searchParams.get('stress')), 1500, 1, 10000)
+    if (path === '/board' || path === '/board/') {
+      boardSize = parsedUrl.searchParams.has('stress') ? clampGlobalInt(Number(parsedUrl.searchParams.get('stress')), 1500, 1, 10000) : 4
       idleOnly = parsedUrl.searchParams.get('idle') === '1'
       boardWindow = { ...boardWindow, visible: true, drawerState: 'expanded', handleArmed: true }
     }

@@ -5,7 +5,7 @@
   "version": "0.9.2",
   "description": "omtc (orca My Token Cary) — 会话内容占用解剖、原生窗口深链、排队压缩与全链路运行时拆单防越界编排",
   "engines": {
-    "orca": ">=1.4.291"
+    "orca": ">=1.4.300"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -14,11 +14,18 @@
     "statusBarItems": [
       {
         "id": "dispatch-guard",
-        "text": "⚡ omtc · 自动压缩开启",
+        "text": "omtc · 自动压缩开启",
         "icon": "gauge",
         "tone": "neutral",
         "tooltip": "查看会话内容占用解剖、编排模型路由与自动 /compact 水位",
         "command": "dispatch.toggleFloating"
+      },
+      {
+        "id": "dispatch-board",
+        "tooltip": "omtc 全局看板",
+        "text": "看板 · 空闲",
+        "alignment": "right",
+        "command": "dispatch.toggleBoard"
       }
     ],
     "commands": [
@@ -29,6 +36,10 @@
       {
         "id": "dispatch.toggleFloating",
         "title": "切换 omtc 独立悬浮窗"
+      },
+      {
+        "id": "dispatch.toggleBoard",
+        "title": "打开或收起 omtc 全局看板"
       }
     ],
     "events": [

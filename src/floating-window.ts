@@ -1347,7 +1347,7 @@ public sealed class OmtcHostWindow : IDisposable {
     if (!boardMode) return;
     OnHost(() => {
       BoardWidth = Math.Max(340, width);
-      BoardHeight = Math.Max(240, height);
+      BoardHeight = vertical && height <= 0 ? 0 : Math.Max(240, height);
       boardVertical = vertical;
       BindOwner();
       OmtcWindow.RECT target = OmtcWindow.BoardBounds(BoardWidth, BoardHeight, boardVertical);
@@ -1890,7 +1890,7 @@ $script:title = ''
 $script:version = ''
 $script:boardMode = $false
 $script:boardWidth = 650
-$script:boardHeight = 420
+$script:boardHeight = 0
 $script:boardDockMode = 'horizontal'
 $script:jumpGraceUntil = [DateTime]::MinValue
 $script:holdingAfterJump = $false
@@ -2019,6 +2019,7 @@ function Launch-Window([string]$url) {
   )
   try {
     $script:hostWindow = [OmtcHostWindow]::new($bounds, $script:version, $script:boardMode)
+    if ($script:boardMode) { $script:hostWindow.SetBoardLayout($script:boardWidth, $script:boardHeight, $script:boardDockMode -eq 'vertical') }
     if ($script:boardMode) { $script:hostWindow.SlideOpen($bounds) }
     $script:edgeJob = [OmtcWindow]::CreateEdgeJob()
     [OmtcWindow]::StartEdge($script:edgeJob, $script:edgePath, ($arguments -join ' '))
@@ -2205,7 +2206,7 @@ try {
           $script:boardUrl = $parameters.url
           $script:prefs.topmost = [bool]$parameters.pinned
           $script:boardWidth = [Math]::Max(340, [int]$parameters.width)
-          $script:boardHeight = [Math]::Max(240, [int]$parameters.height)
+          $script:boardHeight = if ([int]$parameters.height -gt 0) { [Math]::Max(240, [int]$parameters.height) } else { 0 }
           $script:boardDockMode = if ($parameters.dockMode -eq 'vertical') { 'vertical' } else { 'horizontal' }
           if ($script:hostWindow) { $script:hostWindow.SetBoardLayout($script:boardWidth, $script:boardHeight, $script:boardDockMode -eq 'vertical') }
           if ($script:hotkey) { $script:hotkey.Dispose(); $script:hotkey = $null }
@@ -2237,7 +2238,7 @@ try {
         'set-dock-mode' {
           $script:boardDockMode = if ($parameters.mode -eq 'vertical') { 'vertical' } else { 'horizontal' }
           $script:boardWidth = [Math]::Max(340, [int]$parameters.width)
-          $script:boardHeight = [Math]::Max(240, [int]$parameters.height)
+          $script:boardHeight = if ([int]$parameters.height -gt 0) { [Math]::Max(240, [int]$parameters.height) } else { 0 }
           if ($script:hostWindow) { $script:hostWindow.SetBoardLayout($script:boardWidth, $script:boardHeight, $script:boardDockMode -eq 'vertical') }
           Save-Bounds
         }
@@ -2453,6 +2454,7 @@ export function createFloatingWindowController(options: {
   }
 
   function update(next: FloatingWindowSnapshot): FloatingWindowSnapshot {
+    const nextDockMode = next.boardDockMode ?? state.boardDockMode
     const ordered: FloatingWindowSnapshot = {
       ...floatingPrefs(next),
       ...(options.boardMode ? { compactBounds: next.compactBounds } : {}),
@@ -2463,8 +2465,8 @@ export function createFloatingWindowController(options: {
       settingsOpen: next.settingsOpen === true,
       ...(options.boardMode ? {
         boardWidth: next.boardWidth ?? state.boardWidth,
-        boardHeight: next.boardHeight ?? state.boardHeight,
-        boardDockMode: next.boardDockMode ?? state.boardDockMode
+        boardHeight: nextDockMode === 'vertical' ? next.boardHeight ?? state.boardHeight : state.boardHeight,
+        boardDockMode: nextDockMode
       } : {})
     }
     const changed = JSON.stringify(state) !== JSON.stringify(ordered)
@@ -2643,10 +2645,10 @@ export function createBoardWindowController(options: {
     title: options.title,
     profileDir: options.profileDir ?? BOARD_PROFILE_DIR,
     boardMode: true,
-    onBoardResize: (width, height, dockMode) => { apply({ width, height, dockMode }) },
+    onBoardResize: (width, height, dockMode) => { apply({ width, dockMode, ...(dockMode === 'vertical' ? { height } : {}) }) },
     log: options.log
   })
-  let state: BoardWindowState = { width: 650, height: 420, dockMode: 'horizontal', visible: false, drawerState: 'closed', pinned: false, handleArmed: false, bounds: null }
+  let state: BoardWindowState = { width: 650, height: 0, dockMode: 'horizontal', visible: false, drawerState: 'closed', pinned: false, handleArmed: false, bounds: null }
   let disposed: Promise<void> | undefined
   const listeners = new Set<(next: BoardWindowState) => void>()
   const emit = () => { for (const listener of listeners) { try { listener(state) } catch {} } }
@@ -2665,7 +2667,7 @@ export function createBoardWindowController(options: {
     if (!armed || disposed || retry) return
     retry = setTimeout(() => {
       retry = undefined
-      void setHotkey(shortcut, state.pinned, state.dockMode ?? 'horizontal', state.width ?? 650, state.height ?? 420).catch(() => {})
+      void setHotkey(shortcut, state.pinned, state.dockMode ?? 'horizontal', state.width ?? 650, state.height ?? 0).catch(() => {})
     }, Math.min(30_000, 1000 * 2 ** Math.min(5, failures++)))
     retry.unref()
   }
@@ -2705,7 +2707,7 @@ export function createBoardWindowController(options: {
     setHotkey,
     async open() {
       if (!configured && !shortcut) {
-        await floating.setBoardHotkey!('', state.pinned, state.dockMode ?? 'horizontal', state.width ?? 650, state.height ?? 420)
+        await floating.setBoardHotkey!('', state.pinned, state.dockMode ?? 'horizontal', state.width ?? 650, state.height ?? 0)
         configured = true
       }
       return sync(await floating.show())
@@ -2717,7 +2719,7 @@ export function createBoardWindowController(options: {
     async afterJump() { return sync(await floating.afterJump!(state.pinned)) },
     async prepareJump() { return sync(await floating.prepareJump!()) },
     async setDockMode(mode) {
-      const next = sync(await floating.setBoardDockMode!(mode, state.width ?? 650, state.height ?? 420))
+      const next = sync(await floating.setBoardDockMode!(mode, state.width ?? 650, state.height ?? 0))
       return apply({ ...next, dockMode: mode })
     },
     onEvent(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },

@@ -549,7 +549,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let botAvatarCatalog: Awaited<ReturnType<typeof readBotAvatarCatalog>> = { knownFolders: new Set(), byFolder: new Map<string, BotAvatarMetadata>() }
   let boardCacheFlight: Promise<void> | undefined
   function awaitBoardState(): BoardWindowState {
-    return { visible: false, drawerState: 'closed' as const, pinned: false, handleArmed: false, width: 650, height: 420, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, bounds: null }
+    return { visible: false, drawerState: 'closed' as const, pinned: false, handleArmed: false, width: 650, height: 0, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, bounds: null }
   }
   async function refreshBoardCache(): Promise<void> {
     if (now() - boardCache.at < 10_000 || boardCacheFlight) return boardCacheFlight ?? Promise.resolve()
@@ -660,7 +660,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   async function configureBoardHotkey(tuckOnStart = false) {
     if (signal.aborted || !boardWindow.setHotkey || (!deps.boardWindow && (process.platform !== 'win32' || deps.panelBridge || deps.floating))) return
     await ensureFloatingStarted()
-    await boardWindow.setHotkey(globalSettings.boardShortcut, boardWindowState.pinned, boardWindowState.dockMode ?? 'horizontal', boardWindowState.width ?? 650, boardWindowState.height ?? 420)
+    await boardWindow.setHotkey(globalSettings.boardShortcut, boardWindowState.pinned, boardWindowState.dockMode ?? 'horizontal', boardWindowState.width ?? 650, boardWindowState.height ?? 0)
     if (tuckOnStart) boardWindowState = await boardWindow.tuck()
   }
   let botSyncStatus: BotSyncStatus = { syncedBots: 0, totalBots: 0, watching: false, lastError: null }
@@ -2407,9 +2407,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const saved = storedBoard as Partial<typeof boardWindowState>
       boardWindowState.pinned = saved.pinned === true
       if (typeof saved.width === 'number' && Number.isSafeInteger(saved.width) && saved.width >= 340 && saved.width <= 100000) boardWindowState.width = saved.width
-      if (typeof saved.height === 'number' && Number.isSafeInteger(saved.height) && saved.height >= 240 && saved.height <= 100000) boardWindowState.height = saved.height
+      if (typeof saved.height === 'number' && Number.isSafeInteger(saved.height) && saved.height >= 240 && saved.height <= 100000) boardWindowState.height = saved.height === 420 ? 0 : saved.height
       boardWindowState.dockMode = saved.dockMode === 'vertical' ? 'vertical' : 'horizontal'
       boardWindowState.directionByMode = { horizontal: saved.directionByMode?.horizontal === 'tb' ? 'tb' : 'lr', vertical: saved.directionByMode?.vertical === 'tb' ? 'tb' : 'lr' }
+      if (saved.height === 420) await persistBoardState()
     }
     if (storedWindow != null && !(Number(object(storedWindow).heightVersion) >= 3)) await persistWindow(restoredWindow)
     injectionScopeIndex = kernel.readInjectionScopeIndex()

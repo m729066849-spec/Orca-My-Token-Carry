@@ -9037,6 +9037,8 @@ test('board topology: active folds only online idle and keeps L1 siblings and te
   assert.equal(all.sessions.at(-1)?.key, 'idle')
   assert.equal(all.counts.idle, 1)
   assert.equal(all.counts.foldedIdle, 0)
+  assert.equal(buildBoardTopology({ ...input, windowState: { height: 420 } as BoardWindowState }).windowState.height, 0)
+  assert.equal(buildBoardTopology({ ...input, windowState: { height: 646 } as BoardWindowState }).windowState.height, 646)
 })
 
 test('board RPC persists pin, focuses terminals and idle worktrees and tucks only after successful unpinned jumps', async () => {
@@ -9108,7 +9110,7 @@ test('board startup restores shortcut and width while forcing the window tucked'
   const board = fakeBoardWindowController()
   const { worker, host } = await createFixture({
     storage: {
-      boardWindow: { visible: true, drawerState: 'expanded', pinned: true, width: 812 },
+      boardWindow: { visible: true, drawerState: 'expanded', pinned: true, width: 812, height: 420 },
       globalSettings: { boardShortcut: 'Ctrl+Shift+F8' }
     },
     boardWindow: board.controller
@@ -9118,10 +9120,11 @@ test('board startup restores shortcut and width while forcing the window tucked'
     for (let attempt = 0; attempt < 50 && !board.calls.tuck; attempt++) await new Promise(resolve => setTimeout(resolve, 10))
     assert.equal(board.calls.setHotkey, 1)
     assert.ok(board.calls.tuck > 0)
-    assert.deepEqual(board.hotkey, { shortcut: 'Ctrl+Shift+F8', pinned: true, dockMode: 'horizontal', width: 812, height: 420 })
+    assert.deepEqual(board.hotkey, { shortcut: 'Ctrl+Shift+F8', pinned: true, dockMode: 'horizontal', width: 812, height: 0 })
     assert.equal((await board.controller.getState()).visible, false)
     assert.equal((await board.controller.getState()).drawerState, 'tucked')
     assert.equal((host.data().storage.boardWindow as unknown as BoardWindowState).width, 812)
+    assert.equal((host.data().storage.boardWindow as unknown as BoardWindowState).height, 0)
   } finally { await worker.deactivate() }
 })
 

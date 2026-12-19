@@ -45,6 +45,43 @@ export type KernelDeps = {
   now?: () => number
 }
 
+export type BotAvatarMetadata = {
+  folder: string
+  name?: string
+  avatarUrl?: string
+  mascotId: string
+  color: string
+  outfit: string
+  revision?: string | number
+}
+
+export async function readBotAvatarCatalog(botsDir: string): Promise<{ knownFolders: Set<string>; byFolder: Map<string, BotAvatarMetadata> }> {
+  const entries = await readdir(botsDir, { withFileTypes: true }).catch(() => [])
+  const folders = entries.filter(entry => entry.isDirectory() && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(entry.name))
+  const knownFolders = new Set(folders.map(entry => entry.name))
+  const byFolder = new Map<string, BotAvatarMetadata>()
+  await Promise.all(folders.map(async entry => {
+    const folder = entry.name
+    const [bot, image] = await Promise.all([
+      readJsonFile(join(botsDir, folder, 'bot.json')),
+      stat(join(botsDir, folder, 'avatar.png')).catch(() => undefined)
+    ])
+    const avatar = typeof bot.avatar === 'string' ? bot.avatar : ''
+    const upload = avatar.startsWith('upload:') && image?.isFile()
+    const mascot = avatar.match(/^mascot:([a-z0-9_-]+)$/i)?.[1]
+    byFolder.set(folder, {
+      folder,
+      ...(typeof bot.name === 'string' && bot.name.trim() ? { name: bot.name.trim() } : {}),
+      ...(upload ? { avatarUrl: '/api/bot-avatar?bot=' + encodeURIComponent(folder) + '&rev=' + encodeURIComponent(String(bot.avatarRevision ?? '')) } : {}),
+      mascotId: mascot || 'H1',
+      color: typeof bot.avatarColor === 'string' ? bot.avatarColor : '',
+      outfit: typeof bot.avatarOutfit === 'string' ? bot.avatarOutfit : '',
+      ...(typeof bot.avatarRevision === 'string' || typeof bot.avatarRevision === 'number' ? { revision: bot.avatarRevision } : {})
+    })
+  }))
+  return { knownFolders, byFolder }
+}
+
 type ObservedModel = { agent: string; model: string | null }
 
 export function fallbackKernelCatalog(): KernelCatalog {

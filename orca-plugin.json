@@ -2,7 +2,10 @@
   "manifestVersion": 2,
   "id": "token-dispatch-console",
   "name": "omtc",
-  "version": "0.9.4",
+  "version": "0.9.5",
+  "license": "MIT",
+  "repository": "https://github.com/m729066849-spec/Orca-My-Token-Carry",
+  "author": { "name": "m729066849-spec" },
   "description": "omtc (orca My Token Cary) — 会话内容占用解剖、原生窗口深链、排队压缩与全链路运行时拆单防越界编排",
   "engines": {
     "orca": ">=1.4.300"
@@ -14,7 +17,7 @@
     "statusBarItems": [
       {
         "id": "dispatch-guard",
-        "text": "omtc · 自动压缩开启",
+        "text": "0",
         "icon": "gauge",
         "tone": "neutral",
         "tooltip": "查看会话内容占用解剖、编排模型路由与自动 /compact 水位",
@@ -23,7 +26,8 @@
       {
         "id": "dispatch-board",
         "tooltip": "omtc 全局看板",
-        "text": "看板 · 空闲",
+        "text": "0",
+        "icon": "activity",
         "alignment": "right",
         "command": "dispatch.toggleBoard"
       }
@@ -56,9 +60,9 @@
         "args": [
           "--input-type=module",
           "-e",
-          "import { existsSync, readFileSync } from 'node:fs'; import { isAbsolute, join } from 'node:path'; import { pathToFileURL } from 'node:url'; const data = process.env.ORCA_USER_DATA_PATH || (process.env.APPDATA && join(process.env.APPDATA, 'orca')); const relative = 'mcp/omtc-orchestration.mjs'; let installed; if (data && isAbsolute(data)) { const root = join(data, 'plugins', 'local.token-dispatch-console'); try { const hash = readFileSync(join(root, 'current'), 'utf8').trim(); if (/^[a-f0-9]{64}$/.test(hash)) installed = join(root, hash, relative); } catch {}; }; const entry = [installed, join(process.argv[1], relative)].find(file => file && isAbsolute(file) && existsSync(file)); if (!entry) throw Error('omtc MCP server entry is unavailable'); await import(pathToFileURL(entry).href)",
+          "import { existsSync, readdirSync, readFileSync } from 'node:fs'; import { isAbsolute, join, resolve } from 'node:path'; import { pathToFileURL } from 'node:url'; const relative = 'mcp/omtc-orchestration.mjs'; const data = process.env.ORCA_USER_DATA_PATH || (process.env.APPDATA && join(process.env.APPDATA, 'orca')); const source = resolve(process.argv[1] || '.'); const manifestId = (() => { try { return JSON.parse(readFileSync(join(source, 'orca-plugin.json'), 'utf8')).id; } catch { return ''; } })(); const installed = (() => { if (!data || !isAbsolute(data)) return ''; const plugins = join(data, 'plugins'); for (const name of readdirSync(plugins, { withFileTypes: true })) { if (!name.isDirectory()) continue; const root = join(plugins, name.name); try { const hash = readFileSync(join(root, 'current'), 'utf8').trim(); if (!/^[a-f0-9]{64}$/.test(hash)) continue; const manifest = JSON.parse(readFileSync(join(root, hash, 'orca-plugin.json'), 'utf8')); if (!manifestId || manifest.id === manifestId || name.name.endsWith('.' + manifestId)) return join(root, hash, relative); } catch {} } return ''; })(); const entry = [installed, join(source, relative)].find(file => file && isAbsolute(file) && existsSync(file)); if (!entry) throw Error('omtc MCP server entry is unavailable'); await import(pathToFileURL(entry).href)",
           "--",
-          "F:/orca-dispatch-plugin"
+          "."
         ]
       }
     ],
@@ -133,7 +137,6 @@
     { "kind": "workspace:read" },
     { "kind": "workspace:write" },
     { "kind": "agent:read" },
-    { "kind": "agent:launch" },
     { "kind": "terminal:send" },
     { "kind": "storage:own" },
     { "kind": "settings:own" },

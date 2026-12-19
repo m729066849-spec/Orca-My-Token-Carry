@@ -8,7 +8,9 @@
   const plugin = window.orca.plugin
   const cards = new Map(), pool = [], clocks = new Map(), expandedLimits = Object.create(null)
   let selected, focusBranch, queryRevision = 0
-  let snapshot, layout, scope = 'active', cardMode = 'lod'
+  let snapshot, layout, scope = 'active', cardMode = 'lod', dockMode = 'horizontal'
+  let directionByMode = { horizontal: 'lr', vertical: 'lr' }
+  let direction = 'lr'
   let panX = 0, panY = 0, scale = 1, userViewportDirty = false, fitPending = true
   const compactAt = scale => cardMode === 'compact' || (cardMode === 'lod' && scale < 0.78)
   const clamp = value => Math.max(0.42, Math.min(1.65, value))
@@ -20,7 +22,7 @@
   const text = (node, value) => { if (node.textContent !== String(value)) node.textContent = value }
   const attr = (node, name, value) => { if (node.getAttribute(name) !== String(value)) node.setAttribute(name, value) }
   // Measure disjoint subtree spans bottom-up, then position each layer in one pass.
-  function buildLayout(data, compact) {
+  function buildLayout(data, compact, layoutDirection = 'lr') {
     const gap = 24, cardHeight = compact ? 64 : 136
     const bots = new Map(), trees = new Map()
     const branch = (row, kind, width, height, key) => ({ row, kind, width, height, key, children: [], sessions: [] })
@@ -78,41 +80,34 @@
           x + (node.sessionWidth - 244) / 2, y + (node.row.hiddenIdleCount ? 42 : 0))
       }
     }
-    const width = Math.max(0, left - gap)
-    const idle = data.counts.idle + data.counts.foldedIdle
-    if (idle && output.length) place({ kind: 'idle', key: 'idle', row: { idle }, width: 244, height: 34 }, width / 2 - 122, height + gap)
-    return { output, edges, width, height, compact, byKey }
+    let hubNode
+    for (const item of output) if (item.kind === 'hub') { hubNode = item; break }
+    if (hubNode) {
+      hubNode.x = 12
+      hubNode.y = 12
+      for (const item of output) if (item !== hubNode) item.y += 132
+      height += 132
+    }
+    if (layoutDirection === 'lr') {
+      for (const item of output) { const x = item.x; item.x = item.y; item.y = x; const w = item.width; item.width = item.height; item.height = w }
+      for (const edge of edges) edge.lane = undefined
+    }
+    const width = layoutDirection === 'lr' ? height : Math.max(0, left - gap)
+    const layoutHeight = layoutDirection === 'lr' ? Math.max(0, left - gap) : height
+    return { output, edges, width, height: layoutHeight, compact, byKey }
   }
 
-  const MAX_CARDS = 70
+  const MAX_CARDS = 80
   function visibleCards(output, box, selected) {
-    const priority = [], branches = [], idle = new Map(), hubs = []
+    const priority = [], regular = []
     for (const item of output) {
       const dx = Math.max(box.left - item.x - item.width, item.x - box.right)
       const dy = Math.max(box.top - item.y - item.height, item.y - box.bottom)
       if (dx > 0 || dy > 0) continue
-      if (item.kind === 'hub') hubs.push(item)
-      else if (item.key === selected) priority.unshift(item)
-      else if (item.kind !== 'session' || item.status !== 'idle') (item.kind === 'session' ? priority : branches).push(item)
-      else {
-        const id = item.row.worktreeNodeId
-        if (!idle.has(id)) idle.set(id, [])
-        idle.get(id).push(item)
-      }
+      if (item.key === selected) priority.unshift(item)
+      else regular.push(item)
     }
-    const result = hubs.concat(priority, branches).slice(0, MAX_CARDS)
-    let remaining = idle.size
-    for (const [id, group] of idle) {
-      if (result.length >= MAX_CARDS) break
-      const slots = Math.max(1, MAX_CARDS - result.length - --remaining)
-      if (group.length <= slots) result.push(...group)
-      else {
-        const first = group[slots - 1]
-        result.push(...group.slice(0, slots - 1), { ...first, kind: 'summary', key: 'summary:' + id, height: 34,
-          row: { id, count: group.length - slots + 1, target: first.key } })
-      }
-    }
-    return result
+    return priority.concat(regular).slice(0, MAX_CARDS)
   }
 
   const motion = matchMedia('(prefers-reduced-motion: reduce)')
@@ -294,7 +289,8 @@
     glide(5,H*.81,min(174,W*.225),1,19,.73,.34)
     glide(2,H*.91,min(119,W*.183),-1,14,.26,.24)
     const d=cycle&4?-1:1,L=min(324,max(153,W*.324)),side=W<600?.277:.225
-    const x=W*(free?.18+seeds[(cycle+3)%816]*.64:d>0?side:1-side)+dx*.164
+    let x=W*(free?.18+seeds[(cycle+3)%816]*.64:d>0?side:1-side)+dx*.164
+    if (snapshot?.orcaHub?.runningCount) x += (W*.5 - x) * Math.min(.2, snapshot.orcaHub.totalActiveTps / 2400)
     const y=free?H*(.46+seeds[(cycle+11)%816]*.36)+dy*.164:near,q=age,a=cycle%4
     if(idle||a===1)glide(3,far+45,L*.44,-1,17,.84,.23)
     else{
@@ -303,6 +299,7 @@
       g.globalAlpha=1
     }
     horizon(far,2.4)
+    if (snapshot?.orcaHub?.runningCount) ring(W*.2, far, mod(t, 2.9), Math.min(188, W*.22))
     if(!idle){
       if(!a){ // Breach
         const u=(q-.62)/2.86,r=min(W*.256,L*1.13),h=min(201,y*.51,L*.81),turn=sin(PI*sat(u))
@@ -371,6 +368,13 @@
   const ctx = edges.getContext('2d')
   let edgeFrame, flows = []
   function traceEdge({ parent, node, lane }) {
+    if (direction === 'lr') {
+      const x = parent.x + parent.width, y = parent.y + parent.height / 2
+      const end = node.x, targetY = node.y + node.height / 2, bend = Math.max(24, (end - x) * .48)
+      ctx.moveTo(x, y)
+      ctx.bezierCurveTo(x + bend, y, end - bend, targetY, end, targetY)
+      return
+    }
     const x = parent.x + parent.width / 2, y = parent.y + parent.height
     const end = node.x + node.width / 2, mid = y + 22, turn = lane ?? end
     const r = Math.min(8, Math.abs(turn - x) / 2), dx = Math.sign(turn - x) * r
@@ -407,10 +411,36 @@
       traceEdge(edge)
       ctx.stroke()
     }
+    const hub = layout?.byKey?.get('hub:orca')
+    const running = layout?.output?.filter(item => item.kind === 'session' && item.status === 'running') || []
+    if (hub && running.length) {
+      const source = { x: hub.x + hub.width, y: hub.y + hub.height * .56 }
+      for (let index = 0; index < running.length; index++) {
+        const node = running[index]
+        const target = direction === 'lr' ? { x: node.x, y: node.y + node.height * .5 } : { x: node.x + node.width * .5, y: node.y }
+        const bend = direction === 'lr' ? Math.max(30, (target.x - source.x) * .48) : Math.max(30, (target.y - source.y) * .48)
+        const c1 = direction === 'lr' ? { x: source.x + bend, y: source.y } : { x: source.x, y: source.y + bend }
+        const c2 = direction === 'lr' ? { x: target.x - bend, y: target.y } : { x: target.x, y: target.y - bend }
+        ctx.beginPath(); ctx.moveTo(source.x, source.y); ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, target.x, target.y)
+        ctx.setLineDash([]); ctx.strokeStyle = 'rgba(120,194,180,0.09)'; ctx.lineWidth = 3 / scale; ctx.stroke()
+        ctx.beginPath(); ctx.moveTo(source.x, source.y); ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, target.x, target.y)
+        ctx.strokeStyle = 'rgba(120,194,180,0.28)'; ctx.lineWidth = 1.1 / scale; ctx.stroke()
+        const progress = (time * (.00012 + (node.row?.effectiveTps || 80) * .00000008) + index * .17) % 1
+        const q = 1 - progress, px = q*q*q*source.x + 3*q*q*progress*c1.x + 3*q*progress*progress*c2.x + progress*progress*progress*target.x
+        const py = q*q*q*source.y + 3*q*q*progress*c1.y + 3*q*progress*progress*c2.y + progress*progress*progress*target.y
+        ctx.beginPath(); ctx.arc(px, py, 2.4 / scale, 0, Math.PI * 2); ctx.fillStyle = index % 3 === 0 ? '#fae8c0' : '#78c2b4'; ctx.fill()
+      }
+    }
     if (animated && !boardHiddenByHost && !motion.matches && !document.hidden) edgeFrame = setTimeout(() => paintEdges(performance.now()), 50)
   }
 
   const icon = kind => kind === 'bot' ? '<svg viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2m16 0h2m-13-1v2m6-2v2"/></svg>' : '<svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 9h18"/></svg>'
+  const mascot = (id, color, outfit) => {
+    const hue = color || '#8c8c8c'
+    const seed = String(id || 'H1').toUpperCase().charCodeAt(0) % 3
+    const eye = seed === 0 ? '<circle cx="9" cy="11" r="1.2"/><circle cx="15" cy="11" r="1.2"/>' : seed === 1 ? '<path d="M8 11h2m4 0h2"/>' : '<circle cx="12" cy="11" r="1.5"/>'
+    return '<svg viewBox="0 0 24 24" data-mascot="' + String(id || 'H1') + '" style="color:' + hue + '"><path fill="currentColor" d="M4 10c0-4 3-7 8-7s8 3 8 7v6c0 3-3 5-8 5s-8-2-8-5z"/><path fill="#101010" d="M6 13h12v4c-3 2-9 2-12 0z"/>' + eye + '<path d="M9 16h6" stroke="currentColor" fill="none"/>' + (outfit ? '<path d="M7 19h10" stroke="currentColor"/>' : '') + '</svg>'
+  }
   // Codex and Claude match panel-ui.js. Antigravity outline from @lobehub/icons-static-svg.
   const AGENT_BRAND_ICONS = {
     claude: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#D97757" fill-rule="nonzero" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>',
@@ -419,7 +449,7 @@
   }
   const templates = {
     hub: '<span class="hub-dial"><svg class="hub-arc" viewBox="0 0 78 78" aria-hidden="true"><path class="hub-track" d="M 11.3 55 A 32 32 0 1 1 66.7 55"/><path class="hub-rate-arc" d="M 11.3 55 A 32 32 0 1 1 66.7 55"/><defs><linearGradient id="hub-arc-gradient" x1="0%" y1="100%" x2="100%" y2="0%"><stop stop-color="#78c2b4"/><stop offset=".4" stop-color="#d9bd8c"/><stop offset=".72" stop-color="#eab664"/><stop offset="1" stop-color="#fae8c0"/></linearGradient></defs></svg><span class="hub-logo"></span><span class="hub-dial-rate"></span></span><span class="hub-main"><span class="hub-head"><strong class="node-title">Orca 运行中枢</strong><span class="hub-mini"></span></span><span class="hub-kpis"><span><small>运行</small><b class="hub-run"></b></span><span><small>静默</small><b class="hub-wait"></b></span><span><small>空闲</small><b class="hub-idle"></b></span><span><small>吞吐</small><b class="hub-tps"></b></span></span><span class="rhythm-well" aria-hidden="true"></span></span>',
-    bot: '<span class="node-head"><span class="node-icon"></span><strong class="node-title"></strong><span class="node-kind">BOT</span></span><span class="node-subline"><span class="node-count"></span><span class="root-rate"></span></span>',
+    bot: '<span class="node-head"><span class="bot-avatar"></span><strong class="node-title"></strong><span class="node-kind">BOT</span></span><span class="node-subline"><span class="node-count"></span><span class="root-rate"></span></span>',
     worktree: '<span class="node-head"><span class="node-icon"></span><strong class="node-title"></strong><span class="node-kind"></span><span class="node-count"></span></span><span class="node-subline branch"></span>',
     session: `<i class="run-bar"></i><span class="node-head"><span class="agent-mark" aria-hidden="true"></span><strong class="node-title"></strong><span class="node-gear cockpit-gear"><i></i><span class="gear-label"></span><span data-board-elapsed></span></span></span>
       <span class="node-subline"><span class="model"></span><span class="precision"></span><span class="warning"></span></span>
@@ -497,7 +527,15 @@
       return
     }
     if (kind === 'bot') {
-      if (card.icon !== 'bot') { field('node-icon').innerHTML = icon('bot'); card.icon = 'bot' }
+      const avatar = row.avatarUrl
+        ? '<img src="' + row.avatarUrl + '" alt="" loading="lazy" onerror="this.replaceWith(this.parentNode.__fallback())">'
+        : mascot(row.mascotId, row.avatarColor, row.avatarOutfit)
+      if (card.avatarKey !== (row.avatarUrl || row.mascotId + ':' + row.avatarColor + ':' + row.avatarOutfit)) {
+        const slot = field('bot-avatar')
+        slot.innerHTML = avatar
+        slot.__fallback = () => { const node = document.createElement('span'); node.innerHTML = mascot(row.mascotId, row.avatarColor, row.avatarOutfit); return node.firstElementChild }
+        card.avatarKey = row.avatarUrl || row.mascotId + ':' + row.avatarColor + ':' + row.avatarOutfit
+      }
       attr(el, 'title', row.botName + (row.botFolder ? ' · ' + row.botFolder : ''))
       text(field('node-count'), row.managedWorktreeCount + ' 工作区 · ' + row.runningCount + ' 运行 / ' + (row.idleCount + row.foldedIdleCount) + ' 空闲')
       text(field('root-rate'), rate(row.totalActiveTps))
@@ -637,11 +675,11 @@
     fitPending = true
     const w = canvas.clientWidth, h = canvas.clientHeight
     if (!snapshot?.orcaHub || !w || !h) return
-    layout = buildLayout(snapshot, cardMode === 'compact')
+    layout = buildLayout(snapshot, cardMode === 'compact', direction)
     const available = () => Math.min((w - 56) / layout.width, (h - 56) / layout.height)
     scale = clamp(available())
     if (cardMode === 'lod' && scale < 0.78) {
-      layout = buildLayout(snapshot, true)
+      layout = buildLayout(snapshot, true, direction)
       scale = clamp(Math.min(0.77, available()))
     }
     const target = layout.byKey.get('hub:orca')
@@ -656,7 +694,7 @@
 
   function focusCard(key) {
     scale = Math.max(0.9, scale)
-    layout = buildLayout(snapshot, compactAt(scale))
+    layout = buildLayout(snapshot, compactAt(scale), direction)
     const item = layout.byKey.get(key)
     if (!item) return fitToView()
     selected = key
@@ -670,6 +708,13 @@
   function render(next) {
     snapshot = next
     presentation(next)
+    dockMode = next.windowState?.dockMode === 'vertical' ? 'vertical' : 'horizontal'
+    directionByMode = next.windowState?.directionByMode || { horizontal: 'lr', vertical: 'lr' }
+    direction = directionByMode[dockMode] === 'tb' ? 'tb' : 'lr'
+    canvas.classList.toggle('is-vertical', dockMode === 'vertical')
+    canvas.classList.toggle('is-horizontal', dockMode === 'horizontal')
+    for (const button of document.querySelectorAll('[data-board-dock]')) attr(button, 'aria-pressed', button.dataset.boardDock === dockMode)
+    for (const button of document.querySelectorAll('[data-board-direction]')) attr(button, 'aria-pressed', button.dataset.boardDirection === direction)
     if (boardHiddenByHost || document.hidden) syncTimer()
     notice.hidden = true
     const c = next.counts
@@ -677,8 +722,8 @@
       text(document.querySelector('[data-count="' + name + '"]'), value)
     }
     for (const button of document.querySelectorAll('[data-board-scope]')) attr(button, 'aria-pressed', button.dataset.boardScope === scope)
-    empty.hidden = next.sessions.length > 0 || Boolean(c.foldedIdle)
-    empty.querySelector('[data-board-toggle-idle]').hidden = !c.foldedIdle
+    empty.hidden = next.sessions.length > 0
+    empty.querySelector('[data-board-toggle-idle]').hidden = true
     if (focusBranch) {
       const { id, offset } = focusBranch
       focusBranch = null
@@ -686,7 +731,7 @@
       focusCard('session:' + rows[offset]?.key)
     } else if (fitPending && !userViewportDirty && next.orcaHub && canvas.clientWidth && canvas.clientHeight) fitToView()
     else {
-      layout = buildLayout(next, compactAt(scale))
+      layout = buildLayout(next, compactAt(scale), direction)
       viewport()
     }
   }
@@ -715,7 +760,7 @@
     userViewportDirty = true
     if (beforeCompact !== compactAt(scale) && snapshot) {
       const anchor = layout.output.find(item => wx >= item.x && wx <= item.x + item.width && wy >= item.y && wy <= item.y + item.height)
-      layout = buildLayout(snapshot, compactAt(scale))
+    layout = buildLayout(snapshot, compactAt(scale), direction)
       if (anchor) {
         const nextItem = layout.byKey.get(anchor.key)
         panY = py - (nextItem.y + (wy - anchor.y) * nextItem.height / anchor.height) * scale
@@ -752,6 +797,22 @@
     const button = event.target.closest('button')
     if (!button) return
     const data = button.dataset
+    if (data.boardDock) {
+      dockMode = data.boardDock === 'vertical' ? 'vertical' : 'horizontal'
+      direction = directionByMode[dockMode] || 'lr'
+      await plugin.request('board.setDockMode', { mode: dockMode })
+      render({ ...snapshot, windowState: { ...snapshot.windowState, dockMode, directionByMode } })
+      fitToView()
+      return
+    }
+    if (data.boardDirection) {
+      direction = data.boardDirection === 'tb' ? 'tb' : 'lr'
+      directionByMode = { ...directionByMode, [dockMode]: direction }
+      await plugin.request('board.setDirection', { direction })
+      render({ ...snapshot, windowState: { ...snapshot.windowState, directionByMode } })
+      fitToView()
+      return
+    }
     if (data.boardFocus) return focusCard(data.boardFocus)
     if (data.boardCollapse) {
       delete expandedLimits[data.boardCollapse]

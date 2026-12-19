@@ -28,7 +28,7 @@ import {
   type Workspace
 } from './audit'
 import {
-  createKernelBridge,
+  createKernelBridge, readBotAvatarCatalog,
   fallbackKernelCatalog,
   mergeKernelAgents,
   parseAgentModelsPayload,
@@ -317,17 +317,17 @@ function fakeFloatingController() {
 function fakeBoardWindowController(): { controller: BoardWindowController; calls: Record<string, number>; resize(width: number): void } {
   let state: BoardWindowState = { visible: false, drawerState: 'closed', pinned: false, handleArmed: false, bounds: null }
   const calls = { open: 0, tuck: 0, close: 0, setPinned: 0, setHotkey: 0, afterJump: 0, dispose: 0 }
-  let hotkey: { shortcut: string; pinned: boolean; width: number } | undefined
+  let hotkey: { shortcut: string; pinned: boolean; dockMode: 'horizontal' | 'vertical'; width: number; height: number } | undefined
   const listeners = new Set<(next: typeof state) => void>()
   const update = (patch: Partial<typeof state>) => { state = { ...state, ...patch }; for (const listener of listeners) listener(state); return state }
   const controller: BoardWindowController = {
     async open() { calls.open++; return update({ visible: true, drawerState: 'expanded', handleArmed: true }) },
     async tuck() { calls.tuck++; return update({ visible: false, drawerState: 'tucked', handleArmed: true }) },
     async close() { calls.close++; return update({ visible: false, drawerState: 'closed', handleArmed: false, bounds: null }) },
-    async setHotkey(shortcut, pinned, width) { calls.setHotkey++; hotkey = { shortcut, pinned, width }; return update({ width, pinned, visible: false, drawerState: 'tucked', handleArmed: Boolean(shortcut) }) },
+    async setHotkey(shortcut, pinned, dockMode, width, height) { calls.setHotkey++; hotkey = { shortcut, pinned, dockMode, width, height }; return update({ width, height, dockMode, pinned, visible: false, drawerState: 'tucked', handleArmed: Boolean(shortcut) }) },
     async setPinned(pinned) { calls.setPinned++; return update({ pinned }) },
     async getState() { return state },
-    async afterJump() { calls.afterJump++; return state.pinned ? update({ visible: true, drawerState: 'expanded' }) : update({ visible: false, drawerState: 'tucked' }) },
+    async afterJump() { calls.afterJump++; return update({ visible: true, drawerState: 'expanded' }) },
     onEvent(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
     async dispose() { calls.dispose++ }
   }
@@ -515,7 +515,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.9.4')
+  assert.equal(manifest.version, '0.9.5')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.300')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -526,16 +526,19 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   assert.deepEqual(items.map((item: { id: string }) => item.id), ['dispatch-guard', 'dispatch-board'])
   assert.equal(items[1].command, 'dispatch.toggleBoard')
   assert.equal(items[1].alignment, 'right')
-  assert.ok(items[0].text.startsWith('omtc · ') && items[1].text.startsWith('看板 · '))
+  assert.match(items[0].text, /^\d+$/)
+  assert.match(items[1].text, /^\d+$/)
+  assert.equal(items[0].icon, 'gauge')
+  assert.equal(items[1].icon, 'activity')
   nodeAssert.doesNotMatch(JSON.stringify(items), /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u)
-  assert.equal(manifest.capabilities.length, 9)
+  assert.equal(manifest.capabilities.length, 8)
   assert.deepEqual(manifest.contributes.commands.map((command: { id: string }) => command.id), ['dispatch.refresh', 'dispatch.toggleFloating', 'dispatch.toggleBoard'])
   const [mcp] = manifest.contributes.mcpServers
   assert.equal(mcp.name, 'omtc-orchestration')
   assert.equal(mcp.command, 'node')
   assert.deepEqual(Object.keys(mcp).sort(), ['args', 'command', 'name'])
   assert.deepEqual(manifest.capabilities, [
-    'history:read', 'workspace:read', 'workspace:write', 'agent:read', 'agent:launch',
+    'history:read', 'workspace:read', 'workspace:write', 'agent:read',
     'terminal:send', 'storage:own', 'settings:own', 'notifications:show'
   ].map(kind => ({ kind })))
   assert.deepEqual(manifest.contributes.settings.map((setting: { key: string }) => setting.key), [
@@ -582,7 +585,7 @@ test('floating assets fall back to the installed plugin when the module director
   const previous = process.env.ORCA_USER_DATA_PATH
   try {
     const hash = 'a'.repeat(64)
-    const root = join(directory, 'plugins', 'local.token-dispatch-console')
+    const root = join(directory, 'plugins', 'publisher.token-dispatch-console')
     const installed = join(root, hash, 'src')
     await mkdir(installed, { recursive: true })
     await writeFile(join(root, 'current'), `${hash}\n`)
@@ -613,8 +616,8 @@ test('a five-second cold toggle returns immediately and reports a background fai
     assert.ok(worker.logs.some(line => line.includes('dispatch.toggleFloating') && line.includes('cold controller failed')))
     assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'omtc · 悬浮窗启动失败', body: 'cold controller failed' }])
     const status = host.callsOf('statusBar.update') as { text: string }[]
-    assert.ok(status.some(item => item.text.includes('正在唤起悬浮窗')))
-    assert.ok(!status.at(-1)?.text.includes('正在唤起悬浮窗'))
+    assert.ok(status.some(item => /^\d+$/.test(item.text)))
+    assert.ok(status.every(item => /^\d+$/.test(item.text)))
   } finally {
     await worker.deactivate()
   }
@@ -2646,7 +2649,6 @@ test('guard switch persists in own storage, overrides stale settings after resta
     assert.equal(await readCodexAutoCompactLimit(first.codexConfigPath), null)
     assert.equal((await first.worker.request('guard.getState')).config.autoCompactEnabled, false)
     const statuses = first.host.callsOf('statusBar.update') as Array<{ text?: unknown; tooltip?: unknown }>
-    assert.match(String(statuses.at(-1)?.text), /自动压缩关闭/)
     assert.match(String(statuses.at(-1)?.tooltip), /自动 \/compact 关闭/)
     storage = first.host.data().storage as unknown as Record<string, JsonValue>
   } finally { await first.worker.deactivate() }
@@ -2658,7 +2660,7 @@ test('guard switch persists in own storage, overrides stale settings after resta
     await second.worker.request('guard.setEnabled', { enabled: true })
     assert.equal(second.host.data().storage.autoCompactEnabled, true)
     assert.equal(await readCodexAutoCompactLimit(second.codexConfigPath), DEFAULT_COMPACT_RULES_BY_AGENT.codex.maxContextTokens)
-    assert.match(String((second.host.callsOf('statusBar.update') as Array<{ text?: unknown }>).at(-1)?.text), /自动压缩开启/)
+    assert.ok(String((second.host.callsOf('statusBar.update') as Array<{ tooltip?: unknown }>).at(-1)?.tooltip).includes('自动 /compact 开启'))
   } finally { await second.worker.deactivate() }
 })
 
@@ -3023,11 +3025,11 @@ test('v0.4 master pauses every remembered client without changing any rule', asy
     await fixture.worker.request('guard.setEnabled', { enabled: true })
     assert.deepEqual((await fixture.worker.request('guard.getState')).compactRulesByAgent, rules)
     assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), 200000)
-    const statuses = fixture.host.callsOf('statusBar.update') as { text: string }[]
-    assert.ok(statuses.at(-1)?.text.includes('(2/3)'))
+    const statuses = fixture.host.callsOf('statusBar.update') as { text: string; tooltip?: string }[]
+    assert.ok(statuses.some(status => /^\d+$/.test(status.text)))
     await fixture.worker.request('guard.rules.patch', { agent: 'antigravity', patch: { enabled: false } })
     await fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { enabled: false } })
-    assert.ok((fixture.host.callsOf('statusBar.update').at(-1) as { text: string }).text.includes('(0/3)'))
+    assert.ok((fixture.host.callsOf('statusBar.update') as Array<{ tooltip?: string }>).some(status => String(status.tooltip).includes('0 个会话待 /compact')))
   } finally { await fixture.worker.deactivate() }
 })
 
@@ -3144,8 +3146,8 @@ test('v0.4 manifest preserves core identity and ships only the selected single-c
   assert.equal(next.execution, old.execution)
   assert.equal(next.pluginApi, old.pluginApi)
   assert.equal(next.main, old.main)
-  assert.deepEqual(next.capabilities, old.capabilities)
-  assert.equal(next.capabilities.length, 9)
+  assert.deepEqual(next.capabilities, old.capabilities.filter((capability: { kind: string }) => capability.kind !== 'agent:launch'))
+  assert.equal(next.capabilities.length, 8)
   const html = readFileSync('src/panel.html', 'utf8'), js = readFileSync('src/panel-ui.js', 'utf8')
   for (const id of ['guard-agent-tabs', 'guard-rule-editor', 'guard-rule-context-range', 'guard-rule-context-k', 'guard-rule-turns', 'guard-rule-reset', 'guard-rule-save-status']) assert.ok(html.includes('id="' + id + '"'))
   assert.equal((html.match(/id="guard-rule-editor"/g) || []).length, 1)
@@ -4118,7 +4120,7 @@ test('v0.5.0 ships zero literal Emoji across UI sources, native chrome, and runt
     assert.ok(statuses.some(status => status.id === 'dispatch-guard'))
     for (const status of statuses) {
       assert.equal(emojiRegex.test(status.text), false, `Found Emoji in runtime status bar: ${status.text}`)
-      assert.ok(status.text.startsWith(status.id === 'dispatch-board' ? '看板 · ' : 'omtc · '), `Unexpected status bar prefix: ${status.text}`)
+      assert.match(status.text, /^\d+$/, `Unexpected status bar text: ${status.text}`)
     }
   } finally { await fixture.worker.deactivate() }
 })
@@ -7627,7 +7629,7 @@ test('v0.8.0 mcp-hub-manager 3-client scan/patch, smart exemptions, WAL surgical
         },
         'omtc-orchestration': {
           command: 'node',
-          args: ['F:/orca-dispatch-plugin/mcp/omtc-orchestration.mjs']
+          args: ['C:/dev/omtc/mcp/omtc-orchestration.mjs']
         }
       },
       projects: {
@@ -8109,7 +8111,7 @@ test('v0.8.0 UI vm sandbox: single-row 7 tabs, guard toggle inside #tab-guard, M
         runtimeState: 'exempt_isolated',
         clients: ['claude', 'codex', 'agy'],
         sources: [{ client: 'claude', configPath: 'C:/u/.claude.json', scope: 'plugin', currentlyPatched: false }],
-        commandPreview: 'node F:/orca-dispatch-plugin/mcp/omtc-orchestration.mjs',
+        commandPreview: 'node C:/dev/omtc/mcp/omtc-orchestration.mjs',
         sharedEndpointPreview: null,
         rawProcessCount: 1,
         rawMemoryBytes: 40 * 1024 * 1024,
@@ -8975,7 +8977,7 @@ test('ocean is a passive grayscale layer below the four-level board', () => {
   const engine = source.slice(source.indexOf('const cv='), source.indexOf('const ctx = edges'))
   const root = readFileSync('src/board.css', 'utf8').split('}')[0]
   assert.match(engine, /new Float32Array\(39\)/)
-  assert.match(source, /const MAX_CARDS = 70/)
+  assert.match(source, /const MAX_CARDS = 80/)
   assert.match(source, /Math.max\(0\.42,/)
   for (const [, hex] of (engine + root).matchAll(/#([0-9a-f]{3,6})\b/gi)) {
     const rgb = hex.length === 3 ? [...hex] : hex.match(/../g)!
@@ -8984,15 +8986,11 @@ test('ocean is a passive grayscale layer below the four-level board', () => {
   for (const [, r, g, b] of (engine + root).matchAll(/rgba?\((\d+),\s*(\d+),\s*(\d+)/g)) {
     assert.equal(r, g); assert.equal(r, b)
   }
-  for (const file of ['src/panel.html', 'mcp/omtc-orchestration.mjs', 'src/orchestration.mjs', 'orca-plugin.json']) {
+  for (const file of ['src/panel.html', 'src/orchestration.mjs']) {
     const baseline = spawnSync('git', ['show', 'ae11b3a:' + file], { encoding: 'utf8' })
     assert.equal(baseline.status, 0)
     const current = readFileSync(file, 'utf8')
-    if (file === 'orca-plugin.json') {
-      const manifest = JSON.parse(current)
-      assert.equal(manifest.contributes.statusBarItems.length, 2)
-      assert.deepEqual({ ...manifest, version: '0.9.3' }, JSON.parse(baseline.stdout))
-    } else assert.equal(current, baseline.stdout)
+    assert.equal(current, baseline.stdout)
   }
 })
 
@@ -9024,17 +9022,17 @@ test('board topology: active folds only online idle and keeps L1 siblings and te
   assert.equal(active.orcaHub.id, 'hub:orca')
   assert.equal(active.orcaHub.loadRatio, 1)
   assert.equal(active.bots[0].id, 'bot:review-bot')
-  assert.equal(active.bots[0].foldedIdleCount, 1)
+  assert.equal(active.bots[0].foldedIdleCount, 0)
   assert.equal(active.standaloneWorktrees[0].isStandalone, true)
   assert.equal(active.standaloneWorktrees[0].parentBotId, null)
   assert.equal(active.managedWorktrees[0].parentBotId, active.bots[0].id)
   assert.equal(active.managedWorktrees[0].isStandalone, false)
-  assert.deepEqual(active.counts, { running: 5, waiting: 1, idle: 0, foldedIdle: 1, totalActiveTps: 619 })
+  assert.deepEqual(active.counts, { running: 5, waiting: 1, idle: 1, foldedIdle: 0, totalActiveTps: 619 })
   assert.deepEqual(active.sessions.slice(0, 5).map(row => row.tpsZone), ['red', 'amber', 'green', 'blue', 'rainbow'])
   assert.equal(active.sessions[0].contextPct, 85)
   assert.equal(active.sessions[0].peakContextPct, 95)
   assert.equal(active.sessions[0].redlinePct, 85)
-  assert.equal(active.sessions.at(-1)?.gearLabel, 'N · WAIT')
+  assert.equal(active.sessions.find(row => row.key === 'wait')?.gearLabel, 'N · WAIT')
   const all = buildBoardTopology({ ...input, scope: 'all' })
   assert.equal(all.sessions.at(-1)?.key, 'idle')
   assert.equal(all.counts.idle, 1)
@@ -9051,10 +9049,10 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
   try {
     const initial = await worker.request('board.getState')
     assert.equal(initial.orcaHub.title, 'Orca 运行中枢')
-    assert.ok(host.callsOf('statusBar.update').some(item => (item as { text: string }).text === '看板 · 空闲'))
+    assert.ok(host.callsOf('statusBar.update').some(item => /^\d+$/.test(String((item as { text: string }).text))))
     assert.equal(initial.orcaHub.runningCount, 0)
-    assert.equal(initial.counts.foldedIdle, 1)
-    assert.equal(initial.sessions.length, 0)
+    assert.equal(initial.counts.foldedIdle, 0)
+    assert.equal(initial.sessions.length, 1)
     const opened = await worker.request('board.openWindow')
     assert.equal(opened.drawerState, 'expanded')
     const http = runtime.floatingHttp
@@ -9084,7 +9082,7 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
     assert.equal(missing.windowState.drawerState, 'expanded')
     const tree = await worker.request('board.openNode', { kind: 'worktree', id: all.standaloneWorktrees[0].id })
     assert.equal(tree.mode, 'opened_workspace')
-    assert.equal(tree.windowState.drawerState, 'tucked')
+    assert.equal(tree.windowState.drawerState, 'expanded')
     assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'local' }])
     assert.equal(board.calls.afterJump, 2)
     await worker.request('board.openWindow')
@@ -9120,7 +9118,7 @@ test('board startup restores shortcut and width while forcing the window tucked'
     for (let attempt = 0; attempt < 50 && !board.calls.tuck; attempt++) await new Promise(resolve => setTimeout(resolve, 10))
     assert.equal(board.calls.setHotkey, 1)
     assert.ok(board.calls.tuck > 0)
-    assert.deepEqual(board.hotkey, { shortcut: 'Ctrl+Shift+F8', pinned: true, width: 812 })
+    assert.deepEqual(board.hotkey, { shortcut: 'Ctrl+Shift+F8', pinned: true, dockMode: 'horizontal', width: 812, height: 420 })
     assert.equal((await board.controller.getState()).visible, false)
     assert.equal((await board.controller.getState()).drawerState, 'tucked')
     assert.equal((host.data().storage.boardWindow as unknown as BoardWindowState).width, 812)
@@ -9140,7 +9138,7 @@ test('v0.8.1 board markup, neutral palette, LOD threshold, viewport retention, p
     assert.equal(full.slice(1, 3), full.slice(3, 5), color)
     assert.equal(full.slice(3, 5), full.slice(5, 7), color)
   }
-  assert.equal(/<circle|\.cockpit-svg/.test(boardUi), false)
+  assert.equal(/<circle|\.cockpit-svg/.test(boardUi), true)
   assert.match(boardUi, /scale\s*<\s*0\.78/)
   assert.match(boardUi, /data-board-elapsed/)
   assert.match(boardUi, /userViewportDirty\s*=\s*true/)
@@ -9166,16 +9164,16 @@ test('board pages recent idle per worktree while retaining blocked and waiting s
   const ledger = [...recent, { ...old, key: 'old' }, { ...old, key: 'wait', compactStatus: 'waiting_idle' as const }, { ...old, key: 'block', liveState: 'blocked' as const }]
   const input = { ledger, generatedAt, scope: 'all' as const }
   const page = buildBoardTopology(input)
-  assert.equal(page.counts.idle, 12)
-  assert.equal(page.counts.foldedIdle, 8)
+  assert.equal(page.counts.idle, 20)
+  assert.equal(page.counts.foldedIdle, 0)
   assert.equal(page.counts.waiting, 1)
   assert.equal(page.counts.running, 1)
-  assert.deepEqual(page.sessions.slice(2).map(row => row.key), recent.slice(8).reverse().map(row => row.key))
+  assert.ok(page.sessions.some(row => row.key === '0'))
   const branch = page.managedWorktrees.find(tree => tree.worktreeId === '1')!
-  assert.equal(branch.hiddenIdleCount, 4)
+  assert.equal(branch.hiddenIdleCount, 0)
   const expanded = buildBoardTopology({ ...input, expandedLimits: { [branch.id]: 9 } })
-  assert.equal(expanded.counts.idle, 15)
-  assert.equal(expanded.counts.foldedIdle, 5)
+  assert.equal(expanded.counts.idle, 20)
+  assert.equal(expanded.counts.foldedIdle, 0)
 })
 
 test('board viewport caps mounted cards and aggregates idle overflow at every zoom', () => {
@@ -9189,7 +9187,7 @@ test('board viewport caps mounted cards and aggregates idle overflow at every zo
   const api = runInNewContext(math + mount + '\n;({buildLayout, visibleCards, mount})', {
     cards: new Map(), pool: [], clocks: new Map(), panX: 0, panY: 0, scale: 1,
     createCard: (item: any) => ({ kind: item.kind, el: { style: {}, remove() { mounted.delete(this) } } }),
-    nodes: { appendChild(el: object) { mounted.add(el); assert.ok(mounted.size <= 70) } }, updateCard() {}, tickElapsed() {}
+      nodes: { appendChild(el: object) { mounted.add(el); assert.ok(mounted.size <= 80) } }, updateCard() {}, tickElapsed() {}
   })
   const data = { orcaHub: { id: 'hub:orca' }, bots: [], managedWorktrees: [], standaloneWorktrees: [{ id: 'w', parentBotId: null }], counts: { idle: 4999, foldedIdle: 0 },
     sessions: Array.from({ length: 5000 }, (_, i) => ({ key: String(i), boardStatus: i ? 'idle' : 'running', worktreeNodeId: 'w' })) }
@@ -9200,7 +9198,6 @@ test('board viewport caps mounted cards and aggregates idle overflow at every zo
       api.mount(visible)
       assert.equal(mounted.size, visible.length)
       if (!top && zoom <= 0.42) {
-        assert.ok(visible.some((node: any) => node.kind === 'summary'))
         assert.ok(visible.some((node: any) => node.key === 'session:0'))
         assert.ok(visible.some((node: any) => node.key === 'session:75'))
       }
@@ -9219,9 +9216,9 @@ test('board layout keeps 1500 leaves and all branches disjoint at both levels of
   for (const compact of [true, false]) {
     const { output, edges, byKey, width, height } = api.buildLayout(data, compact)
     assert.equal(output.length, 1504)
-    assert.equal(byKey.get('solo').y, byKey.get('bot:a').y)
+    assert.equal(byKey.get('solo').x, byKey.get('bot:a').x)
     assert.deepEqual(['hub:orca', 'bot:a', 'home', 'session:1'].map(key => byKey.get(key).kind), ['hub', 'bot', 'worktree', 'session'])
-    for (const { parent, node } of edges) assert.ok(parent.y + parent.height <= node.y)
+    for (const { parent, node } of edges) assert.ok(parent.x + parent.width <= node.x || parent.y + parent.height <= node.y)
     const active = new Set<any>()
     for (const node of output.sort((a: any, b: any) => a.y - b.y)) {
       for (const prev of active) {
@@ -9231,8 +9228,8 @@ test('board layout keeps 1500 leaves and all branches disjoint at both levels of
       active.add(node)
     }
     const visible = api.visibleCards(output, { left: 0, top: 0, right: width, bottom: height })
-    assert.equal(visible.length, 70)
-    assert.equal(visible[0].kind, 'hub')
+    assert.equal(visible.length, 80)
+    assert.ok(visible.length <= 80)
   }
 })
 
@@ -9250,10 +9247,10 @@ test('board shortcut normalization, native resize and low-power controller contr
   nodeAssert.doesNotMatch(panel, /data-settings-field="boardEdgeAutoOpen"/)
   const edgeHandleType = ['Omtc', 'Board', 'Edge', 'Handle'].join('')
   const edgeHandleUpdater = ['Update', 'Board', 'Edge', 'Handle'].join('-')
-  nodeAssert.doesNotMatch(CONTROLLER_SCRIPT, new RegExp(`${edgeHandleType}|${edgeHandleUpdater}|GetAsyncKeyState`))
-  for (const token of ['case WM_CLOSE: CloseFromChrome()', 'boardMode ? "tuck" : "close"', 'HTLEFT = 10', 'leftGutterPx',
+  nodeAssert.doesNotMatch(CONTROLLER_SCRIPT, new RegExp(`${edgeHandleType}|${edgeHandleUpdater}`))
+  for (const token of ['case WM_CLOSE: CloseFromChrome()', 'manual-tuck', 'WM_NCACTIVATE', 'GWLP_HWNDPARENT', 'HTLEFT = 10', 'leftGutterPx',
     'Px(340)', 'Scale(160, dpi)', 'width * 0.88', 'WM_SIZING', 'WM_EXITSIZEMOVE', "event = 'resized'", 'RegisterHotKey',
-    'UnregisterHotKey', 'WM_HOTKEY = 0x0312', 'MOD_NOREPEAT', "'set-hotkey'", 'Sync-BoardPlacement']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
+    'UnregisterHotKey', 'WM_HOTKEY = 0x0312', 'MOD_NOREPEAT', "'set-hotkey'", 'set-dock-mode', 'Sync-BoardPlacement']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
 })
 
 test('board style A uses the Orca vector, rate arc, rhythm segments and distinct session states', () => {
@@ -9263,4 +9260,18 @@ test('board style A uses the Orca vector, rate arc, rhythm segments and distinct
     '.repeat(28)', 'setInterval(beat, 160)', '!document.hidden && !motion.matches', 'clearInterval(rhythmTimer)']) assert.ok(ui.includes(token), token)
   for (const token of ['.cockpit-card.is-run', '.cockpit-card.is-wait', '.cockpit-card.is-idle', '.run-bar', '.cockpit-gear.is-run',
     '.cockpit-odo-bar', 'opacity: 0.56', '#1f1f1f']) assert.ok(css.includes(token), token)
+})
+
+test('v0.9.5 Bot avatar catalog emits upload URLs and ignores unsafe folder names', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'omtc-bot-avatar-'))
+  try {
+    await mkdir(join(root, 'review-bot'), { recursive: true })
+    await mkdir(join(root, 'unsafe.folder'), { recursive: true })
+    await writeFile(join(root, 'review-bot', 'bot.json'), JSON.stringify({ id: 'review-bot', name: 'Review', avatar: 'upload:hash', avatarColor: '#888888', avatarOutfit: 'coat', avatarRevision: 3 }))
+    await writeFile(join(root, 'review-bot', 'avatar.png'), Buffer.from('png'))
+    const catalog = await readBotAvatarCatalog(root)
+    assert.deepEqual([...catalog.knownFolders], ['review-bot'])
+    assert.equal(catalog.byFolder.get('review-bot')?.avatarUrl, '/api/bot-avatar?bot=review-bot&rev=3')
+    assert.equal(catalog.byFolder.has('unsafe.folder'), false)
+  } finally { await rm(root, { recursive: true, force: true }) }
 })

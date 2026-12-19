@@ -4,7 +4,7 @@ type BoardWorkspace = { id?: string; name?: string; path?: string; branch?: stri
 type BoardLedgerRow = SessionRow & { workspaceId?: string | null; workspacePath?: string | null }
 export type BoardTopologyInput = BoardQuery & { ledger: BoardLedgerRow[]; workspaces?: BoardWorkspace[]; liveAgents?: unknown[]; worktreePs?: unknown; workerList?: unknown; settings?: Pick<GlobalSettings, 'tpsYellowMin' | 'tpsGreenMin' | 'tpsBlueMin' | 'tpsRainbowMin' | 'contextRedlinePct'> & { tpsGaugeMax?: number; maxContextTokens?: number; maxTurnsInterval?: number }; windowState?: BoardWindowState; generatedAt?: number }
 type Entry = Record<string, unknown>
-const DEFAULT_WINDOW: BoardWindowState = { visible: false, drawerState: 'closed', pinned: false, handleArmed: false, width: 650, bounds: null }
+const DEFAULT_WINDOW: BoardWindowState = { visible: false, drawerState: 'closed', pinned: false, handleArmed: false, width: 650, height: 420, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, bounds: null }
 const entry = (value: unknown): Entry => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Entry : {}
 const stringValue = (value: unknown, fallback = ''): string => typeof value === 'string' && value.trim() ? value.trim() : fallback
 const numberValue = (value: unknown, fallback = 0): number => typeof value === 'number' && Number.isFinite(value) ? value : fallback
@@ -89,7 +89,6 @@ function addSession(counts: BoardCounts, row: BoardSessionNode, visible: boolean
 export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnapshot {
   const { settings, generatedAt = Date.now() } = input
   const lookup = boardIndex(input)
-  const idleLimit = Math.max(1, Math.floor(numberValue(input.idleLimit, 6)))
   const maxContext = Math.max(1, numberValue(settings?.maxContextTokens, 150000))
   const maxTurns = Math.max(1, numberValue(settings?.maxTurnsInterval, 40))
   const online = input.ledger.filter(row => boardOnline(row, generatedAt))
@@ -150,9 +149,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
     }
     const status = statusFor(row)
     const session = toBoardSession(row, rootId, nodeId, settings, row.effectiveRule?.maxContextTokens ?? maxContext, row.effectiveRule?.maxTurnsInterval ?? maxTurns)
-    const limit = Math.max(idleLimit, Math.floor(numberValue(input.expandedLimits?.[nodeId])))
-    const show = status !== 'idle' || (input.scope === 'all' && tree.idleCount < limit)
-    if (!show && input.scope === 'all') tree.hiddenIdleCount++
+    const show = true
     if (status !== 'idle') tree.isActive = true
     session.botName = botName
     addSession(tree, session, show)
@@ -166,7 +163,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   }
 
   for (const [id, tree] of worktrees) {
-    if (input.scope !== 'all' && !tree.isActive) { worktrees.delete(id); continue }
+    // Online idle sessions remain in the topology so the board never folds or hides them.
     const bot = bots.get(tree.rootId)
     if (bot) {
       bot.managedWorktreeCount++

@@ -156,7 +156,7 @@ test('MCP announces Harness tool changes from an atomic storage refresh and revo
 test('manifest MCP command locates installed files from an unrelated workspace with Content-Length frames', async () => {
   const temp = await mkdtemp(join(tmpdir(), 'omtc-mcp-installed-'))
   const dataDir = join(temp, 'user-data')
-  const plugin = 'local.token-dispatch-console'
+  const plugin = 'publisher.token-dispatch-console'
   const root = join(dataDir, 'plugins', plugin)
   const hash = 'f'.repeat(64)
   const install = join(root, hash)

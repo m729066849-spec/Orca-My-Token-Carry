@@ -11,6 +11,8 @@
     <section class="board-toolbar" aria-label="看板控制">
       <div class="board-summary" aria-live="polite"><span>运行 <b data-count="running">0</b></span><span>静默 <b data-count="waiting">0</b></span><span>空闲 <b data-count="idle">0</b></span><span>总吞吐 <b data-count="tps">0 tok/s</b></span></div>
       <div class="board-controls">
+        <div class="board-segment" aria-label="看板停靠模式"><button type="button" data-board-dock="horizontal" aria-pressed="true">横向</button><button type="button" data-board-dock="vertical" aria-pressed="false">竖向</button></div>
+        <div class="board-segment" aria-label="拓扑方向"><button type="button" data-board-direction="lr" aria-pressed="true">从左到右</button><button type="button" data-board-direction="tb" aria-pressed="false">从上到下</button></div>
         <div class="board-segment" aria-label="会话范围"><button type="button" data-board-scope="active" aria-pressed="true">仅运行中</button><button type="button" data-board-scope="all" aria-pressed="false">含空闲</button></div>
         <div class="board-segment" aria-label="卡片形态"><button type="button" data-board-card-mode="lod" aria-pressed="true">自动 LOD</button><button type="button" data-board-card-mode="telemetry" aria-pressed="false">双轨遥测</button><button type="button" data-board-card-mode="compact" aria-pressed="false">两行航显</button></div>
         <div class="board-zoom"><button type="button" data-board-zoom="out" aria-label="缩小">−</button><output data-board-zoom-readout>100%</output><button type="button" data-board-zoom="in" aria-label="放大">+</button><button type="button" data-board-zoom="fit">Fit</button></div>

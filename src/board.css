@@ -75,6 +75,9 @@ button { color: var(--text); font: inherit; cursor: pointer; }
 .board-node-bot { --rail: #eab664; border-left: 2px solid #eab664; }
 .board-node-worktree { --rail: #c4b69e; border-left: 2px solid #c4b69e; }
 .board-node .node-icon { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 6px; background: var(--well); color: var(--rail); }
+.bot-avatar { display: grid; place-items: center; flex: none; width: 28px; height: 28px; overflow: hidden; border: 1px solid #343434; border-radius: 6px; background: #101010; color: #c4b69e; }
+.bot-avatar svg, .bot-avatar img { display: block; width: 24px; height: 24px; object-fit: cover; }
+.is-vertical .board-node-bot .bot-avatar { border-radius: 50%; }
 .board-node .node-kind { color: var(--rail); background: color-mix(in srgb, var(--rail) 12%, transparent); border-color: color-mix(in srgb, var(--rail) 35%, transparent); }
 .board-node-bot .node-count { background: none; padding: 0; border: 0; }
 .board-node-bot .node-subline { justify-content: space-between; font-size: 9px; }

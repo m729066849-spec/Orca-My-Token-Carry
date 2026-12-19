@@ -30,8 +30,8 @@ import {
 import type { BoardQuery, BoardWindowState } from './protocol'
 import { boardOnline, buildBoardTopology, type BoardTopologyInput } from './board-topology'
 import {
-  createKernelBridge, normalizeCatalog, runOrcaJson,
-  type BotChatInfo, type InjectionScopeIndex, type KernelBridge, type KernelDeps, type TerminalIdentity
+  createKernelBridge, normalizeCatalog, readBotAvatarCatalog, runOrcaJson,
+  type BotAvatarMetadata, type BotChatInfo, type InjectionScopeIndex, type KernelBridge, type KernelDeps, type TerminalIdentity
 } from './kernel'
 import { readSessionLinks, type SessionLink } from './session-links'
 import {
@@ -545,21 +545,27 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let boardWindowState: BoardWindowState = awaitBoardState()
   let boardRevision = 0
   let boardCache: { at: number; worktreePs?: unknown; workerList?: unknown } = { at: 0 }
+  const orcaBotsDir = deps.orcaBotsDir ?? join(homedir(), '.orca', 'bots')
+  let botAvatarCatalog: Awaited<ReturnType<typeof readBotAvatarCatalog>> = { knownFolders: new Set(), byFolder: new Map<string, BotAvatarMetadata>() }
   let boardCacheFlight: Promise<void> | undefined
   function awaitBoardState(): BoardWindowState {
-    return { visible: false, drawerState: 'closed' as const, pinned: false, handleArmed: false, bounds: null }
+    return { visible: false, drawerState: 'closed' as const, pinned: false, handleArmed: false, width: 650, height: 420, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, bounds: null }
   }
   async function refreshBoardCache(): Promise<void> {
     if (now() - boardCache.at < 10_000 || boardCacheFlight) return boardCacheFlight ?? Promise.resolve()
     boardCacheFlight = (async () => {
       try {
         const cli = kernel.resolveCli()
-        const [worktreePs, workerList] = await Promise.all([
+        const [worktreePs, workerList, avatars] = await Promise.all([
           runOrcaJson(cli, ['worktree', 'ps', '--limit', '300', '--json'], 8_000, signal).catch(() => undefined),
-          runOrcaJson(cli, ['orchestration', 'worker-list', '--limit', '200', '--json'], 8_000, signal).catch(() => undefined)
+          runOrcaJson(cli, ['orchestration', 'worker-list', '--limit', '200', '--json'], 8_000, signal).catch(() => undefined),
+          readBotAvatarCatalog(orcaBotsDir).catch(() => ({ knownFolders: new Set<string>(), byFolder: new Map() }))
         ])
         if (JSON.stringify([worktreePs, workerList]) !== JSON.stringify([boardCache.worktreePs, boardCache.workerList])) boardSnapshots.clear()
         boardCache = { at: now(), worktreePs, workerList }
+        const avatarsChanged = JSON.stringify([...botAvatarCatalog.byFolder]) !== JSON.stringify([...avatars.byFolder])
+        botAvatarCatalog = avatars
+        if (avatarsChanged) boardSnapshots.clear()
       } finally { boardCacheFlight = undefined }
     })()
     return boardCacheFlight
@@ -585,6 +591,16 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       workspaces, settings: { ...globalSettings, maxContextTokens: config.maxContextTokens, maxTurnsInterval: config.maxTurnsInterval },
       worktreePs: boardCache.worktreePs, workerList: boardCache.workerList, generatedAt: boardRowsAt
     })
+    for (const bot of snapshot.bots) {
+      const folder = bot.botFolder?.replace(/\\/g, '/').split('/').filter(Boolean).at(-1)
+      const avatar = (folder && botAvatarCatalog.byFolder.get(folder)) || [...botAvatarCatalog.byFolder.values()].find(item => item.name === bot.botName)
+      if (!avatar) continue
+      bot.avatarUrl = avatar.avatarUrl ?? null
+      bot.mascotId = avatar.mascotId
+      bot.avatarColor = avatar.color
+      bot.avatarOutfit = avatar.outfit
+      bot.avatarRevision = avatar.revision
+    }
     snapshot.tpsGaugeMax = globalSettings.tpsGaugeMax
     snapshot.refetchHotMultiplier = globalSettings.refetchHotMultiplier
     // Elapsed times advance locally. Only a changed deadline needs a refresh.
@@ -608,6 +624,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }
   const floatingHttp = createFloatingHttpServer({
     ...bridge,
+    botAvatarDir: orcaBotsDir,
+    getKnownBotFolders: () => botAvatarCatalog.knownFolders,
     port: deps.floatingHttpPort,
     signal,
     getWindowState: () => windowState,
@@ -631,7 +649,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     bridge.events.emit('board.presentation', presentation())
   }
   boardWindow.onEvent(next => {
-    const prefsChanged = boardWindowState.pinned !== next.pinned || boardWindowState.width !== next.width
+    const prefsChanged = boardWindowState.pinned !== next.pinned || boardWindowState.width !== next.width ||
+      boardWindowState.height !== next.height || boardWindowState.dockMode !== next.dockMode
     const changed = boardWindowState.drawerState !== next.drawerState || boardWindowState.visible !== next.visible
     boardWindowState = next
     if (changed) pushPresentation()
@@ -641,7 +660,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   async function configureBoardHotkey(tuckOnStart = false) {
     if (signal.aborted || !boardWindow.setHotkey || (!deps.boardWindow && (process.platform !== 'win32' || deps.panelBridge || deps.floating))) return
     await ensureFloatingStarted()
-    await boardWindow.setHotkey(globalSettings.boardShortcut, boardWindowState.pinned, boardWindowState.width ?? 650)
+    await boardWindow.setHotkey(globalSettings.boardShortcut, boardWindowState.pinned, boardWindowState.dockMode ?? 'horizontal', boardWindowState.width ?? 650, boardWindowState.height ?? 420)
     if (tuckOnStart) boardWindowState = await boardWindow.tuck()
   }
   let botSyncStatus: BotSyncStatus = { syncedBots: 0, totalBots: 0, watching: false, lastError: null }
@@ -652,7 +671,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     updateStatus()
     bridge.events.emit('dispatch.botSync.changed', next)
   }
-  const botSync = createBotSync(deps.orcaBotsDir ?? join(homedir(), '.orca', 'bots'), () => committedBotText ?? null, publishBotSync)
+  const botSync = createBotSync(orcaBotsDir, () => committedBotText ?? null, publishBotSync)
   function liveRoutingOptions() {
     return catalog.source === 'live' && catalog.catalogVersion === LIVE_KERNEL_CATALOG_VERSION && catalog.agents.length
       ? { catalog, enforceLiveCatalog: true }
@@ -790,16 +809,16 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }
 
   function updateStatus(): void {
-    let running = 0, waiting = 0
+    let running = 0, needsCompactCount = 0
     for (const row of ledger) {
       if (row.botChatClosed || row.liveState === 'offline') continue
       if (row.isActivelyRunning || row.liveState === 'working' || row.liveState === 'blocked') running++
-      else if (row.needsCompact && toSessionRow(row).compactStatus === 'waiting_idle') waiting++
+      if (row.needsCompact) needsCompactCount++
     }
-    const boardText = '看板 · ' + (running ? running + ' 运行' : waiting ? waiting + ' 静默' : '空闲')
+    const boardText = String(running)
     if (boardStatusKey !== boardText && orca.host.has('statusBar.update')) {
       boardStatusKey = boardText
-      void orca.host.call('statusBar.update', { id: 'dispatch-board', text: boardText, tone: 'neutral' }).catch(error => {
+      void orca.host.call('statusBar.update', { id: 'dispatch-board', icon: 'activity', text: boardText, tone: 'neutral', tooltip: `${running} 运行会话` }).catch(error => {
         if (boardStatusKey === boardText) boardStatusKey = ''
         if (!signal.aborted) logError('statusBar.update', error)
       })
@@ -821,11 +840,11 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const status = floatingProgressVisible
       ? { text: 'omtc · 正在唤起悬浮窗…', tone: 'neutral' as const }
       : statusLine(highest, config)
-    const tooltip = compactAgents.map(agent => { const rule = rules()[agent]; return `${agent} ${rule.enabled ? tokenLabel(rule.maxContextTokens) + ' / ' + rule.maxTurnsInterval + '轮' : '已关闭'}` }).join(' · ') + ` · ${config.autoCompactEnabled ? '自动 /compact 开启' : '自动 /compact 关闭'}` + (config.botInjection.enabled ? ' · Bot 已同步 ' + botSyncStatus.syncedBots + '/' + botSyncStatus.totalBots : ' · Bot 注入已关闭') + (botSyncStatus.lastError ? ' · ' + botSyncStatus.lastError : '')
-    const key = `${status.text}|${status.tone}|${tooltip}`
+    const tooltip = `${status.text} · ${needsCompactCount} 个会话待 /compact · ` + compactAgents.map(agent => { const rule = rules()[agent]; return `${agent} ${rule.enabled ? tokenLabel(rule.maxContextTokens) + ' / ' + rule.maxTurnsInterval + '轮' : '已关闭'}` }).join(' · ') + ` · ${config.autoCompactEnabled ? '自动 /compact 开启' : '自动 /compact 关闭'}` + (config.botInjection.enabled ? ' · Bot 已同步 ' + botSyncStatus.syncedBots + '/' + botSyncStatus.totalBots : ' · Bot 注入已关闭') + (botSyncStatus.lastError ? ' · ' + botSyncStatus.lastError : '')
+    const key = `${needsCompactCount}|${tooltip}`
     if (key !== statusKey && orca.host.has('statusBar.update')) {
       statusKey = key
-      void orca.host.call('statusBar.update', { id: 'dispatch-guard', ...status, tooltip }).catch(error => {
+      void orca.host.call('statusBar.update', { id: 'dispatch-guard', icon: 'gauge', text: String(needsCompactCount), tone: status.tone, tooltip }).catch(error => {
         if (!signal.aborted) logError('statusBar.update', error)
         if (statusKey === key) statusKey = ''
       })
@@ -2388,6 +2407,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const saved = storedBoard as Partial<typeof boardWindowState>
       boardWindowState.pinned = saved.pinned === true
       if (typeof saved.width === 'number' && Number.isSafeInteger(saved.width) && saved.width >= 340 && saved.width <= 100000) boardWindowState.width = saved.width
+      if (typeof saved.height === 'number' && Number.isSafeInteger(saved.height) && saved.height >= 240 && saved.height <= 100000) boardWindowState.height = saved.height
+      boardWindowState.dockMode = saved.dockMode === 'vertical' ? 'vertical' : 'horizontal'
+      boardWindowState.directionByMode = { horizontal: saved.directionByMode?.horizontal === 'tb' ? 'tb' : 'lr', vertical: saved.directionByMode?.vertical === 'tb' ? 'tb' : 'lr' }
     }
     if (storedWindow != null && !(Number(object(storedWindow).heightVersion) >= 3)) await persistWindow(restoredWindow)
     injectionScopeIndex = kernel.readInjectionScopeIndex()
@@ -2744,12 +2766,27 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     await persistBoardState()
     return boardWindowState
   })
+  bridge.rpc.register('board.setDockMode', async input => {
+    if (!input || input.mode !== 'horizontal' && input.mode !== 'vertical') throw Object.assign(new Error('看板停靠模式无效'), { code: 'invalid_params' })
+    boardWindowState = boardWindow.setDockMode ? await boardWindow.setDockMode(input.mode) : { ...boardWindowState, dockMode: input.mode }
+    await persistBoardState()
+    return boardWindowState
+  })
+  bridge.rpc.register('board.setDirection', async input => {
+    if (!input || input.direction !== 'lr' && input.direction !== 'tb') throw Object.assign(new Error('看板拓扑方向无效'), { code: 'invalid_params' })
+    const mode = boardWindowState.dockMode === 'vertical' ? 'vertical' : 'horizontal'
+    boardWindowState = { ...boardWindowState, directionByMode: { ...(boardWindowState.directionByMode ?? { horizontal: 'lr', vertical: 'lr' }), [mode]: input.direction } }
+    await persistBoardState()
+    pushPresentation()
+    return boardWindowState
+  })
   bridge.rpc.register('board.openNode', async (input, { signal: requestSignal }) => {
     if (!input || input.kind !== 'session' && input.kind !== 'worktree' && input.kind !== 'bot') throw Object.assign(new Error('看板目标无效'), { code: 'invalid_params' })
     await ready
     const row = input.kind === 'session' ? byKey.get(input.key) : undefined
     let opened: OpenSessionResult = { ok: false, reason: 'not_found', hint: '看板目标已更新，请刷新后重试' }
     if (input.kind === 'session' && row && boardOnline(toSessionRow(row), now())) {
+      await boardWindow.prepareJump?.()
       opened = await openSession({ key: input.key }, requestSignal)
     } else if (input.kind === 'worktree' || input.kind === 'bot') {
       const node = input.kind === 'bot' ? boardBots.get(input.id) : boardTrees.get(input.id)
@@ -2757,6 +2794,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         ? workspaceLookup(workspaces)([node.homeWorktreeId], node.botFolder)
         : workspaceLookup(workspaces)([node.worktreeId], node.workspacePath))
       if (workspace && orca.host.has('workspace.open')) {
+        await boardWindow.prepareJump?.()
         const result = await orca.host.call('workspace.open', { workspaceId: workspace.id }, { signal: requestSignal })
         if (result.opened) opened = { ok: true, mode: 'opened_workspace', hint: '已打开工作树' }
       }

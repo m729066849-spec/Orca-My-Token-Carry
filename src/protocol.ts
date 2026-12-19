@@ -977,6 +977,8 @@ export type OpenSessionResult = { ok: boolean; mode?: 'focused_chat' | 'focused_
 export type BoardScopeMode = 'active' | 'all'
 export type BoardQuery = { scope?: BoardScopeMode; idleLimit?: number; expandedLimits?: Record<string, number> }
 export type BoardCardMode = 'lod' | 'telemetry' | 'compact'
+export type BoardDockMode = 'horizontal' | 'vertical'
+export type BoardDirection = 'lr' | 'tb'
 
 type BoardPresentation = { windowState: BoardWindowState; globalSettings: GlobalSettings; revision: number }
 export type BoardWindowState = {
@@ -985,6 +987,9 @@ export type BoardWindowState = {
   pinned: boolean
   handleArmed: boolean
   width?: number
+  height?: number
+  dockMode?: BoardDockMode
+  directionByMode?: { horizontal: BoardDirection; vertical: BoardDirection }
   bounds?: { x: number; y: number; width: number; height: number } | null
 }
 
@@ -1011,6 +1016,11 @@ export type BoardBotNode = BoardCounts & {
   managedWorktreeCount: number
   homeWorktreeId: string | null
   botFolder: string | null
+  avatarUrl?: string | null
+  mascotId?: string
+  avatarColor?: string
+  avatarOutfit?: string
+  avatarRevision?: string | number
   hasRedlineAlert: boolean
 }
 
@@ -1136,6 +1146,8 @@ declare module 'orca' {
     'board.tuckWindow': { output: BoardWindowState }
     'board.closeWindow': { output: BoardWindowState }
     'board.setPinned': { input: { pinned: boolean }; output: BoardWindowState }
+    'board.setDockMode': { input: { mode: BoardDockMode }; output: BoardWindowState }
+    'board.setDirection': { input: { direction: BoardDirection }; output: BoardWindowState }
     'board.openNode': { input: BoardOpenNodeRequest; output: BoardOpenNodeResult }
     'guard.rules.patch': { input: { agent: CompactAgent; patch: Partial<CompactRule>; expectedRevision?: number; mutationId?: string }; output: GuardRulesResult }
     'guard.rules.reset': { input: { agent: CompactAgent; expectedRevision?: number; mutationId?: string }; output: GuardRulesResult }

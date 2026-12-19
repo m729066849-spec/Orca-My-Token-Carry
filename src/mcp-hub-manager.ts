@@ -7,6 +7,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readdirSync,
   renameSync,
   unlinkSync,
   watch,
@@ -1187,8 +1188,10 @@ function resolveDefaultHubScriptPath(explicitPath?: string): string {
 
   const data = env.ORCA_USER_DATA_PATH || (env.APPDATA && join(env.APPDATA, 'orca'))
   if (data) {
-    const pluginRoot = join(data, 'plugins', 'local.token-dispatch-console')
+    const pluginId = (() => { try { return JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'orca-plugin.json'), 'utf8')).id } catch { return '' } })()
+    const pluginRoot = (() => { try { for (const entry of readdirSync(join(data, 'plugins'), { withFileTypes: true })) { if (!entry.isDirectory()) continue; const root = join(data, 'plugins', entry.name); try { const hash = readFileSync(join(root, 'current'), 'utf8').trim(); const manifest = JSON.parse(readFileSync(join(root, hash, 'orca-plugin.json'), 'utf8')); if (manifest.id === pluginId || entry.name.endsWith('.' + pluginId)) return root } catch {} } } catch {} return '' })()
     try {
+      if (!pluginRoot) throw new Error('plugin_not_found')
       const hash = readFileSync(join(pluginRoot, 'current'), 'utf8').trim()
       if (/^[a-f0-9]{64}$/.test(hash)) {
         const installed = join(pluginRoot, hash, 'mcp', 'omtc-mcp-hub.mjs')
@@ -1203,7 +1206,8 @@ function resolveDefaultHubScriptPath(explicitPath?: string): string {
 function resolveDefaultDataDir(explicitDir?: string): string {
   if (explicitDir && explicitDir.trim()) return explicitDir.trim()
   const base = env.ORCA_USER_DATA_PATH?.trim() || join(env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'orca')
-  return join(base, 'plugins-data', 'local.token-dispatch-console')
+  const pluginId = (() => { try { return JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'orca-plugin.json'), 'utf8')).id } catch { return basename(dirname(fileURLToPath(import.meta.url))) } })()
+  return join(base, 'plugins-data', env.ORCA_PLUGIN_KEY?.trim() || pluginId)
 }
 
 async function defaultProcessSnapshot(signal?: AbortSignal): Promise<McpProcessRow[]> {

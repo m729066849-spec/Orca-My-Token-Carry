@@ -139,7 +139,7 @@ function iconSvg(key, cls = '') {
 const AGENT_BRAND_ANTIGRAVITY_URI = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAABYlBMVEVHcEw5iPw2i/IziPztaDo3ifeJwGA6iPhkhug3ifjtVEg6ivgujO00h/8wivRztHQ0iftrgdLrhy41ifA0iPs+mMJNrp7rWEgwifjgryrcVmJ4wXDiUlmPeMCGxWK3w0FhprPZVmJato0pktxVjflCqKqjbqeLxWKQeL/opSZBp6z1Uj3Xuy01ifwwiPg1h/87if8wh/wvivRCiv4vi+8zktxNjPsvjek1ltEwj+Q5nMTwV0BDpK9Rg+hZifJ5e8tMq6C7ZHk+h/k2h/nOW2lXsJBAn7mGdrx1vG9dgd1Jh/SebZ3lU07meDlitoKuZo1kfszdWlOgvlBWk69wgttBhe/Ia14/iOTaZ01Cj87gpSxzfbOHdqeVcaxMh9O7uz90loxwiKFah77GelWfrVdToKGSe4uud2+kcIXlky6Sm22+qENyp37Mh0iHq2pfpo6tmVeuh2LSszGJhonJlkKWi3VeO12PAAAALXRSTlMARBro/o/8f/1lxVMt8q79vAf6/cv6i23YVBo4QcePmg6TzuC5S3QaM6re4bufpM1dAAADxklEQVRYhZ2X+T9iURTAXz2VVIQYxowxY4wxM7wShWwVSrIvlchStopR+P/n3O0t3tqcH933/d5zzj339sFxBjE40dOz3dbxwegbI/z09AEE221tsf9STJyC4IEIYh2t83+aTVEAht+t8l+aRPC4TVJoNYfBi4tms3b6+voIhjw2fG1JcAFRq9WwoJxv2wdB7GMrBcgE5e18Pr8fy7ZSxPgBRKVSe35+fmyUy2VsiMU+WU8A85UKCBpIcAKCbDZrOYURkkDlqfpcbSDDyUl+HxmspjB84HQ6nyCq1epbo3F3d0INVlNwyniIO2RYW0OGbkv8kNOZTnd1ddXr9cvLt5e3WzDEicHanRjGfB3zl5cvL7e39/fxeBwMFmvA/E79LwQIrmSGtX0rwzSUTqd3dtYBv7k5PLyCOEOGXWywUEP3MObXAUcCMBSvzs62qMFKDV0if4ji+rpYLIJhaxcbzPlxzK+uLi5ubBz2AS8z7MbXzGepX+L7+gqFAjLsIcM5TsL8Un9T8oVSqbS3t7dSTFGDqYDxCwtzc8DnmCGVOscGs4MckvjC3OzsbC6XWyqVNsFAFLs/zFog7Y/w+RwyLG1Khs9mLZDx8/PRaDSHFZugoAZjvlvOR6Mzvb29x8fHS0s4CWRInf80FIwp+RlqOMaGoxWkMG5Cv5Kfnp5KJpMJ0QCKlHETfsl5wKeQIJkARYYYQGHEj0j8DOGxAAyZDBja25HAqAlj8v0RHgqFiAAZlrHhyGXUAjUPIYiG5XZQGDWhT1F/iPKCMCk3tOs/rXbF/qGQz+9wu12dvDAZDCbCCSRACpuuwE3nj/C8h/3dFhCCwWA4HIlEkMGhK+iU56/4zI0F4Qwx6AogAbw/4t3KJRsxkBzsOrxXxqvOSm5wa9EQDjpAwHeqV11YgAyR7zqCUfEAfFrLAZZCJKJ9kHapgZoHZReLiHi01jmX2AC/doYu0aBdwyi7QSG9LvvENmiterUnQB50GsLaNTjEG6A/6zwzaBXJTlA9AlLYBGYYUa15WAJJfZ7jBphBvcsAK0BvzHB4BWRACtUKK4A34jnOzwzv9/GzBPQvOw67QA3vNvIyPmDMw2ERQTCsPMkA8NPoDdObISl8NAdFCh46gkZHyMImCEQh/7aX8gPmPLxbzCBl20l+RKwUwIpACrFfbsZr31JVeAVqoJfGy34E9F/bd+GhBgEPg53xGs+YXriYAU0NT/PXeUW0w8EM3Zyr9f3lOTg4fqq1+lm4icDHEd7kBmiFF58mz9n40IDL2r8yqiQCvN/+D+aPcPZ+RgT3AAAAAElFTkSuQmCC'
 
 const AGENT_BRAND_ICONS = {
-  claude: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#888888" fill-rule="nonzero" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>',
+  claude: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#D97757" fill-rule="nonzero" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>',
   codex: '<svg viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/></svg>',
   antigravity: `<img class="agent-brand-img" src="${AGENT_BRAND_ANTIGRAVITY_URI}" alt="" aria-hidden="true" draggable="false" />`
 }
@@ -1072,19 +1072,19 @@ const COCKPIT_CX = 74
 const COCKPIT_CY = 62
 
 const TPS_ZONES = [
-  { id: 'red', label: '低速', min: 0, max: 40, color: '#8c8c8c', arc: [-210, -163.5], idx: 0, isRainbow: false },
-  { id: 'yellow', label: '标准', min: 40, max: 90, color: '#999999', arc: [-160.5, -115.5], idx: 1, isRainbow: false },
-  { id: 'green', label: '流畅', min: 90, max: 150, color: '#a8a8a8', arc: [-112.5, -67.5], idx: 2, isRainbow: false },
-  { id: 'blue', label: '极速', min: 150, max: 300, color: '#a8a8a8', arc: [-64.5, -19.5], idx: 3, isRainbow: false },
-  { id: 'rainbow', label: '狂暴', min: 300, max: 480, color: '#999999', arc: [-16.5, 30], idx: 4, isRainbow: true }
+  { id: 'red', label: '低速', min: 0, max: 40, color: '#918a80', arc: [-210, -163.5], idx: 0, isRainbow: false },
+  { id: 'yellow', label: '标准', min: 40, max: 90, color: '#baa98e', arc: [-160.5, -115.5], idx: 1, isRainbow: false },
+  { id: 'green', label: '流畅', min: 90, max: 150, color: '#d9bd8c', arc: [-112.5, -67.5], idx: 2, isRainbow: false },
+  { id: 'blue', label: '极速', min: 150, max: 300, color: '#eeb863', arc: [-64.5, -19.5], idx: 3, isRainbow: false },
+  { id: 'rainbow', label: '狂暴', min: 300, max: 480, color: '#fae8c0', arc: [-16.5, 30], idx: 4, isRainbow: true }
 ]
 
 const TPS_IDLE_ZONE = { id: 'idle', label: '待机', color: '#737373', idx: -1, isRainbow: false }
 
 const CTX_CROWN_ZONES = [
-  { id: 'cruise', color: '#888888', arc: [-210, -43.5], idx: 0 },
-  { id: 'amber', color: '#999999', arc: [-40.5, -7.5], idx: 1 },
-  { id: 'redline', color: '#8c8c8c', arc: [-4.5, 30], idx: 2 }
+  { id: 'cruise', color: '#b0a89c', arc: [-210, -43.5], idx: 0 },
+  { id: 'amber', color: '#eab664', arc: [-40.5, -7.5], idx: 1 },
+  { id: 'redline', color: '#e2725b', arc: [-4.5, 30], idx: 2 }
 ]
 
 function finitePositive(value) {
@@ -1196,21 +1196,22 @@ function formatGaugeTpsValue(value) {
   return v >= 100 ? String(Math.round(v)) : v.toFixed(1)
 }
 
-function renderTpsGaugeSvg(row, uid, settings) {
+function renderTpsGaugeSvg(row, uid, settings, isIdle = false) {
   const cfg = getActiveCockpitSettings(settings)
   const isWorking = row?.liveState === 'working'
   const effTps = finitePositive(row?.effectiveTps)
   const lastTps = finitePositive(row?.lastHopTps)
   const primaryTps = isWorking ? (lastTps ?? effTps) : (effTps ?? lastTps)
-  const zone = classifyTpsZone(primaryTps, cfg)
-  const ratio = mapTpsToRatio(primaryTps, cfg)
-  const needleDeg = mapTpsToDeg(primaryTps, cfg)
+  const dialTps = isIdle ? null : primaryTps
+  const zone = classifyTpsZone(dialTps, cfg)
+  const ratio = mapTpsToRatio(dialTps, cfg)
+  const needleDeg = mapTpsToDeg(dialTps, cfg)
   const activeStroke = zone.isRainbow ? `url(#${uid}-tps-rainbow)` : zone.color
   const sweepFill = zone.isRainbow ? `url(#${uid}-tps-rainbow)` : `url(#${uid}-tps-sweep)`
 
   const crownPaths = TPS_ZONES.map(seg => {
-    const stroke = seg.isRainbow ? `url(#${uid}-tps-rainbow)` : seg.color
-    const opacity = zone.idx >= seg.idx ? '0.96' : '0.24'
+    const stroke = isIdle ? TPS_IDLE_ZONE.color : seg.isRainbow ? `url(#${uid}-tps-rainbow)` : seg.color
+    const opacity = zone.idx >= seg.idx ? '0.98' : '0.46'
     return `<path d="${describeArc(COCKPIT_CX, COCKPIT_CY, 50, seg.arc[0], seg.arc[1])}" fill="none" stroke="${stroke}" stroke-width="3.6" stroke-linecap="butt" opacity="${opacity}"/>`
   }).join('')
 
@@ -1254,7 +1255,7 @@ function renderTpsGaugeSvg(row, uid, settings) {
   const bayText = isWorking
     ? `均 ${formatGaugeTpsValue(effTps)} · ${precTag}`
     : `末 ${formatGaugeTpsValue(lastTps)} · ${precTag}`
-  const oledBorder = primaryTps !== null ? activeStroke : 'rgba(255,255,255,0.1)'
+  const oledBorder = dialTps !== null ? activeStroke : 'rgba(255,255,255,0.1)'
 
   return `
     <svg class="cockpit-svg cockpit-tps-svg" viewBox="0 0 148 106" role="img" aria-label="TPS 转速码表 ${esc(formatGaugeTpsValue(primaryTps))} tok/s ${esc(zone.label)}" data-tps-zone="${zone.id}">
@@ -1264,13 +1265,11 @@ function renderTpsGaugeSvg(row, uid, settings) {
           <stop offset="62%" stop-color="#121212"/>
           <stop offset="100%" stop-color="#0c0c0c"/>
         </radialGradient>
-        <linearGradient id="${uid}-tps-rainbow" x1="0%" y1="100%" x2="100%" y2="0%">
-          <stop offset="0%" stop-color="#888888"/>
-          <stop offset="25%" stop-color="#999999"/>
-          <stop offset="50%" stop-color="#b0b0b0"/>
-          <stop offset="75%" stop-color="#a8a8a8"/>
-          <stop offset="100%" stop-color="#999999"/>
-        </linearGradient>
+        ${isIdle ? '' : `<linearGradient id="${uid}-tps-rainbow" x1="0%" y1="100%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#e6be72"/>
+          <stop offset="52%" stop-color="#fae8c0"/>
+          <stop offset="100%" stop-color="#fffaf0"/>
+        </linearGradient>`}
         <radialGradient id="${uid}-tps-sweep" cx="74" cy="62" r="46" gradientUnits="userSpaceOnUse">
           <stop offset="56%" stop-color="${zone.color}" stop-opacity="0.05"/>
           <stop offset="100%" stop-color="${zone.color}" stop-opacity="0.28"/>
@@ -1285,17 +1284,17 @@ function renderTpsGaugeSvg(row, uid, settings) {
       ${ticksHtml}
       ${labelsHtml}
       ${avgDiamondHtml}
-      <polygon class="cockpit-needle" points="${describeFloatingNeedle(COCKPIT_CX, COCKPIT_CY, 27.2, 49.5, 1.9, needleDeg)}" fill="${primaryTps !== null ? '#f0f0f0' : '#555555'}" stroke="${primaryTps !== null ? (zone.isRainbow ? '#999999' : zone.color) : '#404040'}" stroke-width="0.65" stroke-linejoin="round"/>
-      <circle cx="74" cy="62" r="26.5" fill="#0e0e0e" stroke="${oledBorder}" stroke-opacity="${primaryTps !== null ? '0.48' : '1'}" stroke-width="0.9"/>
+      <polygon class="cockpit-needle" points="${describeFloatingNeedle(COCKPIT_CX, COCKPIT_CY, 27.2, 49.5, 1.9, needleDeg)}" fill="${dialTps !== null ? '#faf8f5' : '#555555'}" stroke="${dialTps !== null ? zone.color : '#404040'}" stroke-width="0.65" stroke-linejoin="round"/>
+      <circle cx="74" cy="62" r="26.5" fill="#0e0e0e" stroke="${oledBorder}" stroke-opacity="${dialTps !== null ? '0.48' : '1'}" stroke-width="0.9"/>
       <text x="74" y="47.5" class="cockpit-oled-tag" text-anchor="middle">${isWorking && lastTps !== null ? 'LIVE' : 'AVG'}</text>
-      <text x="74" y="63.5" class="cockpit-oled-val" text-anchor="middle" fill="${primaryTps !== null ? '#f0f0f0' : '#737373'}">${esc(formatGaugeTpsValue(primaryTps))}</text>
-      <text x="74" y="74.5" class="cockpit-oled-sub" text-anchor="middle" fill="${primaryTps !== null ? zone.color : '#737373'}">tok/s · ${esc(zone.label)}</text>
+      <text x="74" y="63.5" class="cockpit-oled-val" text-anchor="middle" fill="${dialTps !== null ? '#faf8f5' : '#737373'}">${esc(formatGaugeTpsValue(primaryTps))}</text>
+      <text x="74" y="74.5" class="cockpit-oled-sub" text-anchor="middle" fill="${dialTps !== null ? zone.color : '#737373'}">tok/s · ${esc(zone.label)}</text>
       <text x="74" y="98" class="cockpit-bay-text" text-anchor="middle">${esc(bayText)}</text>
     </svg>
   `
 }
 
-function renderContextGaugeSvg(row, uid, settings) {
+function renderContextGaugeSvg(row, uid, settings, isIdle = false) {
   const cfg = getActiveCockpitSettings(settings)
   const redlinePct = cfg.contextRedlinePct
   const redlineRatio = redlinePct / 100
@@ -1321,7 +1320,7 @@ function renderContextGaugeSvg(row, uid, settings) {
     : (currentCtx > 0 && peakCtx > 0 ? Math.min(1, clampedRatio * (peakCtx / currentCtx)) : 0)
   const peakDeg = COCKPIT_START_DEG + peakRatio * COCKPIT_SPAN_DEG
   const tone = row?.waterlineTone
-  const activeIdx = (tone === 'danger' || rawRatio >= redlineRatio || row?.needsCompact)
+  const activeIdx = isIdle ? -1 : (tone === 'danger' || rawRatio >= redlineRatio || row?.needsCompact)
     ? 2
     : (tone === 'warning' || rawRatio >= warnRatio)
       ? 1
@@ -1329,8 +1328,8 @@ function renderContextGaugeSvg(row, uid, settings) {
   const activeColor = activeIdx >= 0 ? dynamicCrownZones[activeIdx].color : '#555555'
 
   const crownPaths = dynamicCrownZones.map(seg => {
-    const opacity = activeIdx >= seg.idx ? '0.96' : '0.24'
-    return `<path d="${describeArc(COCKPIT_CX, COCKPIT_CY, 50, seg.arc[0], seg.arc[1])}" fill="none" stroke="${seg.color}" stroke-width="3.6" stroke-linecap="butt" opacity="${opacity}"/>`
+    const opacity = activeIdx >= seg.idx ? '0.98' : '0.46'
+    return `<path d="${describeArc(COCKPIT_CX, COCKPIT_CY, 50, seg.arc[0], seg.arc[1])}" fill="none" stroke="${isIdle ? TPS_IDLE_ZONE.color : seg.color}" stroke-width="3.6" stroke-linecap="butt" opacity="${opacity}"/>`
   }).join('')
 
   const sweepPath = clampedRatio > 0.005
@@ -1398,10 +1397,10 @@ function renderContextGaugeSvg(row, uid, settings) {
       ${ticksHtml}
       ${labelsHtml}
       ${peakCursorHtml}
-      <polygon class="cockpit-needle" points="${describeFloatingNeedle(COCKPIT_CX, COCKPIT_CY, 27.2, 49.5, 1.9, needleDeg)}" fill="${clampedRatio > 0 ? '#f0f0f0' : '#555555'}" stroke="${clampedRatio > 0 ? activeColor : '#404040'}" stroke-width="0.65" stroke-linejoin="round"/>
+      <polygon class="cockpit-needle" points="${describeFloatingNeedle(COCKPIT_CX, COCKPIT_CY, 27.2, 49.5, 1.9, needleDeg)}" fill="${!isIdle && clampedRatio > 0 ? '#faf8f5' : '#555555'}" stroke="${!isIdle && clampedRatio > 0 ? activeColor : '#404040'}" stroke-width="0.65" stroke-linejoin="round"/>
       <circle cx="74" cy="62" r="26.5" fill="#0e0e0e" stroke="${oledBorder}" stroke-opacity="${activeIdx >= 0 ? '0.48' : '1'}" stroke-width="0.9"/>
       <text x="74" y="47.5" class="cockpit-oled-tag" text-anchor="middle">${rawRatio >= 1 ? 'REDLINE' : 'CTX'}</text>
-      <text x="74" y="63.5" class="cockpit-oled-val cockpit-oled-ctx-val" text-anchor="middle" fill="${clampedRatio > 0 ? '#f0f0f0' : '#737373'}">${esc(currentLabel)}</text>
+      <text x="74" y="63.5" class="cockpit-oled-val cockpit-oled-ctx-val" text-anchor="middle" fill="${!isIdle && clampedRatio > 0 ? '#faf8f5' : '#737373'}">${esc(currentLabel)}</text>
       <text x="74" y="74.5" class="cockpit-oled-sub" text-anchor="middle" fill="${activeIdx >= 0 ? activeColor : '#737373'}">${esc(limitLabel)}</text>
       <text x="74" y="98" class="cockpit-bay-text cockpit-peak-bay" text-anchor="middle">${esc(peakLabel)}</text>
     </svg>
@@ -1600,7 +1599,7 @@ function renderCockpitCardParts(row, mode = 'overview', idx = 0) {
     ${headerHtml}
     <div class="cockpit-cluster">
       ${clientEmblemHtml}
-      <div class="cockpit-dial cockpit-dial-tps">${renderTpsGaugeSvg(row, uid)}</div>
+      <div class="cockpit-dial cockpit-dial-tps">${renderTpsGaugeSvg(row, uid, gs, isIdle)}</div>
       <div class="cockpit-center">
         <div class="cockpit-gear ${gear.cls}">
           <span class="cockpit-gear-dot"></span>
@@ -1625,7 +1624,7 @@ function renderCockpitCardParts(row, mode = 'overview', idx = 0) {
           </div>
         </div>
       </div>
-      <div class="cockpit-dial cockpit-dial-ctx">${renderContextGaugeSvg(row, uid)}</div>
+      <div class="cockpit-dial cockpit-dial-ctx">${renderContextGaugeSvg(row, uid, gs, isIdle)}</div>
     </div>
     <div class="cockpit-odo">
       <div class="cockpit-odo-top">
@@ -3973,14 +3972,14 @@ function renderOrcaMemorySplitHtml(summary) {
   const mainBytes = hasAppSplit ? rawMain : 0
   const otherTermBytes = rawOther + rawTerminal
   const segments = [
-    { key: 'agent', label: 'Agent 会话', bytes: agentBytes, color: '#999999', tip: `Agent 进程树实占 ${fmtBytes(agentBytes)}` },
-    { key: 'renderer', label: '界面与网页渲染', bytes: rendererBytes, color: '#a8a8a8', tip: `Orca UI 与浏览器渲染进程 ${fmtBytes(rendererBytes)}` },
-    { key: 'main', label: '主进程', bytes: mainBytes, color: '#a8a8a8', tip: `Orca 主进程 ${fmtBytes(mainBytes)}` },
+    { key: 'agent', label: 'Agent 会话', bytes: agentBytes, color: '#d9bd8c', tip: `Agent 进程树实占 ${fmtBytes(agentBytes)}` },
+    { key: 'renderer', label: '界面与网页渲染', bytes: rendererBytes, color: '#9e9589', tip: `Orca UI 与浏览器渲染进程 ${fmtBytes(rendererBytes)}` },
+    { key: 'main', label: '主进程', bytes: mainBytes, color: '#6e6a64', tip: `Orca 主进程 ${fmtBytes(mainBytes)}` },
     {
       key: 'other_terminal',
       label: '终端与辅助服务',
       bytes: otherTermBytes,
-      color: '#999999',
+      color: '#78c2b4',
       tip: `GPU/网络/辅助 ${fmtBytes(rawOther)} · 托管终端 ${fmtBytes(rawTerminal)}`
     }
   ]

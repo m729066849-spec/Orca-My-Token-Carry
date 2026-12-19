@@ -150,7 +150,7 @@
       const status = edge.node.status, active = status !== 'idle'
       animated ||= active
       ctx.beginPath()
-      ctx.strokeStyle = status === 'running' ? '#34d399' : active ? '#f59e0b' : '#454545'
+      ctx.strokeStyle = status === 'running' ? '#78c2b4' : status === 'waiting_idle' ? '#eab664' : status === 'blocked' ? '#e2725b' : '#343434'
       ctx.lineWidth = (active ? 1.7 : 1.2) / scale
       ctx.setLineDash(active ? [5, 7] : [])
       ctx.lineDashOffset = motion.matches ? 0 : -time / (status === 'running' ? 52 : 104)

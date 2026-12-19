@@ -512,7 +512,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.9.1')
+  assert.equal(manifest.version, '0.9.2')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -4786,8 +4786,11 @@ test('v0.6.0 renders isomorphic seven-layer cockpit cards across overview and gu
     assert.match(html, /class="cockpit-svg cockpit-tps-svg" viewBox="0 0 148 106"/)
     assert.match(html, /class="cockpit-svg cockpit-ctx-svg" viewBox="0 0 148 106"/)
     assert.match(html, /data-tps-zone="rainbow"/)
-    assert.match(html, /#888888/)
-    assert.match(html, /#999999/)
+    const platinum = html.match(/<linearGradient id="[^"]+-tps-rainbow"[^>]*>([\s\S]*?)<\/linearGradient>/)?.[1] || ''
+    assert.match(platinum, /offset="0%" stop-color="#e6be72"/)
+    assert.match(platinum, /offset="52%" stop-color="#fae8c0"/)
+    assert.match(platinum, /offset="100%" stop-color="#fffaf0"/)
+    assert.match(html, /<radialGradient id="[^"]+-ctx-sweep"[^>]*>\s*<stop offset="56%" stop-color="#b0a89c"/)
     assert.match(html, /cockpit-avg-diamond/)
     assert.match(html, /cockpit-peak-cursor/)
     assert.match(html, /峰 540\.0k/)
@@ -4812,6 +4815,57 @@ test('v0.6.0 renders isomorphic seven-layer cockpit cards across overview and gu
   }
   const combined = [...overviewIds, ...guardIds]
   assert.equal(new Set(combined).size, combined.length, 'SVG defs IDs must never collide across overview and guard')
+})
+
+test('Braun instruments keep neutral shells and dim both idle dials even with historical TPS', () => {
+  const panel = readFileSync('src/panel.css', 'utf8')
+  const board = readFileSync('src/board.css', 'utf8')
+  const source = readFileSync('src/panel-ui.js', 'utf8').replace(/void boot\(\)\s*$/, '')
+  const panelRoot = panel.match(/:root\s*\{([^}]+)\}/)?.[1] || ''
+  const boardRoot = board.match(/:root\s*\{([^}]+)\}/)?.[1] || ''
+  const boardTones = board.match(/^#board-root\s*\{([^}]+)\}/m)?.[1] || ''
+  const neutral = /^#([\da-f]{2})\1\1$/i
+  for (const name of ['background', 'app-canvas', 'card', 'popover', 'panel-surface', 'secondary',
+    'muted', 'accent', 'primary', 'foreground', 'muted-foreground', 'ring']) {
+    const value = panelRoot.match(new RegExp('--' + name + ':\\s*([^;]+);'))?.[1] || ''
+    assert.match(value, neutral, name)
+  }
+  const shellColors = boardRoot.match(/#[\da-f]+\b/gi) || []
+  assert.ok(shellColors.length >= 10)
+  for (const color of shellColors) assert.match(color, neutral)
+  for (const css of [panelRoot, boardTones]) {
+    for (const token of ['run: #78c2b4', 'warn: #eab664', 'err: #e2725b', 'info: #c4b69e']) {
+      assert.ok(css.includes('--omtc-tone-' + token), token)
+    }
+  }
+  for (const asset of [panel, board, source]) assert.equal(/#(?:f43f5e|a855f7|38bdf8)\b/i.test(asset), false)
+
+  const api = runInNewContext(source + '\n;({ renderCockpitCard, renderSettingsPreviewGaugeHtml })', { structuredClone })
+  const row = {
+    key: 'claude:braun', agent: 'claude', title: 'Braun', updatedAt: Date.now(),
+    effectiveTps: 320, lastHopTps: 365, currentContext: 95_000, peakContext: 98_000,
+    effectiveRule: { ...DEFAULT_COMPACT_RULES_BY_AGENT.claude, maxContextTokens: 100_000 }
+  }
+  const running: string = api.renderCockpitCard({ ...row, running: true, liveState: 'working' })
+  const tps = running.match(/<svg class="cockpit-svg cockpit-tps-svg"[\s\S]*?<\/svg>/)?.[0] || ''
+  const ctx = running.match(/<svg class="cockpit-svg cockpit-ctx-svg"[\s\S]*?<\/svg>/)?.[0] || ''
+  for (const color of ['#918a80', '#baa98e', '#d9bd8c', '#eeb863', '#e6be72', '#fae8c0', '#fffaf0']) {
+    assert.ok(tps.includes(color) && board.includes(color) && panel.includes(color), color)
+  }
+  for (const color of ['#b0a89c', '#eab664', '#e2725b']) assert.ok(ctx.includes(color) && board.includes(color), color)
+  assert.match(running, /data-brand-agent="claude"[^>]*><svg[^>]*><path fill="#D97757"/)
+  assert.match(api.renderSettingsPreviewGaugeHtml({}, 365), /data-tps-zone="rainbow"/)
+
+  const idle: string = api.renderCockpitCard({ ...row, running: false, isActivelyRunning: false, liveState: 'done' })
+  assert.match(idle, /P · IDLE/)
+  assert.match(idle, /data-tps-zone="idle"/)
+  const dials = idle.match(/<svg class="cockpit-svg [^>]+>[\s\S]*?<\/svg>/g) || []
+  assert.equal(dials.length, 2)
+  for (const dial of dials) {
+    assert.match(dial, /class="cockpit-oled-val[^"]*"[^>]*fill="#737373"/)
+    assert.equal(dial.includes('opacity="0.98"'), false)
+    for (const color of dial.match(/#[\da-f]{6}\b/gi) || []) assert.match(color, neutral)
+  }
 })
 
 test('v0.6.0 waiting_idle keeps stable cockpit signature and patches countdown nodes in place without replacing DOM identity', () => {
@@ -7162,7 +7216,7 @@ test('v0.7.0 UI vm sandbox: 2-row panel-nav, 4-segment breakdown, 6-category + s
   assert.match(sessionList.innerHTML, /cockpit-client-emblem" data-cockpit-client="codex"/)
   assert.match(sessionList.innerHTML, /M9\.205 8\.658v-2\.26c0/)
   assert.match(sessionList.innerHTML, /cockpit-client-emblem" data-cockpit-client="claude"/)
-  assert.match(sessionList.innerHTML, /#888888/)
+  assert.match(sessionList.innerHTML, /data-brand-agent="claude"[^>]*><svg[^>]*><path fill="#D97757"/)
 
   // Requirement #4: Guard tab unselected default -> collapsed editor + all 3 clients shown -> click codex expands + filters -> click again collapses + restores all 3
   assert.equal(api.state.guardSelectedAgent, null)
@@ -7239,10 +7293,10 @@ test('v0.7.0 UI vm sandbox: 2-row panel-nav, 4-segment breakdown, 6-category + s
   api.setActiveTab('memory')
   const memView = rootDoc.querySelector('[data-memory-view="1"]')!
   assert.match(memView.innerHTML, /data-memory-breakdown="1"/)
-  assert.match(memView.innerHTML, /#999999/)
-  assert.match(memView.innerHTML, /#a8a8a8/)
-  assert.match(memView.innerHTML, /#a8a8a8/)
-  assert.match(memView.innerHTML, /#999999/)
+  assert.match(memView.innerHTML, /data-memory-legend="agent"[^>]*>[^]*?background:#d9bd8c/)
+  assert.match(memView.innerHTML, /data-memory-legend="renderer"[^>]*>[^]*?background:#9e9589/)
+  assert.match(memView.innerHTML, /data-memory-legend="main"[^>]*>[^]*?background:#6e6a64/)
+  assert.match(memView.innerHTML, /data-memory-legend="other_terminal"[^>]*>[^]*?background:#78c2b4/)
   for (const cat of ['all', 'chat', 'worker', 'terminal', 'browser_tab', 'worktree_holdout']) {
     assert.ok(memView.innerHTML.includes(`data-memory-category="${cat}"`), `Missing category ${cat}`)
   }

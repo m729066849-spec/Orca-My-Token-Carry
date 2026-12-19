@@ -16,7 +16,7 @@
   --muted-foreground: #acacac;
   --accent: #373737;
   --accent-foreground: #f0f0f0;
-  --destructive: #888888;
+  --destructive: #e2725b;
   --border: rgba(255, 255, 255, 0.08);
   --menu-border-default: rgba(255, 255, 255, 0.10);
   --input: rgba(255, 255, 255, 0.15);
@@ -41,29 +41,42 @@
   --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "SF Mono", SFMono-Regular, "Cascadia Mono", "Cascadia Code", Menlo, Consolas, ui-monospace, "Microsoft YaHei", monospace;
 
-  /* Orca semantic status tokens */
-  --status-success: #b0b0b0;
-  --status-warning: #a0a0a0;
-  --tone-ok: var(--status-success);
-  --tone-ok-bg: color-mix(in srgb, var(--status-success) 14%, transparent);
-  --tone-warn: var(--status-warning);
-  --tone-warn-bg: color-mix(in srgb, var(--status-warning) 15%, transparent);
-  --tone-danger: var(--destructive);
-  --tone-danger-bg: color-mix(in srgb, var(--destructive) 16%, transparent);
-  --tone-info: #888888;
-  --tone-info-bg: color-mix(in srgb, var(--tone-info) 15%, transparent);
-  --tone-purple: #9a9a9a;
+  /* Instrument and status colors */
+  --omtc-tone-run: #78c2b4;
+  --omtc-tone-run-bg: rgba(120, 194, 180, 0.16);
+  --omtc-tone-run-bd: rgba(120, 194, 180, 0.42);
+  --omtc-tone-warn: #eab664;
+  --omtc-tone-warn-bg: rgba(234, 182, 100, 0.16);
+  --omtc-tone-warn-bd: rgba(234, 182, 100, 0.44);
+  --omtc-tone-err: #e2725b;
+  --omtc-tone-err-bg: rgba(226, 114, 91, 0.16);
+  --omtc-tone-err-bd: rgba(226, 114, 91, 0.48);
+  --omtc-tone-info: #c4b69e;
+  --omtc-tone-info-bg: rgba(196, 182, 158, 0.15);
+  --omtc-tone-info-bd: rgba(196, 182, 158, 0.38);
+
+  --status-success: #78c2b4;
+  --status-warning: #eab664;
+  --tone-ok: #78c2b4;
+  --tone-ok-bg: var(--omtc-tone-run-bg);
+  --tone-warn: #eab664;
+  --tone-warn-bg: var(--omtc-tone-warn-bg);
+  --tone-danger: #e2725b;
+  --tone-danger-bg: var(--omtc-tone-err-bg);
+  --tone-info: #c4b69e;
+  --tone-info-bg: var(--omtc-tone-info-bg);
+  --tone-purple: #d9bd8c;
   --tone-purple-bg: color-mix(in srgb, var(--tone-purple) 16%, transparent);
-  --tone-accent-bg: color-mix(in srgb, var(--primary) 12%, transparent);
+  --tone-accent-bg: rgba(217, 189, 140, 0.14);
 
   /* 7 occupancy colors */
-  --occ-file_read: #888888;
-  --occ-search_grep: #a8a8a8;
-  --occ-shell_logs: #999999;
-  --occ-large_payload: #888888;
-  --occ-code_edit: #b8b8b8;
-  --occ-reasoning_reply: #9a9a9a;
-  --occ-prompt_system: #737373;
+  --occ-file_read: #9a9286;
+  --occ-search_grep: #d4b888;
+  --occ-shell_logs: #eeb863;
+  --occ-large_payload: #e2725b;
+  --occ-code_edit: #78c2b4;
+  --occ-reasoning_reply: #b89f82;
+  --occ-prompt_system: #6e6a64;
 }
 
 *, *::before, *::after {
@@ -189,8 +202,9 @@ html, body {
 }
 
 .guard-toggle[aria-checked="true"] {
-  border-color: var(--floating-border-default);
-  color: var(--fg);
+  background: var(--omtc-tone-run);
+  border-color: var(--omtc-tone-run);
+  color: #141414;
 }
 
 @keyframes spin {
@@ -281,9 +295,15 @@ html, body {
 }
 
 .tabbar .tab-badge#guard-alert-count {
-  background: color-mix(in srgb, var(--tone-danger) 24%, transparent);
-  color: var(--tone-danger);
-  border-color: color-mix(in srgb, var(--tone-danger) 38%, transparent);
+  background: var(--omtc-tone-warn-bg);
+  color: var(--omtc-tone-warn);
+  border-color: var(--omtc-tone-warn-bd);
+}
+
+.tabbar .tab-badge#routing-unmatched-tab-badge {
+  background: var(--omtc-tone-err-bg);
+  color: var(--omtc-tone-err);
+  border-color: var(--omtc-tone-err-bd);
 }
 
 /* Main scrollable content */
@@ -727,9 +747,9 @@ html, body {
   gap: 10px;
   margin: 0 0 12px;
   padding: 9px 11px;
-  border: 1px solid #6a6a6a;
-  background: #242424;
-  color: #d0d0d0;
+  border: 1px solid var(--omtc-tone-err-bd);
+  background: var(--omtc-tone-err-bg);
+  color: var(--omtc-tone-err);
 }
 
 .routing-align-banner.hidden {
@@ -737,7 +757,7 @@ html, body {
 }
 
 .routing-align-banner .muted-text {
-  color: #b0b0b0;
+  color: var(--omtc-tone-info);
 }
 
 .filter-selects {
@@ -810,9 +830,9 @@ html, body {
 }
 
 .live-dot.working {
-  background: var(--tone-info);
+  background: var(--omtc-tone-run);
   opacity: 1;
-  box-shadow: 0 0 0 3px var(--tone-info-bg);
+  box-shadow: 0 0 0 3px var(--omtc-tone-run-bg);
 }
 
 .live-dot.done, .live-dot.waiting {
@@ -990,9 +1010,9 @@ html, body {
 }
 
 .token-breakdown-legend strong { display: block; }
-.token-part.cached { background: var(--tone-info); }
-.token-part.fresh { background: var(--tone-ok); }
-.token-part.output { background: var(--tone-purple); }
+.token-part.cached { background: #787268; }
+.token-part.fresh { background: #d9bd8c; }
+.token-part.output { background: #78c2b4; }
 
 .breakdown-grid {
   display: grid;
@@ -1186,13 +1206,13 @@ html, body {
 }
 
 .toggle input:checked + .toggle-track {
-  background: var(--primary);
-  border-color: var(--primary);
+  background: var(--omtc-tone-run);
+  border-color: var(--omtc-tone-run);
 }
 
 .toggle input:checked + .toggle-track::after {
   transform: translateX(16px);
-  background: var(--primary-fg);
+  background: #141414;
 }
 
 .toggle.sm input:checked + .toggle-track::after {
@@ -3023,37 +3043,38 @@ html, body {
 }
 
 .cockpit-gear.gear-run {
-  background: rgba(56, 189, 248, 0.13);
-  border-color: rgba(56, 189, 248, 0.34);
-  color: #a8a8a8;
+  background: var(--omtc-tone-run-bg);
+  border-color: var(--omtc-tone-run-bd);
+  color: var(--omtc-tone-run);
 }
 
 .cockpit-gear.gear-run .cockpit-gear-dot {
-  background: #a8a8a8;
-  box-shadow: 0 0 6px rgba(56, 189, 248, 0.75);
+  background: var(--omtc-tone-run);
+  box-shadow: 0 0 6px var(--omtc-tone-run-bd);
   animation: cockpitPulse 1.4s ease-in-out infinite;
 }
 
 .cockpit-gear.gear-warn {
-  background: rgba(245, 158, 11, 0.14);
-  border-color: rgba(245, 158, 11, 0.36);
-  color: #999999;
+  background: var(--omtc-tone-warn-bg);
+  border-color: var(--omtc-tone-warn-bd);
+  color: var(--omtc-tone-warn);
 }
 
 .cockpit-gear.gear-warn .cockpit-gear-dot {
-  background: #999999;
-  box-shadow: 0 0 6px rgba(245, 158, 11, 0.7);
+  background: var(--omtc-tone-warn);
+  box-shadow: 0 0 6px var(--omtc-tone-warn-bd);
   animation: cockpitPulse 1.6s ease-in-out infinite;
 }
 
 .cockpit-gear.gear-block {
-  background: rgba(239, 68, 68, 0.14);
-  border-color: rgba(239, 68, 68, 0.34);
-  color: #a0a0a0;
+  background: var(--omtc-tone-err-bg);
+  border-color: var(--omtc-tone-err-bd);
+  color: var(--omtc-tone-err);
 }
 
 .cockpit-gear.gear-block .cockpit-gear-dot {
-  background: #8c8c8c;
+  background: var(--omtc-tone-err);
+  box-shadow: 0 0 6px var(--omtc-tone-err-bd);
 }
 
 .cockpit-gear.gear-idle {
@@ -3117,15 +3138,15 @@ html, body {
   display: block;
   height: 100%;
   border-radius: var(--radius-xs);
-  background: #a8a8a8;
+  background: #d9bd8c;
 }
 
 .cockpit-turn-fill.is-warm {
-  background: #999999;
+  background: var(--omtc-tone-warn);
 }
 
 .cockpit-turn-fill.is-hot {
-  background: #8c8c8c;
+  background: var(--omtc-tone-err);
 }
 
 .cockpit-odo {
@@ -3282,7 +3303,8 @@ html, body {
 }
 
 .low-power-render .cockpit-gear.gear-run .cockpit-gear-dot,
-.low-power-render .cockpit-gear.gear-warn .cockpit-gear-dot {
+.low-power-render .cockpit-gear.gear-warn .cockpit-gear-dot,
+.low-power-render .cockpit-gear.gear-block .cockpit-gear-dot {
   box-shadow: none;
   animation: none;
 }
@@ -3389,12 +3411,12 @@ html, body {
   border-radius: var(--radius-xs);
 }
 
-.settings-band-seg.band-red { background: #8c8c8c; }
-.settings-band-seg.band-yellow { background: #999999; }
-.settings-band-seg.band-green { background: #a8a8a8; }
-.settings-band-seg.band-blue { background: #a8a8a8; }
+.settings-band-seg.band-red { background: #918a80; }
+.settings-band-seg.band-yellow { background: #baa98e; }
+.settings-band-seg.band-green { background: #d9bd8c; }
+.settings-band-seg.band-blue { background: #eeb863; }
 .settings-band-seg.band-rainbow {
-  background: linear-gradient(90deg, #888888 0%, #999999 25%, #b0b0b0 50%, #a8a8a8 75%, #999999 100%);
+  background: linear-gradient(90deg, #e6be72 0%, #fae8c0 52%, #fffaf0 100%);
 }
 
 .settings-band-ticks {

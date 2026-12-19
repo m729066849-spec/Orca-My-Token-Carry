@@ -480,7 +480,7 @@ export function createFloatingHttpServer(options: {
     const mode = req.headers['sec-fetch-mode']
     if (closing || !host || req.headers.host !== host || req.method === 'OPTIONS' ||
       (req.headers.origin !== undefined && req.headers.origin !== origin) ||
-      (site !== 'same-origin' && site !== 'none') ||
+      (site !== undefined && site !== 'same-origin' && site !== 'none') ||
       (mode !== undefined && mode !== 'cors' && mode !== 'same-origin' && mode !== 'navigate' && mode !== 'no-cors')) {
       return forbidden()
     }
@@ -493,22 +493,31 @@ export function createFloatingHttpServer(options: {
       if (query.size !== 1 || candidate.length !== token.length || !timingSafeEqual(candidate, token)) return forbidden()
       const now = Date.now()
       expireSessions(now)
-      const sid = randomBytes(24).toString('hex')
-      sessions.set(sid, now + SESSION_SECONDS * 1000)
+      const session = token.toString()
+      sessions.set(session, now + SESSION_SECONDS * 1000)
       res.writeHead(303, {
-        'Set-Cookie': `omtc_sid=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_SECONDS}`,
+        'Set-Cookie': [
+          `omtc_session=${session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_SECONDS}`,
+          'omtc_session=; HttpOnly; SameSite=Strict; Path=/board; Max-Age=0'
+        ],
         Location: boardLaunch ? '/board' : '/'
       }).end()
       return
     }
-    const sid = /(?:^|;\s*)omtc_sid=([a-f0-9]{48})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1]
     expireSessions(Date.now())
-    if (!sid || !sessions.has(sid)) return forbidden()
+    const session = (req.headers.cookie ?? '').split(';').map(part => {
+      const separator = part.indexOf('=')
+      if (separator < 0 || part.slice(0, separator).trim() !== 'omtc_session') return undefined
+      const candidate = Buffer.from(part.slice(separator + 1).trim())
+      return candidate.length === token.length && timingSafeEqual(candidate, token) && sessions.has(candidate.toString())
+        ? candidate.toString() : undefined
+    }).find(Boolean)
+    if (!session) return forbidden()
 
     if (req.method === 'POST' && target === '/api/rpc') return handleRpc(req, res)
     if (req.method !== 'GET') return forbidden()
     switch (target) {
-      case '/api/events': return subscribeSse(res, sid)
+      case '/api/events': return subscribeSse(res, session)
       case '/shim.js': return sendText(res, 'text/javascript', SHIM)
       case '/': {
         const html = await readFile(join(assetDir, 'panel.html'), 'utf8')
@@ -1781,6 +1790,24 @@ function Find-EdgeWindow {
   return [IntPtr]::Zero
 }
 
+function Stop-ProfileEdge {
+  $edgeProcesses = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -OperationTimeoutSec 2 | Where-Object {
+    [OmtcWindow]::UsesProfile($_.CommandLine, $ProfileDir)
+  })
+  foreach ($process in $edgeProcesses) {
+    Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction SilentlyContinue
+  }
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  do {
+    $remaining = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -OperationTimeoutSec 2 | Where-Object {
+      [OmtcWindow]::UsesProfile($_.CommandLine, $ProfileDir)
+    })
+    if (-not $remaining.Count) { return }
+    Start-Sleep -Milliseconds 50
+  } while ($watch.ElapsedMilliseconds -lt 3000)
+  throw 'edge_profile_busy'
+}
+
 function Get-Snapshot {
   $window = if ($script:hostWindow) { $script:hostWindow.Handle } else { [IntPtr]::Zero }
   $snapshot = @{
@@ -1999,14 +2026,8 @@ try {
   # The lock is held by the controller process so it releases on forced exit.
   # A PID left after acquiring the lock belongs to an earlier controller.
   $profileLock = [IO.File]::Open("$ProfileDir.lock", [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-  if ([IO.File]::Exists($pidFile)) {
-    Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -OperationTimeoutSec 2 | ForEach-Object {
-      if ([OmtcWindow]::UsesProfile($_.CommandLine, $ProfileDir)) {
-        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-      }
-    }
-    [IO.File]::Delete($pidFile)
-  }
+  Stop-ProfileEdge
+  if ([IO.File]::Exists($pidFile)) { [IO.File]::Delete($pidFile) }
   [IO.File]::WriteAllText($pidFile, (@{ psPid = $PID; profileDir = $ProfileDir } | ConvertTo-Json -Compress))
   [Console]::WriteLine('{"event":"ready"}')
   $commandInput = [OmtcInput]::new()

@@ -316,20 +316,22 @@ function fakeFloatingController() {
 
 function fakeBoardWindowController(): { controller: BoardWindowController; calls: Record<string, number>; resize(width: number): void } {
   let state: BoardWindowState = { visible: false, drawerState: 'closed', pinned: false, handleArmed: false, bounds: null }
-  const calls = { open: 0, tuck: 0, close: 0, setPinned: 0, afterJump: 0, dispose: 0 }
+  const calls = { open: 0, tuck: 0, close: 0, setPinned: 0, setHotkey: 0, afterJump: 0, dispose: 0 }
+  let hotkey: { shortcut: string; pinned: boolean; width: number } | undefined
   const listeners = new Set<(next: typeof state) => void>()
   const update = (patch: Partial<typeof state>) => { state = { ...state, ...patch }; for (const listener of listeners) listener(state); return state }
   const controller: BoardWindowController = {
     async open() { calls.open++; return update({ visible: true, drawerState: 'expanded', handleArmed: true }) },
     async tuck() { calls.tuck++; return update({ visible: false, drawerState: 'tucked', handleArmed: true }) },
     async close() { calls.close++; return update({ visible: false, drawerState: 'closed', handleArmed: false, bounds: null }) },
+    async setHotkey(shortcut, pinned, width) { calls.setHotkey++; hotkey = { shortcut, pinned, width }; return update({ width, pinned, visible: false, drawerState: 'tucked', handleArmed: Boolean(shortcut) }) },
     async setPinned(pinned) { calls.setPinned++; return update({ pinned }) },
     async getState() { return state },
     async afterJump() { calls.afterJump++; return state.pinned ? update({ visible: true, drawerState: 'expanded' }) : update({ visible: false, drawerState: 'tucked' }) },
     onEvent(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
     async dispose() { calls.dispose++ }
   }
-  return { controller, calls, resize(width) { update({ width }) } }
+  return { controller, calls, get hotkey() { return hotkey }, resize(width) { update({ width }) } }
 }
 
 async function createFixture(options?: {
@@ -656,6 +658,24 @@ if ($raw.Contains('WS_EX_' + 'APPWINDOW')) { throw 'Legacy outer Edge frame is s
     ], { input: CONTROLLER_SCRIPT, encoding: 'utf8', windowsHide: true, timeout: 10_000 })
     assert.equal(parsed.status, 0, parsed.error?.message ?? parsed.stderr)
 
+    const csharp = CONTROLLER_SCRIPT.match(/\$source = @'\r?\n([\s\S]*?)\r?\n'@/)![1]
+    const profileCheck = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition ([Console]::In.ReadToEnd())
+$profile = [IO.Path]::Combine($env:TEMP, 'omtc profile exact')
+$command = '"msedge.exe" "--user-data-dir=' + $profile + '" --app="http://127.0.0.1/board?token=test"'
+if (-not [OmtcWindow]::UsesProfile($command, $profile)) { throw 'Exact user-data-dir was not recognized' }
+if ([OmtcWindow]::UsesProfile($command, $profile + '.other')) { throw 'A prefix path was incorrectly recognized' }
+$urlOnly = '"msedge.exe" "--app=http://127.0.0.1/' + $profile + '"'
+if ([OmtcWindow]::UsesProfile($urlOnly, $profile)) { throw 'A profile-like URL was incorrectly recognized' }
+`
+    const matchedProfile = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+      Buffer.from(profileCheck, 'utf16le').toString('base64')
+    ], { input: csharp, encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+    assert.equal(matchedProfile.status, 0, matchedProfile.error?.message ?? matchedProfile.stderr)
+    assert.ok(CONTROLLER_SCRIPT.indexOf('  Stop-ProfileEdge\n') > CONTROLLER_SCRIPT.indexOf('$profileLock = [IO.File]::Open'))
+    assert.ok(CONTROLLER_SCRIPT.indexOf('  Stop-ProfileEdge\n') < CONTROLLER_SCRIPT.indexOf('[IO.File]::WriteAllText($pidFile'))
+
     const directory = await mkdtemp(join(tmpdir(), 'omtc-floating-ready-'))
     const profileDir = join(directory, 'profile')
     const pidFile = `${profileDir}.pid.json`
@@ -737,13 +757,14 @@ type FloatingHttp = ReturnType<typeof main.createWorker>['floatingHttp']
 
 async function floatingCookie(http: FloatingHttp) {
   const response = await fetch(http.launchUrl, { headers: { 'Sec-Fetch-Site': 'none' }, redirect: 'manual' })
-  const cookie = response.headers.get('set-cookie') ?? ''
+  const cookies = response.headers.getSetCookie()
   assert.equal(response.status, 303)
   assert.equal(response.headers.get('location'), '/')
-  assert.match(cookie, /^omtc_sid=[0-9a-f]{48}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=86400$/)
+  assert.match(cookies[0] ?? '', /^omtc_session=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=86400$/)
+  assert.equal(cookies[1], 'omtc_session=; HttpOnly; SameSite=Strict; Path=/board; Max-Age=0')
   assert.equal(response.headers.get('access-control-allow-origin'), null)
   await response.text()
-  return cookie.split(';')[0]!
+  return cookies[0]!.split(';')[0]!
 }
 
 async function readEventStream(http: FloatingHttp, cookie: string) {
@@ -788,15 +809,20 @@ test('loopback HTTP authenticates its whitelist and fans out RPC and SSE on an e
       assert.equal(response.headers.get('access-control-allow-credentials'), null)
     }
     await deny(await post('dispatch.get'))
-    await deny(await post('dispatch.get', {}, { Cookie: 'omtc_sid=' + 'a'.repeat(48) }))
+    await deny(await post('dispatch.get', {}, { Cookie: 'omtc_session=' + 'a'.repeat(64) }))
     for (const token of ['bad', 'z'.repeat(64)]) {
       await deny(await fetch(`${http.origin}/?token=${token}`, { headers: browserHeaders, redirect: 'manual' }))
     }
     await deny(await fetch(http.launchUrl, { headers: { ...browserHeaders, Origin: 'http://evil.example' }, redirect: 'manual' }))
     const cookie = await floatingCookie(http)
     const headers = { ...browserHeaders, Cookie: cookie }
+    const duplicateCookies = { Cookie: 'omtc_session=stale; ' + cookie }
+    assert.equal((await fetch(`${http.origin}/board`, { headers: duplicateCookies })).status, 200)
+    assert.equal((await fetch(`${http.origin}/board.css`, { headers: duplicateCookies })).status, 200)
+    assert.equal((await post('dispatch.get', {}, duplicateCookies)).status, 200)
+    assert.equal((await fetch(`${http.origin}/board`, { headers: { Cookie: cookie } })).status, 200)
     await deny(await post('dispatch.get', {}, { Cookie: cookie, Origin: 'http://evil.example' }))
-    await deny(await fetch(http.origin, { headers: { Cookie: cookie } }))
+    assert.equal((await fetch(http.origin, { headers: { Cookie: cookie } })).status, 200)
     await deny(await fetch(http.origin, { headers: { ...headers, 'Sec-Fetch-Site': 'cross-site' } }))
     await deny(await fetch(`${http.origin}/api/rpc`, { method: 'OPTIONS', headers }))
     await deny(await fetch(`${http.origin}/unknown`, { headers }))
@@ -9034,10 +9060,13 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
     const http = runtime.floatingHttp
     const launch = new URL(http.launchUrl)
     launch.pathname = '/board'
-    const response = await fetch(launch, { headers: browserHeaders, redirect: 'manual' })
+    const response = await fetch(launch, { headers: { ...browserHeaders, Cookie: 'omtc_session=stale' }, redirect: 'manual' })
     assert.equal(response.status, 303)
     assert.equal(response.headers.get('location'), '/board')
-    const html = await (await fetch(http.origin + '/board', { headers: { ...browserHeaders, Cookie: response.headers.get('set-cookie')!.split(';')[0] } })).text()
+    const cookies = response.headers.getSetCookie()
+    assert.match(cookies[0] ?? '', /^omtc_session=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=86400$/)
+    assert.equal(cookies[1], 'omtc_session=; HttpOnly; SameSite=Strict; Path=/board; Max-Age=0')
+    const html = await (await fetch(http.origin + '/board', { headers: { ...browserHeaders, Cookie: cookies[0]!.split(';')[0]! } })).text()
     assert.ok(html.includes('<title>' + http.title + '-board</title>'))
     assert.ok(html.includes('/shim.js') && html.indexOf('/shim.js') < html.indexOf('/board-ui.js'))
     const pinned = await worker.request('board.setPinned', { pinned: true })
@@ -9074,6 +9103,27 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
     await worker.command('dispatch.toggleBoard')
     await new Promise(resolve => setImmediate(resolve))
     assert.equal((await board.controller.getState()).drawerState, 'tucked')
+  } finally { await worker.deactivate() }
+})
+
+test('board startup restores shortcut and width while forcing the window tucked', async () => {
+  const board = fakeBoardWindowController()
+  const { worker, host } = await createFixture({
+    storage: {
+      boardWindow: { visible: true, drawerState: 'expanded', pinned: true, width: 812 },
+      globalSettings: { boardShortcut: 'Ctrl+Shift+F8' }
+    },
+    boardWindow: board.controller
+  })
+  try {
+    await worker.request('board.getState')
+    for (let attempt = 0; attempt < 50 && !board.calls.tuck; attempt++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(board.calls.setHotkey, 1)
+    assert.ok(board.calls.tuck > 0)
+    assert.deepEqual(board.hotkey, { shortcut: 'Ctrl+Shift+F8', pinned: true, width: 812 })
+    assert.equal((await board.controller.getState()).visible, false)
+    assert.equal((await board.controller.getState()).drawerState, 'tucked')
+    assert.equal((host.data().storage.boardWindow as unknown as BoardWindowState).width, 812)
   } finally { await worker.deactivate() }
 })
 

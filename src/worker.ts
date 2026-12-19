@@ -638,10 +638,11 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (prefsChanged) void persistBoardState()
     publishBoard()
   })
-  async function configureBoardHotkey() {
+  async function configureBoardHotkey(tuckOnStart = false) {
     if (signal.aborted || !boardWindow.setHotkey || (!deps.boardWindow && (process.platform !== 'win32' || deps.panelBridge || deps.floating))) return
     await ensureFloatingStarted()
     await boardWindow.setHotkey(globalSettings.boardShortcut, boardWindowState.pinned, boardWindowState.width ?? 650)
+    if (tuckOnStart) boardWindowState = await boardWindow.tuck()
   }
   let botSyncStatus: BotSyncStatus = { syncedBots: 0, totalBots: 0, watching: false, lastError: null }
   let committedBotText: string | null | undefined
@@ -2466,8 +2467,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     masterEpoch++
     applyConfig({ ...config, autoCompactEnabled: false })
     logError('自动压缩配置初始化', error)
-  }).then(() => refreshHost(true))
-  void ready.then(configureBoardHotkey).catch(error => logError('看板快捷键启动', error))
+  }).then(() => refreshHost(true)).then(async () => {
+    try { await configureBoardHotkey(true) } catch (error) { logError('看板快捷键启动', error) }
+  })
   scheduleScan(2000)
   void localCatalogReady.then(() => {
     if (!signal.aborted) void syncKernelModels()

@@ -163,7 +163,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   }
 
   for (const [id, tree] of worktrees) {
-    // Online idle sessions remain in the topology so the board never folds or hides them.
+    // The default board shows every online session, including idle chats.
     const bot = bots.get(tree.rootId)
     if (bot) {
       bot.managedWorktreeCount++

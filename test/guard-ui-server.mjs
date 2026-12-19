@@ -151,7 +151,7 @@ const guardBotsDir = process.env.ORCA_BOTS_DIR || join(homedir(), '.orca', 'bots
 const knownBotFolders = new Set(['research-bot'])
 let revision = 1
 const boardStarted = Date.now()
-let boardWindow = { width: 650, visible: true, drawerState: 'expanded', pinned: false, handleArmed: false, bounds: null }
+let boardWindow = { width: 650, height: 420, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, visible: true, drawerState: 'expanded', pinned: false, handleArmed: false, bounds: null }
 let boardSize = 4
 let idleOnly = false
 let boardRevision = 0
@@ -922,6 +922,17 @@ function request(name, input) {
   if (name === 'board.tuckWindow') return changeBoard('tucked')
   if (name === 'board.closeWindow') return changeBoard('tucked')
   if (name === 'board.setPinned') return changeBoard(boardWindow.drawerState, Boolean(input?.pinned))
+  if (name === 'board.setDockMode') {
+    boardWindow = { ...boardWindow, dockMode: input?.mode === 'vertical' ? 'vertical' : 'horizontal' }
+    pushPresentation()
+    return boardWindow
+  }
+  if (name === 'board.setDirection') {
+    const mode = boardWindow.dockMode === 'vertical' ? 'vertical' : 'horizontal'
+    boardWindow = { ...boardWindow, directionByMode: { ...boardWindow.directionByMode, [mode]: input?.direction === 'tb' ? 'tb' : 'lr' } }
+    pushPresentation()
+    return boardWindow
+  }
   if (name === 'board.openNode') {
     const all = boardState('all', { idleLimit: boardSize })
     const row = all.sessions.find(item => item.key === input?.key)

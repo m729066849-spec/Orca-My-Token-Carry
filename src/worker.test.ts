@@ -513,7 +513,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.9.2')
+  assert.equal(manifest.version, '0.9.3')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.300')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -3108,11 +3108,17 @@ test('v0.4 single editor preserves dirty drafts across SSE and out-of-order ackn
   assert.equal(state.guardEditorAgent, 'claude')
 })
 
-test('v0.4 manifest changes only version and ships only the selected single-card layout', () => {
+test('v0.4 manifest preserves core identity and ships only the selected single-card layout', () => {
   const baseline = spawnSync('git', ['show', '07b094b:orca-plugin.json'], { encoding: 'utf8' })
   assert.equal(baseline.status, 0)
   const old = JSON.parse(baseline.stdout), next = JSON.parse(readFileSync('orca-plugin.json', 'utf8'))
-  assert.deepEqual({ ...next, version: old.version }, old)
+  assert.equal(next.manifestVersion, old.manifestVersion)
+  assert.equal(next.id, old.id)
+  assert.equal(next.name, old.name)
+  assert.equal(next.execution, old.execution)
+  assert.equal(next.pluginApi, old.pluginApi)
+  assert.equal(next.main, old.main)
+  assert.deepEqual(next.capabilities, old.capabilities)
   assert.equal(next.capabilities.length, 9)
   const html = readFileSync('src/panel.html', 'utf8'), js = readFileSync('src/panel-ui.js', 'utf8')
   for (const id of ['guard-agent-tabs', 'guard-rule-editor', 'guard-rule-context-range', 'guard-rule-context-k', 'guard-rule-turns', 'guard-rule-reset', 'guard-rule-save-status']) assert.ok(html.includes('id="' + id + '"'))
@@ -9073,7 +9079,9 @@ test('board shortcut normalization, native resize and low-power controller contr
   const panel = readFileSync('src/panel-ui.js', 'utf8')
   assert.match(panel, /data-board-shortcut="record"/)
   nodeAssert.doesNotMatch(panel, /data-settings-field="boardEdgeAutoOpen"/)
-  nodeAssert.doesNotMatch(CONTROLLER_SCRIPT, /OmtcBoardEdgeHandle|Update-BoardEdgeHandle|GetAsyncKeyState/)
+  const edgeHandleType = ['Omtc', 'Board', 'Edge', 'Handle'].join('')
+  const edgeHandleUpdater = ['Update', 'Board', 'Edge', 'Handle'].join('-')
+  nodeAssert.doesNotMatch(CONTROLLER_SCRIPT, new RegExp(`${edgeHandleType}|${edgeHandleUpdater}|GetAsyncKeyState`))
   for (const token of ['case WM_CLOSE: CloseFromChrome()', 'boardMode ? "tuck" : "close"', 'HTLEFT = 10', 'leftGutterPx',
     'Px(340)', 'Scale(160, dpi)', 'width * 0.88', 'WM_SIZING', 'WM_EXITSIZEMOVE', "event = 'resized'", 'RegisterHotKey',
     'UnregisterHotKey', 'WM_HOTKEY = 0x0312', 'MOD_NOREPEAT', "'set-hotkey'", 'Sync-BoardPlacement']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)

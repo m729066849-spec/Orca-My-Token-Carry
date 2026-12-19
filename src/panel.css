@@ -16,7 +16,7 @@
   --muted-foreground: #acacac;
   --accent: #373737;
   --accent-foreground: #f0f0f0;
-  --destructive: #ff6568;
+  --destructive: #888888;
   --border: rgba(255, 255, 255, 0.08);
   --menu-border-default: rgba(255, 255, 255, 0.10);
   --input: rgba(255, 255, 255, 0.15);
@@ -42,27 +42,27 @@
   --font-mono: "SF Mono", SFMono-Regular, "Cascadia Mono", "Cascadia Code", Menlo, Consolas, ui-monospace, "Microsoft YaHei", monospace;
 
   /* Orca semantic status tokens */
-  --status-success: #86efac;
-  --status-warning: #eab308;
+  --status-success: #b0b0b0;
+  --status-warning: #a0a0a0;
   --tone-ok: var(--status-success);
   --tone-ok-bg: color-mix(in srgb, var(--status-success) 14%, transparent);
   --tone-warn: var(--status-warning);
   --tone-warn-bg: color-mix(in srgb, var(--status-warning) 15%, transparent);
   --tone-danger: var(--destructive);
   --tone-danger-bg: color-mix(in srgb, var(--destructive) 16%, transparent);
-  --tone-info: #54a2ff;
+  --tone-info: #888888;
   --tone-info-bg: color-mix(in srgb, var(--tone-info) 15%, transparent);
-  --tone-purple: #a685ff;
+  --tone-purple: #9a9a9a;
   --tone-purple-bg: color-mix(in srgb, var(--tone-purple) 16%, transparent);
   --tone-accent-bg: color-mix(in srgb, var(--primary) 12%, transparent);
 
   /* 7 occupancy colors */
-  --occ-file_read: #54a2ff;
-  --occ-search_grep: #00d3bd;
-  --occ-shell_logs: #fcbb00;
-  --occ-large_payload: #ff6568;
-  --occ-code_edit: #00d294;
-  --occ-reasoning_reply: #a685ff;
+  --occ-file_read: #888888;
+  --occ-search_grep: #a8a8a8;
+  --occ-shell_logs: #999999;
+  --occ-large_payload: #888888;
+  --occ-code_edit: #b8b8b8;
+  --occ-reasoning_reply: #9a9a9a;
   --occ-prompt_system: #737373;
 }
 
@@ -709,6 +709,35 @@ html, body {
   resize: vertical;
   min-height: 74px;
   line-height: 1.5;
+  user-select: text;
+  -webkit-user-select: text;
+  pointer-events: auto;
+  cursor: text;
+}
+
+.textarea:disabled {
+  opacity: .58;
+  cursor: not-allowed;
+}
+
+.routing-align-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 9px 11px;
+  border: 1px solid #6a6a6a;
+  background: #242424;
+  color: #d0d0d0;
+}
+
+.routing-align-banner.hidden {
+  display: none;
+}
+
+.routing-align-banner .muted-text {
+  color: #b0b0b0;
 }
 
 .filter-selects {
@@ -2996,11 +3025,11 @@ html, body {
 .cockpit-gear.gear-run {
   background: rgba(56, 189, 248, 0.13);
   border-color: rgba(56, 189, 248, 0.34);
-  color: #38bdf8;
+  color: #a8a8a8;
 }
 
 .cockpit-gear.gear-run .cockpit-gear-dot {
-  background: #38bdf8;
+  background: #a8a8a8;
   box-shadow: 0 0 6px rgba(56, 189, 248, 0.75);
   animation: cockpitPulse 1.4s ease-in-out infinite;
 }
@@ -3008,11 +3037,11 @@ html, body {
 .cockpit-gear.gear-warn {
   background: rgba(245, 158, 11, 0.14);
   border-color: rgba(245, 158, 11, 0.36);
-  color: #f59e0b;
+  color: #999999;
 }
 
 .cockpit-gear.gear-warn .cockpit-gear-dot {
-  background: #f59e0b;
+  background: #999999;
   box-shadow: 0 0 6px rgba(245, 158, 11, 0.7);
   animation: cockpitPulse 1.6s ease-in-out infinite;
 }
@@ -3020,11 +3049,11 @@ html, body {
 .cockpit-gear.gear-block {
   background: rgba(239, 68, 68, 0.14);
   border-color: rgba(239, 68, 68, 0.34);
-  color: #f87171;
+  color: #a0a0a0;
 }
 
 .cockpit-gear.gear-block .cockpit-gear-dot {
-  background: #ef4444;
+  background: #8c8c8c;
 }
 
 .cockpit-gear.gear-idle {
@@ -3088,15 +3117,15 @@ html, body {
   display: block;
   height: 100%;
   border-radius: var(--radius-xs);
-  background: #38bdf8;
+  background: #a8a8a8;
 }
 
 .cockpit-turn-fill.is-warm {
-  background: #f59e0b;
+  background: #999999;
 }
 
 .cockpit-turn-fill.is-hot {
-  background: #ef4444;
+  background: #8c8c8c;
 }
 
 .cockpit-odo {
@@ -3360,12 +3389,12 @@ html, body {
   border-radius: var(--radius-xs);
 }
 
-.settings-band-seg.band-red { background: #ef4444; }
-.settings-band-seg.band-yellow { background: #f59e0b; }
-.settings-band-seg.band-green { background: #10b981; }
-.settings-band-seg.band-blue { background: #38bdf8; }
+.settings-band-seg.band-red { background: #8c8c8c; }
+.settings-band-seg.band-yellow { background: #999999; }
+.settings-band-seg.band-green { background: #a8a8a8; }
+.settings-band-seg.band-blue { background: #a8a8a8; }
 .settings-band-seg.band-rainbow {
-  background: linear-gradient(90deg, #f43f5e 0%, #f59e0b 25%, #22c55e 50%, #38bdf8 75%, #a855f7 100%);
+  background: linear-gradient(90deg, #888888 0%, #999999 25%, #b0b0b0 50%, #a8a8a8 75%, #999999 100%);
 }
 
 .settings-band-ticks {
@@ -3451,12 +3480,12 @@ html, body {
 }
 
 .settings-num-field.is-rainbow-field {
-  border-color: color-mix(in srgb, #a855f7 52%, transparent);
-  background: color-mix(in srgb, #a855f7 10%, var(--muted));
+  border-color: color-mix(in srgb, #999999 52%, transparent);
+  background: color-mix(in srgb, #999999 10%, var(--muted));
 }
 
 .settings-num-field.is-rainbow-field .settings-num-label {
-  color: #d8b4fe;
+  color: #b8b8b8;
   font-weight: 600;
 }
 

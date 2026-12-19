@@ -1,11 +1,10 @@
-import { DEFAULT_INJECTION_SCOPE, defaultPrompts, defaultRoutingRules, defaultStageFenceConfig, normalizeInjections, PROMPT_BOX_MAX } from './orchestration.mjs'
+import { DEFAULT_INJECTION_SCOPE, compileRoutingMatrix as compileRoutingMatrixImpl, defaultPrompts, defaultRoutingRules, defaultStageFenceConfig, normalizeInjections, PROMPT_BOX_MAX } from './orchestration.mjs'
 import type { CompactAgent, CompactRule, CompactRulesByAgent } from './compact-rules'
 export { DEFAULT_COMPACT_RULES_BY_AGENT, compactAgents, compactAgent, getRuleForAgent, waterlineTone } from './compact-rules'
 export type { CompactAgent, CompactRule, CompactRulesByAgent } from './compact-rules'
 export {
   compileOrchestrationPrompt,
   compilePrompts,
-  compileRoutingMatrix,
   defaultPrompts,
   defaultRelayPromptText,
   defaultRoutingRules,
@@ -20,6 +19,11 @@ export {
   RULE_MARKER,
   scopeAllowsCaller
 } from './orchestration.mjs'
+
+export const compileRoutingMatrix: (
+  rules: RoutingRule[],
+  options?: { enforceLiveCatalog?: boolean; catalog?: KernelCatalog }
+) => string = compileRoutingMatrixImpl
 
 export const depthTiers = [
   'short_light',
@@ -54,12 +58,12 @@ export const occupancyCategories = [
 export type OccupancyCategory = typeof occupancyCategories[number]
 
 export const occupancyMeta: Record<OccupancyCategory, { icon: string; label: string; short: string; color: string }> = {
-  file_read: { icon: 'file-text', label: '代码与文件读取', short: '文件读取', color: '#54a2ff' },
-  search_grep: { icon: 'search', label: '搜索与目录扫描', short: '搜索扫描', color: '#00d3bd' },
-  shell_logs: { icon: 'terminal', label: '终端命令与运行日志', short: '终端日志', color: '#fcbb00' },
-  large_payload: { icon: 'alert-octagon', label: '抓包/JSON/网页大载荷', short: '大载荷', color: '#ff6568' },
-  code_edit: { icon: 'code', label: '代码修改与补丁', short: '代码修改', color: '#00d294' },
-  reasoning_reply: { icon: 'sparkles', label: '模型思考与回复正文', short: '思考回复', color: '#a685ff' },
+  file_read: { icon: 'file-text', label: '代码与文件读取', short: '文件读取', color: '#888888' },
+  search_grep: { icon: 'search', label: '搜索与目录扫描', short: '搜索扫描', color: '#a8a8a8' },
+  shell_logs: { icon: 'terminal', label: '终端命令与运行日志', short: '终端日志', color: '#999999' },
+  large_payload: { icon: 'alert-octagon', label: '抓包/JSON/网页大载荷', short: '大载荷', color: '#888888' },
+  code_edit: { icon: 'code', label: '代码修改与补丁', short: '代码修改', color: '#b8b8b8' },
+  reasoning_reply: { icon: 'sparkles', label: '模型思考与回复正文', short: '思考回复', color: '#9a9a9a' },
   prompt_system: { icon: 'sliders', label: '系统基座与用户输入', short: '系统输入', color: '#737373' }
 }
 
@@ -119,6 +123,7 @@ export type KernelModel = {
   isDefault: boolean
   efforts: KernelEffort[]
   defaultEffort?: string
+  resolvedModel?: string
 }
 
 export type KernelAgent = {
@@ -131,8 +136,105 @@ export type KernelAgent = {
 export type KernelCatalog = {
   agents: KernelAgent[]
   syncedAt: number
-  source: 'live' | 'cache' | 'fallback'
+  source: 'live' | 'cache' | 'fallback' | 'local'
+  catalogVersion?: number
   error?: string
+}
+
+export const LIVE_KERNEL_CATALOG_VERSION = 2
+
+export type RouteTargetValidation = {
+  agentMatched: boolean
+  modelMatched: boolean
+  effortMatched: boolean
+  allowedEfforts: string[]
+  defaultEffort: string
+  reason?: string
+}
+
+function routeEffortValues(efforts: (KernelEffort | string)[]): string[] {
+  return efforts.map(effort => typeof effort === 'string' ? effort : effort.value)
+}
+
+function preferredRouteEffort(model: KernelModel, allowedEfforts: string[]): string {
+  return model.defaultEffort || (allowedEfforts.includes('high') ? 'high' : allowedEfforts[0] || '')
+}
+
+export function validateRouteTargetAgainstCatalog(
+  target: { agent?: string; model?: string; effort?: string },
+  catalog: KernelCatalog | null | undefined
+): RouteTargetValidation {
+  const agent = target.agent ?? ''
+  const model = target.model ?? ''
+  const effort = target.effort ?? ''
+  if (!catalog?.agents?.length) {
+    return { agentMatched: Boolean(agent), modelMatched: Boolean(model), effortMatched: true, allowedEfforts: [], defaultEffort: '' }
+  }
+  const liveAgent = catalog.agents.find(item => item.id === agent)
+  const liveModel = liveAgent?.models.find(item => item.id === model)
+  const allowedEfforts = liveModel ? routeEffortValues(liveModel.efforts) : []
+  const effortMatched = !liveModel || !effort || allowedEfforts.includes(effort)
+  return {
+    agentMatched: Boolean(liveAgent && agent),
+    modelMatched: Boolean(liveModel && model),
+    effortMatched,
+    allowedEfforts,
+    defaultEffort: liveModel?.defaultEffort ?? '',
+    ...(!liveAgent && agent ? { reason: 'agent_not_installed' } : {}),
+    ...(liveAgent && !liveModel && model ? { reason: 'model_not_available' } : {}),
+    ...(liveModel && effort && !effortMatched ? { reason: 'effort_not_supported' } : {})
+  }
+}
+
+export function suggestLiveRouteTarget(
+  target: { agent?: string; model?: string; effort?: string },
+  catalog: KernelCatalog | null | undefined
+): { agent: string; model: string; effort: string; changed: boolean; matchedStrategy: 'unchanged' | 'effort_fix' | 'auto_prefix' | 'normalized_id' | 'agent_default' | 'first_model' | 'unresolved' } {
+  const original = { agent: target.agent ?? '', model: target.model ?? '', effort: target.effort ?? '' }
+  const liveAgent = catalog?.agents?.find(item => item.id === original.agent)
+  const unresolved = () => ({ ...original, changed: false, matchedStrategy: 'unresolved' as const })
+  if (!liveAgent) return unresolved()
+
+  const alignEffort = (model: KernelModel, effort: string): string => {
+    if (!model.efforts.length) return ''
+    const allowed = routeEffortValues(model.efforts)
+    return !effort || allowed.includes(effort) ? effort : preferredRouteEffort(model, allowed)
+  }
+  const exact = liveAgent.models.find(item => item.id === original.model)
+  if (exact) {
+    const effort = alignEffort(exact, original.effort)
+    const matchedStrategy = effort === original.effort ? 'unchanged' as const : 'effort_fix' as const
+    return { agent: liveAgent.id, model: exact.id, effort, changed: effort !== original.effort, matchedStrategy }
+  }
+
+  let strippedId = original.model.trim()
+  const prefixes = ['kk-gpt/', 'group/auto-', 'group/', 'croli/', 'codex/', 'claude/', 'auto/']
+  let prefix = prefixes.find(value => strippedId.startsWith(value))
+  while (prefix) {
+    strippedId = strippedId.slice(prefix.length)
+    prefix = prefixes.find(value => strippedId.startsWith(value))
+  }
+  const normalizedId = strippedId.replace(/\bv4-1\b/gi, 'v4.1')
+  const autoPrefixed = 'auto/' + normalizedId
+  let mapped = liveAgent.models.find(item => item.id === autoPrefixed)
+  let matchedStrategy: 'auto_prefix' | 'normalized_id' | 'agent_default' | 'first_model' = 'auto_prefix'
+  if (!mapped) {
+    const baseId = (id: string) => id.replace(/(?:\[1m\]|:max)$/i, '').toLowerCase()
+    const normalizedBase = baseId(normalizedId)
+    mapped = liveAgent.models.find(item => baseId(item.id) === normalizedBase)
+    matchedStrategy = 'normalized_id'
+  }
+  if (!mapped) {
+    mapped = liveAgent.models.find(item => item.isDefault)
+    matchedStrategy = 'agent_default'
+  }
+  if (!mapped) {
+    mapped = liveAgent.models[0]
+    matchedStrategy = 'first_model'
+  }
+  if (!mapped) return unresolved()
+  const effort = alignEffort(mapped, original.effort)
+  return { agent: liveAgent.id, model: mapped.id, effort, changed: true, matchedStrategy }
 }
 
 export interface RouteTarget {

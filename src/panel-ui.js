@@ -138,7 +138,7 @@ function iconSvg(key, cls = '') {
 const AGENT_BRAND_ANTIGRAVITY_URI = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAABYlBMVEVHcEw5iPw2i/IziPztaDo3ifeJwGA6iPhkhug3ifjtVEg6ivgujO00h/8wivRztHQ0iftrgdLrhy41ifA0iPs+mMJNrp7rWEgwifjgryrcVmJ4wXDiUlmPeMCGxWK3w0FhprPZVmJato0pktxVjflCqKqjbqeLxWKQeL/opSZBp6z1Uj3Xuy01ifwwiPg1h/87if8wh/wvivRCiv4vi+8zktxNjPsvjek1ltEwj+Q5nMTwV0BDpK9Rg+hZifJ5e8tMq6C7ZHk+h/k2h/nOW2lXsJBAn7mGdrx1vG9dgd1Jh/SebZ3lU07meDlitoKuZo1kfszdWlOgvlBWk69wgttBhe/Ia14/iOTaZ01Cj87gpSxzfbOHdqeVcaxMh9O7uz90loxwiKFah77GelWfrVdToKGSe4uud2+kcIXlky6Sm22+qENyp37Mh0iHq2pfpo6tmVeuh2LSszGJhonJlkKWi3VeO12PAAAALXRSTlMARBro/o/8f/1lxVMt8q79vAf6/cv6i23YVBo4QcePmg6TzuC5S3QaM6re4bufpM1dAAADxklEQVRYhZ2X+T9iURTAXz2VVIQYxowxY4wxM7wShWwVSrIvlchStopR+P/n3O0t3tqcH933/d5zzj339sFxBjE40dOz3dbxwegbI/z09AEE221tsf9STJyC4IEIYh2t83+aTVEAht+t8l+aRPC4TVJoNYfBi4tms3b6+voIhjw2fG1JcAFRq9WwoJxv2wdB7GMrBcgE5e18Pr8fy7ZSxPgBRKVSe35+fmyUy2VsiMU+WU8A85UKCBpIcAKCbDZrOYURkkDlqfpcbSDDyUl+HxmspjB84HQ6nyCq1epbo3F3d0INVlNwyniIO2RYW0OGbkv8kNOZTnd1ddXr9cvLt5e3WzDEicHanRjGfB3zl5cvL7e39/fxeBwMFmvA/E79LwQIrmSGtX0rwzSUTqd3dtYBv7k5PLyCOEOGXWywUEP3MObXAUcCMBSvzs62qMFKDV0if4ji+rpYLIJhaxcbzPlxzK+uLi5ubBz2AS8z7MbXzGepX+L7+gqFAjLsIcM5TsL8Un9T8oVSqbS3t7dSTFGDqYDxCwtzc8DnmCGVOscGs4MckvjC3OzsbC6XWyqVNsFAFLs/zFog7Y/w+RwyLG1Khs9mLZDx8/PRaDSHFZugoAZjvlvOR6Mzvb29x8fHS0s4CWRInf80FIwp+RlqOMaGoxWkMG5Cv5Kfnp5KJpMJ0QCKlHETfsl5wKeQIJkARYYYQGHEj0j8DOGxAAyZDBja25HAqAlj8v0RHgqFiAAZlrHhyGXUAjUPIYiG5XZQGDWhT1F/iPKCMCk3tOs/rXbF/qGQz+9wu12dvDAZDCbCCSRACpuuwE3nj/C8h/3dFhCCwWA4HIlEkMGhK+iU56/4zI0F4Qwx6AogAbw/4t3KJRsxkBzsOrxXxqvOSm5wa9EQDjpAwHeqV11YgAyR7zqCUfEAfFrLAZZCJKJ9kHapgZoHZReLiHi01jmX2AC/doYu0aBdwyi7QSG9LvvENmiterUnQB50GsLaNTjEG6A/6zwzaBXJTlA9AlLYBGYYUa15WAJJfZ7jBphBvcsAK0BvzHB4BWRACtUKK4A34jnOzwzv9/GzBPQvOw67QA3vNvIyPmDMw2ERQTCsPMkA8NPoDdObISl8NAdFCh46gkZHyMImCEQh/7aX8gPmPLxbzCBl20l+RKwUwIpACrFfbsZr31JVeAVqoJfGy34E9F/bd+GhBgEPg53xGs+YXriYAU0NT/PXeUW0w8EM3Zyr9f3lOTg4fqq1+lm4icDHEd7kBmiFF58mz9n40IDL2r8yqiQCvN/+D+aPcPZ+RgT3AAAAAElFTkSuQmCC'
 
 const AGENT_BRAND_ICONS = {
-  claude: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#D97757" fill-rule="nonzero" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>',
+  claude: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#888888" fill-rule="nonzero" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>',
   codex: '<svg viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/></svg>',
   antigravity: `<img class="agent-brand-img" src="${AGENT_BRAND_ANTIGRAVITY_URI}" alt="" aria-hidden="true" draggable="false" />`
 }
@@ -394,10 +394,11 @@ const state = {
   settingsPreviewTps: 185,
   windowVisible: true,
   routingDirty: false,
+  configHydrated: false,
   expandedRouteIds: new Set(),
   knownRouteIds: new Set(),
   botSync: null,
-  injectionEdits: { bot: { draft: null, pending: null, feedback: '' }, harness: { draft: null, pending: null, feedback: '' } },
+  injectionEdits: { bot: { draft: null, pending: null, feedback: '', composing: false }, harness: { draft: null, pending: null, feedback: '', composing: false } },
   catalog: null,
   guard: null,
   guardFetchedAt: 0,
@@ -573,8 +574,18 @@ function isModelUnmatched(target) {
   return !String(target.model || '').trim() || Boolean(target.unmatchedModel)
 }
 
+function effortValues(model) {
+  return (model?.efforts || []).map(item => typeof item === 'string' ? item : item?.value).filter(Boolean)
+}
+
+function isEffortUnmatched(target) {
+  if (!target || isModelUnmatched(target) || !target.effort) return false
+  const model = findModelInCatalog(target.agent, target.model)
+  return Boolean(model && !effortValues(model).includes(target.effort))
+}
+
 function isTargetUnmatched(target) {
-  return isAgentUnmatched(target) || isModelUnmatched(target)
+  return isAgentUnmatched(target) || isModelUnmatched(target) || isEffortUnmatched(target)
 }
 
 function isRuleUnmatched(rule) {
@@ -603,7 +614,21 @@ function createDefaultConfig() {
     maxTurnsInterval: 40,
     compactCommand: '/compact',
     agentRoutesIngestMode: 'auto',
-    routingRules: structuredClone(DEFAULT_RULES)
+    routingRules: structuredClone(DEFAULT_RULES),
+    botInjection: { enabled: true, includeRouting: true, text: '' },
+    harnessInjection: { enabled: true, text: '' }
+  }
+}
+
+function normalizeConfigForClient(raw) {
+  const base = createDefaultConfig()
+  const cfg = raw && typeof raw === 'object' ? raw : {}
+  return {
+    ...base,
+    ...cfg,
+    routingRules: Array.isArray(cfg.routingRules) ? cfg.routingRules : base.routingRules,
+    botInjection: { ...base.botInjection, ...(cfg.botInjection && typeof cfg.botInjection === 'object' ? cfg.botInjection : {}) },
+    harnessInjection: { ...base.harnessInjection, ...(cfg.harnessInjection && typeof cfg.harnessInjection === 'object' ? cfg.harnessInjection : {}) }
   }
 }
 
@@ -1042,19 +1067,19 @@ const COCKPIT_CX = 74
 const COCKPIT_CY = 62
 
 const TPS_ZONES = [
-  { id: 'red', label: '低速', min: 0, max: 40, color: '#ef4444', arc: [-210, -163.5], idx: 0, isRainbow: false },
-  { id: 'yellow', label: '标准', min: 40, max: 90, color: '#f59e0b', arc: [-160.5, -115.5], idx: 1, isRainbow: false },
-  { id: 'green', label: '流畅', min: 90, max: 150, color: '#10b981', arc: [-112.5, -67.5], idx: 2, isRainbow: false },
-  { id: 'blue', label: '极速', min: 150, max: 300, color: '#38bdf8', arc: [-64.5, -19.5], idx: 3, isRainbow: false },
-  { id: 'rainbow', label: '狂暴', min: 300, max: 480, color: '#a855f7', arc: [-16.5, 30], idx: 4, isRainbow: true }
+  { id: 'red', label: '低速', min: 0, max: 40, color: '#8c8c8c', arc: [-210, -163.5], idx: 0, isRainbow: false },
+  { id: 'yellow', label: '标准', min: 40, max: 90, color: '#999999', arc: [-160.5, -115.5], idx: 1, isRainbow: false },
+  { id: 'green', label: '流畅', min: 90, max: 150, color: '#a8a8a8', arc: [-112.5, -67.5], idx: 2, isRainbow: false },
+  { id: 'blue', label: '极速', min: 150, max: 300, color: '#a8a8a8', arc: [-64.5, -19.5], idx: 3, isRainbow: false },
+  { id: 'rainbow', label: '狂暴', min: 300, max: 480, color: '#999999', arc: [-16.5, 30], idx: 4, isRainbow: true }
 ]
 
 const TPS_IDLE_ZONE = { id: 'idle', label: '待机', color: '#737373', idx: -1, isRainbow: false }
 
 const CTX_CROWN_ZONES = [
-  { id: 'cruise', color: '#3b82f6', arc: [-210, -43.5], idx: 0 },
-  { id: 'amber', color: '#f59e0b', arc: [-40.5, -7.5], idx: 1 },
-  { id: 'redline', color: '#ef4444', arc: [-4.5, 30], idx: 2 }
+  { id: 'cruise', color: '#888888', arc: [-210, -43.5], idx: 0 },
+  { id: 'amber', color: '#999999', arc: [-40.5, -7.5], idx: 1 },
+  { id: 'redline', color: '#8c8c8c', arc: [-4.5, 30], idx: 2 }
 ]
 
 function finitePositive(value) {
@@ -1235,11 +1260,11 @@ function renderTpsGaugeSvg(row, uid, settings) {
           <stop offset="100%" stop-color="#0c0c0c"/>
         </radialGradient>
         <linearGradient id="${uid}-tps-rainbow" x1="0%" y1="100%" x2="100%" y2="0%">
-          <stop offset="0%" stop-color="#f43f5e"/>
-          <stop offset="25%" stop-color="#f59e0b"/>
-          <stop offset="50%" stop-color="#22c55e"/>
-          <stop offset="75%" stop-color="#38bdf8"/>
-          <stop offset="100%" stop-color="#a855f7"/>
+          <stop offset="0%" stop-color="#888888"/>
+          <stop offset="25%" stop-color="#999999"/>
+          <stop offset="50%" stop-color="#b0b0b0"/>
+          <stop offset="75%" stop-color="#a8a8a8"/>
+          <stop offset="100%" stop-color="#999999"/>
         </linearGradient>
         <radialGradient id="${uid}-tps-sweep" cx="74" cy="62" r="46" gradientUnits="userSpaceOnUse">
           <stop offset="56%" stop-color="${zone.color}" stop-opacity="0.05"/>
@@ -1255,7 +1280,7 @@ function renderTpsGaugeSvg(row, uid, settings) {
       ${ticksHtml}
       ${labelsHtml}
       ${avgDiamondHtml}
-      <polygon class="cockpit-needle" points="${describeFloatingNeedle(COCKPIT_CX, COCKPIT_CY, 27.2, 49.5, 1.9, needleDeg)}" fill="${primaryTps !== null ? '#f0f0f0' : '#555555'}" stroke="${primaryTps !== null ? (zone.isRainbow ? '#a855f7' : zone.color) : '#404040'}" stroke-width="0.65" stroke-linejoin="round"/>
+      <polygon class="cockpit-needle" points="${describeFloatingNeedle(COCKPIT_CX, COCKPIT_CY, 27.2, 49.5, 1.9, needleDeg)}" fill="${primaryTps !== null ? '#f0f0f0' : '#555555'}" stroke="${primaryTps !== null ? (zone.isRainbow ? '#999999' : zone.color) : '#404040'}" stroke-width="0.65" stroke-linejoin="round"/>
       <circle cx="74" cy="62" r="26.5" fill="#0e0e0e" stroke="${oledBorder}" stroke-opacity="${primaryTps !== null ? '0.48' : '1'}" stroke-width="0.9"/>
       <text x="74" y="47.5" class="cockpit-oled-tag" text-anchor="middle">${isWorking && lastTps !== null ? 'LIVE' : 'AVG'}</text>
       <text x="74" y="63.5" class="cockpit-oled-val" text-anchor="middle" fill="${primaryTps !== null ? '#f0f0f0' : '#737373'}">${esc(formatGaugeTpsValue(primaryTps))}</text>
@@ -1963,10 +1988,12 @@ function buildTargetSelectData(rawTarget) {
       ].join('')
 
   const efforts = matchedModel?.efforts || []
-  const hasCustomEffort = target.effort && !efforts.some(e => e.value === target.effort)
+  const effortItems = efforts.map(e => typeof e === 'string' ? { value: e, label: e } : e).filter(e => e?.value)
+  const effortUnmatched = isEffortUnmatched(target)
+  const hasCustomEffort = target.effort && !effortItems.some(e => e.value === target.effort)
   const effortOptions = [
-    `<option value="" ${!target.effort ? 'selected' : ''}>默认</option>`,
-    ...efforts.map(e => `<option value="${esc(e.value)}" ${e.value === target.effort ? 'selected' : ''}>${esc(e.label)}</option>`),
+    `<option value="" ${!target.effort ? 'selected' : ''}>${efforts.length ? '默认' : '无档位'}</option>`,
+    ...effortItems.map(e => `<option value="${esc(e.value)}" ${e.value === target.effort ? 'selected' : ''}>${esc(e.label || e.value)}</option>`),
     ...(hasCustomEffort ? [`<option value="${esc(target.effort)}" selected>${esc(target.effort)}</option>`] : [])
   ].join('')
 
@@ -1982,6 +2009,7 @@ function buildTargetSelectData(rawTarget) {
     modelOptions,
     effortOptions,
     effortDisabled,
+    effortUnmatched,
     modelHintText
   }
 }
@@ -1989,7 +2017,7 @@ function buildTargetSelectData(rawTarget) {
 function renderTargetRowHtml(target, ruleIdx, slot, fallbackIdx = -1) {
   const d = buildTargetSelectData(target)
   const isFallback = slot === 'fallback'
-  const targetUnmatched = d.agentUnmatched || d.modelUnmatched
+  const targetUnmatched = d.agentUnmatched || d.modelUnmatched || d.effortUnmatched
   const slotAttrs = isFallback
     ? `data-target-slot="fallback" data-fallback-idx="${fallbackIdx}"`
     : `data-target-slot="primary"`
@@ -2016,7 +2044,7 @@ function renderTargetRowHtml(target, ruleIdx, slot, fallbackIdx = -1) {
         </div>
         <div class="sel-group">
           <span class="sel-label">思考强度</span>
-          <select class="select" data-target-field="effort" aria-label="思考强度" ${d.effortDisabled ? 'disabled' : ''}>${d.effortOptions}</select>
+          <select class="select ${d.effortUnmatched ? 'is-unmatched' : ''}" data-target-field="effort" aria-label="思考强度" ${d.effortDisabled ? 'disabled' : ''}>${d.effortOptions}</select>
         </div>
       </div>
     </div>
@@ -2082,7 +2110,7 @@ function updateBlockSelectsInPlace(block, target, fieldHint) {
   const effortSel = block.querySelector('select[data-target-field="effort"]')
   const hint = block.querySelector('.model-id-hint')
 
-  block.classList.toggle('has-unmatched-target', d.agentUnmatched || d.modelUnmatched)
+  block.classList.toggle('has-unmatched-target', d.agentUnmatched || d.modelUnmatched || d.effortUnmatched)
   if (agentSel && (!fieldHint || fieldHint !== 'agent') && document.activeElement !== agentSel) {
     agentSel.innerHTML = d.agentOptions
     agentSel.classList.toggle('is-unmatched', d.agentUnmatched)
@@ -2101,6 +2129,7 @@ function updateBlockSelectsInPlace(block, target, fieldHint) {
     effortSel.innerHTML = d.effortOptions
     effortSel.disabled = d.effortDisabled
   }
+  if (effortSel) effortSel.classList.toggle('is-unmatched', d.effortUnmatched)
   if (hint) {
     hint.innerHTML = `${d.modelUnmatched ? iconSvg('alert-triangle') : ''}<span>${esc(d.modelHintText)}</span>`
     hint.title = d.modelHintText
@@ -2236,25 +2265,25 @@ const injectionCards = [
 
 function renderInjections() {
   for (const { name, key } of injectionCards) {
-    const value = state.config[key]
+    const value = state.config?.[key]
     const edit = state.injectionEdits[name]
     const enabled = document.getElementById('cfg-' + name + '-enabled')
     const text = document.getElementById('cfg-' + name + '-text')
     const save = document.getElementById('btn-save-' + name)
     if (!enabled || !text || !save) continue
     enabled.checked = edit.pending?.enabled ?? value?.enabled ?? false
-    enabled.disabled = !value || Boolean(edit.pending)
+    enabled.disabled = !state.configHydrated || !value || Boolean(edit.pending)
     if (name === 'bot') {
       const routing = $('#cfg-bot-routing')
       if (routing) {
         routing.checked = edit.pending?.includeRouting ?? value?.includeRouting ?? false
-        routing.disabled = !value || Boolean(edit.pending)
+        routing.disabled = !state.configHydrated || !value || Boolean(edit.pending)
       }
     }
     const nextText = edit.draft ?? value?.text ?? ''
-    if (text.value !== nextText) text.value = nextText
-    text.disabled = !value
-    save.disabled = !value || Boolean(edit.pending) || edit.draft === null || edit.draft === value.text
+    if (!edit.composing && document.activeElement !== text && text.value !== nextText) text.value = nextText
+    text.disabled = !state.configHydrated || Boolean(edit.pending)
+    save.disabled = !state.configHydrated || !value || Boolean(edit.pending) || edit.draft === null || edit.draft === value.text
     const statusEl = document.getElementById(name + '-save-status')
     if (statusEl) {
       statusEl.textContent = edit.pending ? '正在保存…' :
@@ -2298,6 +2327,14 @@ function bindInjections() {
     text.addEventListener('input', () => {
       state.injectionEdits[name].draft = text.value
       state.injectionEdits[name].feedback = ''
+      renderInjections()
+    })
+    text.addEventListener('compositionstart', () => {
+      state.injectionEdits[name].composing = true
+    })
+    text.addEventListener('compositionend', () => {
+      state.injectionEdits[name].composing = false
+      state.injectionEdits[name].draft = text.value
       renderInjections()
     })
     document.getElementById('cfg-' + name + '-enabled').addEventListener('change', event => {
@@ -2371,12 +2408,98 @@ function toggleRuleAccordion(summaryEl) {
   if (body) body.hidden = !expanded
 }
 
+function suggestLiveRouteTargetClient(target) {
+  const original = ensureTargetShape(target)
+  const agent = findAgentInCatalog(original.agent)
+  if (!agent) return { ...original, changed: false }
+  const alignEffort = model => {
+    const allowed = effortValues(model)
+    if (!allowed.length) return ''
+    return !original.effort || allowed.includes(original.effort)
+      ? original.effort
+      : model.defaultEffort || (allowed.includes('high') ? 'high' : allowed[0])
+  }
+  const exact = agent.models.find(model => model.id === original.model)
+  if (exact) {
+    const effort = alignEffort(exact)
+    return { agent: agent.id, model: exact.id, effort, changed: effort !== original.effort }
+  }
+  let id = original.model.trim()
+  const prefixes = ['kk-gpt/', 'group/auto-', 'group/', 'croli/', 'codex/', 'claude/', 'auto/']
+  let prefix = prefixes.find(value => id.startsWith(value))
+  while (prefix) {
+    id = id.slice(prefix.length)
+    prefix = prefixes.find(value => id.startsWith(value))
+  }
+  id = id.replace(/\bv4-1\b/gi, 'v4.1')
+  let mapped = agent.models.find(model => model.id === 'auto/' + id)
+  if (!mapped) {
+    const base = value => value.replace(/(?:\[1m\]|:max)$/i, '').toLowerCase()
+    mapped = agent.models.find(model => base(model.id) === base(id))
+  }
+  mapped ||= agent.models.find(model => model.isDefault) || agent.models[0]
+  if (!mapped) return { ...original, changed: false }
+  return { agent: agent.id, model: mapped.id, effort: alignEffort(mapped), changed: true }
+}
+
+function renderLiveRouteAlignBanner() {
+  const tab = $('#tab-routing')
+  if (!tab) return
+  let banner = typeof tab.querySelector === 'function'
+    ? tab.querySelector('[data-routing-align-banner="1"]')
+    : Array.isArray(tab.children)
+      ? tab.children.find(child => child?.dataset?.routingAlignBanner === '1') || null
+      : null
+  const count = countUnmatchedTargets(state.draftConfig?.routingRules || [])
+  if (!banner) {
+    banner = document.createElement('div')
+    if (banner.dataset) banner.dataset.routingAlignBanner = '1'
+    else if (typeof banner.setAttribute === 'function') banner.setAttribute('data-routing-align-banner', '1')
+    banner.className = 'routing-align-banner hidden'
+    if (typeof tab.insertBefore === 'function') {
+      tab.insertBefore(banner, tab.firstElementChild ?? tab.children?.[0] ?? null)
+    } else if (Array.isArray(tab.children)) {
+      tab.children.unshift(banner)
+      banner.parentNode = tab
+    } else if (typeof tab.appendChild === 'function') {
+      tab.appendChild(banner)
+    }
+  }
+  if (!count) {
+    if (typeof banner.classList?.add === 'function') banner.classList.add('hidden')
+    banner.innerHTML = ''
+    return
+  }
+  if (typeof banner.classList?.remove === 'function') banner.classList.remove('hidden')
+  banner.innerHTML = `<span class="muted-text">${count} 个路由目标与实时模型目录不匹配</span><button type="button" class="btn btn-secondary btn-xs" data-action="align-live-routes">一键对齐实时模型 (${count})</button>`
+}
+
+function alignLiveRoutes() {
+  if (!state.draftConfig) return
+  for (const rule of state.draftConfig.routingRules || []) {
+    for (const target of [rule.primary, ...(rule.fallbacks || [])]) {
+      const next = suggestLiveRouteTargetClient(target)
+      if (next.changed) {
+        target.agent = next.agent
+        target.model = next.model
+        target.effort = next.effort
+        delete target.unmatchedAgent
+        delete target.unmatchedModel
+      }
+    }
+  }
+  state.routingDirty = true
+  renderRoutingTab()
+  showToast('路由已按实时模型目录对齐，请保存后生效', 'info')
+}
+
 function renderRoutingTab() {
   renderKernelStatus()
   renderDrawers()
   renderIngestModePref()
   const cfg = state.draftConfig
   if (!cfg) return
+  renderLiveRouteAlignBanner()
   const dirtyDot = $('#routing-dirty-dot')
   if (dirtyDot) dirtyDot.classList.toggle('hidden', !state.routingDirty)
   updateUnmatchedIndicators()
@@ -3126,18 +3249,23 @@ async function fetchGuard() {
 
 async function fetchConfigAndModels() {
   try {
-    const [cfg, cat] = await Promise.all([
-      orca.plugin.request('dispatch.config.get'),
-      orca.plugin.request('kernel.getModels')
-    ])
+    const cfg = normalizeConfigForClient(await orca.plugin.request('dispatch.config.get'))
     mergeGuardRules(cfg.compactRulesByAgent, cfg.guardConfigRevision)
     state.config = cfg
     if (!state.routingDirty) state.draftConfig = structuredClone(cfg)
+    state.configHydrated = true
     renderInjections()
-    state.catalog = cat
     renderIngestModePref()
     renderRoutingTab()
     renderGuardTab()
+    void orca.plugin.request('kernel.getModels').then(cat => {
+      state.catalog = cat
+      renderKernelStatus()
+      refreshRoutingSelectsInPlace()
+      renderRoutingTab()
+    }).catch(err => {
+      showToast(`璇诲彇妯″瀷鐩綍澶辫触: ${err?.message || err}`, 'warn')
+    })
   } catch (err) {
     showToast(`读取配置失败: ${err?.message || err}`, 'err')
   }
@@ -3830,14 +3958,14 @@ function renderOrcaMemorySplitHtml(summary) {
   const mainBytes = hasAppSplit ? rawMain : 0
   const otherTermBytes = rawOther + rawTerminal
   const segments = [
-    { key: 'agent', label: 'Agent 会话', bytes: agentBytes, color: '#8b5cf6', tip: `Agent 进程树实占 ${fmtBytes(agentBytes)}` },
-    { key: 'renderer', label: '界面与网页渲染', bytes: rendererBytes, color: '#38bdf8', tip: `Orca UI 与浏览器渲染进程 ${fmtBytes(rendererBytes)}` },
-    { key: 'main', label: '主进程', bytes: mainBytes, color: '#10b981', tip: `Orca 主进程 ${fmtBytes(mainBytes)}` },
+    { key: 'agent', label: 'Agent 会话', bytes: agentBytes, color: '#999999', tip: `Agent 进程树实占 ${fmtBytes(agentBytes)}` },
+    { key: 'renderer', label: '界面与网页渲染', bytes: rendererBytes, color: '#a8a8a8', tip: `Orca UI 与浏览器渲染进程 ${fmtBytes(rendererBytes)}` },
+    { key: 'main', label: '主进程', bytes: mainBytes, color: '#a8a8a8', tip: `Orca 主进程 ${fmtBytes(mainBytes)}` },
     {
       key: 'other_terminal',
       label: '终端与辅助服务',
       bytes: otherTermBytes,
-      color: '#f59e0b',
+      color: '#999999',
       tip: `GPU/网络/辅助 ${fmtBytes(rawOther)} · 托管终端 ${fmtBytes(rawTerminal)}`
     }
   ]
@@ -5760,7 +5888,7 @@ function bindEvents() {
       primary: {
         agent: firstAgent?.id || 'codex',
         model: defaultModel?.id || 'gpt-6.2-sol',
-        effort: defaultModel?.defaultEffort || ''
+        effort: defaultModel && effortValues(defaultModel).length ? (defaultModel.defaultEffort || '') : ''
       },
       fallbacks: [],
       enabled: true
@@ -5888,7 +6016,7 @@ function bindEvents() {
           const defModel = agent?.models?.find(m => m.isDefault) || agent?.models?.[0]
           if (defModel) {
             target.model = defModel.id
-            target.effort = defModel.defaultEffort || ''
+            target.effort = effortValues(defModel).length ? (defModel.defaultEffort || '') : ''
           } else {
             target.model = ''
             target.effort = ''
@@ -5913,8 +6041,8 @@ function bindEvents() {
         target.model = nextModel
         delete target.unmatchedModel
         const modelObj = findModelInCatalog(target.agent, target.model)
-        if (modelObj && (!target.effort || !modelObj.efforts.some(ef => ef.value === target.effort))) {
-          target.effort = modelObj.defaultEffort || ''
+        if (modelObj && (!target.effort || !effortValues(modelObj).includes(target.effort))) {
+          target.effort = effortValues(modelObj).length ? (modelObj.defaultEffort || '') : ''
         }
         updateBlockSelectsInPlace(block, target, 'model')
         updateRuleCardSummaryInPlace(card, rule)
@@ -5958,6 +6086,9 @@ function bindEvents() {
   }
 
   const routingList = $('#routing-list')
+  $('#tab-routing').addEventListener('click', event => {
+    if (event.target.closest?.('[data-action="align-live-routes"]')) alignLiveRoutes()
+  })
   routingList.addEventListener('input', onRuleEdit)
   routingList.addEventListener('change', onRuleEdit)
   routingList.addEventListener('keydown', (e) => {
@@ -5993,7 +6124,7 @@ function bindEvents() {
       rule.fallbacks.push({
         agent: altAgent?.id || 'codex',
         model: defModel?.id || 'gpt-6.2-sol',
-        effort: defModel?.defaultEffort || ''
+        effort: defModel && effortValues(defModel).length ? (defModel.defaultEffort || '') : ''
       })
       state.routingDirty = true
       renderRoutingTab()
@@ -6124,8 +6255,10 @@ function subscribeWorker() {
     }
   })
   orca.plugin.on('dispatch.config.changed', (cfg) => {
+    cfg = normalizeConfigForClient(cfg)
     mergeGuardRules(cfg.compactRulesByAgent, cfg.guardConfigRevision)
     state.config = cfg
+    state.configHydrated = true
     if (typeof cfg.guardShowWaiting === 'boolean' && !state.settingsDirtyFields.guardShowWaiting) {
       state.globalSettings.guardShowWaiting = cfg.guardShowWaiting
       state.settingsDraft.guardShowWaiting = cfg.guardShowWaiting

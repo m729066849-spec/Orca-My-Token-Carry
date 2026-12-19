@@ -37,7 +37,40 @@ export function normalizeStageFence(raw) {
   }
 }
 
-export function compileRoutingMatrix(rules) {
+/** @param {unknown[]} rules @param {any} [options] */
+export function compileRoutingMatrix(rules, options) {
+  if (options?.enforceLiveCatalog && options.catalog?.agents?.length) {
+    const agents = options.catalog.agents
+    const validLiveTarget = target => {
+      const agent = agents.find(item => item.id === target.agent.trim())
+      const model = agent?.models.find(item => item.id === target.model.trim())
+      return model ? { ...target, agent: agent.id, model: model.id, liveModel: model } : null
+    }
+    const active = rules.map(migrateRoutingRule).filter(rule => rule?.enabled && rule.taskName).flatMap(rule => {
+      const targets = [rule.primary, ...rule.fallbacks].map(validLiveTarget).filter(Boolean)
+      if (!targets.length) return []
+      return [{ ...rule, primary: targets[0], fallbacks: targets.slice(1) }]
+    })
+    if (!active.length) return ''
+    const lines = [RULE_MARKER, '按任务类型分派 Worker，主路由不可用时按次级路由顺序尝试。']
+    const args = target => {
+      const efforts = target.liveModel.efforts
+      const allowed = efforts.map(effort => typeof effort === 'string' ? effort : effort.value)
+      const effort = target.effort.trim()
+      const includeEffort = effort && allowed.length && allowed.includes(effort)
+      return '--agent ' + target.agent.trim() + ' --model ' + target.model.trim() + (includeEffort ? ' --effort ' + effort : '')
+    }
+    for (const rule of active) {
+      const desc = rule.taskDesc.trim() ? '（' + rule.taskDesc.trim() + '）' : ''
+      const icon = rule.icon?.trim() ? rule.icon.trim() + ' ' : ''
+      lines.push('- ' + icon + rule.taskName.trim() + desc)
+      lines.push('  主路由: ' + args(rule.primary))
+      rule.fallbacks.forEach((target, index) => {
+        lines.push('  次级路由（备选' + (index + 1) + '）: ' + args(target))
+      })
+    }
+    return lines.join('\n')
+  }
   const valid = target => target.agent.trim() && target.model.trim()
   const active = rules.map(migrateRoutingRule).filter(rule => rule?.enabled && rule.taskName && valid(rule.primary))
   if (!active.length) return ''

@@ -1,4 +1,5 @@
 import { readFile, stat } from 'node:fs/promises'
+import { watch, type FSWatcher } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { env } from 'node:process'
@@ -27,7 +28,7 @@ import {
   type FloatingLayoutResetMode, type FloatingWindowController, type FloatingWindowSnapshot
 } from './floating-window'
 import {
-  catalogFromSessions, createKernelBridge, mergeKernelAgents, normalizeCatalog, runOrcaJson,
+  createKernelBridge, normalizeCatalog, runOrcaJson,
   type BotChatInfo, type InjectionScopeIndex, type KernelBridge, type KernelDeps, type TerminalIdentity
 } from './kernel'
 import { readSessionLinks, type SessionLink } from './session-links'
@@ -57,6 +58,7 @@ import {
   type GlobalSettingsResult,
   type GuardState,
   type KernelCatalog,
+  LIVE_KERNEL_CATALOG_VERSION,
   type LedgerPage,
   type LedgerQuery,
   type McpHubState,
@@ -357,8 +359,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let lastCodexInspectionAt = workerBootAt
   let guardInitializationError: unknown
   let guardConfigRevision = 0
-  let catalog: KernelCatalog = { agents: [], syncedAt: now(), source: 'cache' }
+  let catalog: KernelCatalog = { agents: [], syncedAt: now(), source: 'cache', catalogVersion: LIVE_KERNEL_CATALOG_VERSION }
   let catalogSync: Promise<KernelCatalog> | undefined
+  let kernelConfigSyncPending = false
+  const backgroundKernelSyncEnabled = !deps.files && !deps.kernel && !deps.kernelDeps
+  const kernelConfigWatchers: FSWatcher[] = []
+  let kernelConfigSyncTimer: ReturnType<typeof setTimeout> | undefined
   const runMemoryCli = (args: string[], reqSignal?: AbortSignal) =>
     runOrcaJson(kernel.resolveCli(), args, 15_000, reqSignal ? AbortSignal.any([signal, reqSignal]) : signal)
   const useRealMemoryCli = !deps.memoryAdapter && !deps.memoryExecution
@@ -552,9 +558,14 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     bridge.events.emit('dispatch.botSync.changed', next)
   }
   const botSync = createBotSync(deps.orcaBotsDir ?? join(homedir(), '.orca', 'bots'), () => committedBotText ?? null, publishBotSync)
+  function liveRoutingOptions() {
+    return catalog.source === 'live' && catalog.catalogVersion === LIVE_KERNEL_CATALOG_VERSION && catalog.agents.length
+      ? { catalog, enforceLiveCatalog: true }
+      : undefined
+  }
   function syncBots(next: DispatchConfig) {
     const { enabled, includeRouting, text } = next.botInjection
-    committedBotText = enabled ? [text, includeRouting ? compileRoutingMatrix(next.routingRules) : ''].filter(Boolean).join('\n\n') : null
+    committedBotText = enabled ? [text, includeRouting ? compileRoutingMatrix(next.routingRules, liveRoutingOptions()) : ''].filter(Boolean).join('\n\n') : null
     publishBotSync({ ...botSyncStatus, syncing: true })
     return botSync.sync()
   }
@@ -1105,7 +1116,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   async function storeInjections(next: DispatchConfig, previous?: DispatchConfig) {
     if (!previous || JSON.stringify(next.botInjection) !== JSON.stringify(previous.botInjection)) {
-      await orca.storage.set(STORAGE_BOT_INJECTION, next.botInjection)
+      await orca.storage.set(STORAGE_BOT_INJECTION, next.botInjection as unknown as JsonValue)
     }
     if (!previous || JSON.stringify(next.harnessInjection) !== JSON.stringify(previous.harnessInjection)) {
       await orca.storage.set(STORAGE_HARNESS_INJECTION, next.harnessInjection as unknown as JsonValue)
@@ -1899,9 +1910,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             measurementsRevision++
             changedDuringScan = true
             publish()
-            const nextCatalog = currentCatalog()
-            const modelCount = (value: KernelCatalog) => value.agents.reduce((sum, agent) => sum + agent.models.length, 0)
-            if (modelCount(nextCatalog) > modelCount(catalog)) pushCatalog(nextCatalog)
           }
         }, { cutoffMs, pinnedSessionIds, forceDiscovery })
         success = !signal.aborted
@@ -1944,12 +1952,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }
 
   function currentCatalog(): KernelCatalog {
-    return { ...catalog, agents: mergeKernelAgents(catalogFromSessions(ledger), catalog.agents) }
+    return catalog
   }
 
   function pushCatalog(next: KernelCatalog): void {
     if (signal.aborted) return
-    catalog = { ...next, agents: mergeKernelAgents(catalog.agents, next.agents) }
+    catalog = { ...next, catalogVersion: LIVE_KERNEL_CATALOG_VERSION }
     bridge.events.emit('kernel.models.changed', catalog)
   }
 
@@ -1964,17 +1972,71 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const base = currentCatalog()
     catalogSync = (async () => {
       const next = await kernel.fetchCatalog(base, signal, pushCatalog).catch((): KernelCatalog => ({
-        ...base, source: 'cache', error: '本机模型同步失败'
+        agents: [], syncedAt: now(), source: 'cache', catalogVersion: LIVE_KERNEL_CATALOG_VERSION, error: '本机模型同步失败'
       }))
       if (signal.aborted) return catalog
       if (next.error) orca.log('omtc 模型同步：' + next.error)
-      pushCatalog({ ...next, agents: mergeKernelAgents(catalogFromSessions(ledger), next.agents) })
+      pushCatalog(next)
       await orca.storage.set(STORAGE_KERNEL, catalog as unknown as JsonValue).catch(() => {
         if (!signal.aborted) orca.log('omtc 模型缓存保存失败')
       })
+      if (catalog.source === 'live' && config.botInjection.enabled && config.botInjection.includeRouting) {
+        await syncBots(config)
+      }
       return catalog
     })().finally(() => { catalogSync = undefined })
     return catalogSync
+  }
+
+  function watchKernelConfigFiles(): void {
+    if (!backgroundKernelSyncEnabled || signal.aborted) return
+    const targets = new Map([
+      [join(homedir(), '.codex'), new Set(['magpie-models.json', 'config.toml'])],
+      [join(homedir(), '.claude'), new Set(['settings.json'])]
+    ])
+    for (const [directory, names] of targets) {
+      try {
+        const watcher = watch(directory, { persistent: false }, (_event, filename) => {
+          if (!filename || !names.has(filename.toString())) return
+          clearTimeout(kernelConfigSyncTimer)
+          kernelConfigSyncTimer = setTimeout(() => {
+            kernelConfigSyncTimer = undefined
+            if (!signal.aborted) scheduleKernelConfigSync()
+          }, 1500)
+          kernelConfigSyncTimer.unref?.()
+        })
+        watcher.on('error', error => {
+          watcher.close()
+          const index = kernelConfigWatchers.indexOf(watcher)
+          if (index >= 0) kernelConfigWatchers.splice(index, 1)
+          if (!signal.aborted) logError('模型配置变更监听', error)
+        })
+        kernelConfigWatchers.push(watcher)
+      } catch (error) {
+        logError('模型配置变更监听', error)
+      }
+    }
+  }
+
+  function closeKernelConfigWatchers(): void {
+    clearTimeout(kernelConfigSyncTimer)
+    kernelConfigSyncTimer = undefined
+    for (const watcher of kernelConfigWatchers) watcher.close()
+    kernelConfigWatchers.length = 0
+  }
+
+  function scheduleKernelConfigSync(): void {
+    if (catalogSync) {
+      kernelConfigSyncPending = true
+      const syncAfterCurrent = () => {
+        if (!kernelConfigSyncPending || signal.aborted) return
+        kernelConfigSyncPending = false
+        void syncKernelModels()
+      }
+      void catalogSync.then(syncAfterCurrent, syncAfterCurrent)
+      return
+    }
+    void syncKernelModels()
   }
 
   async function openSession(
@@ -2169,7 +2231,13 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   // Initial state hydration from settings + storage
   const localCatalogReady = orca.storage.get(STORAGE_KERNEL).catch(() => null)
-    .then(raw => refreshLocalCatalog(normalizeCatalog(raw)))
+    .then(async raw => {
+      const savedCatalog = normalizeCatalog(raw)
+      await refreshLocalCatalog(savedCatalog)
+      if (raw != null && !savedCatalog) {
+        await orca.storage.set(STORAGE_KERNEL, catalog as unknown as JsonValue).catch(() => {})
+      }
+    })
   const hydrate = queueSettings(async () => {
     const [
       storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime,
@@ -2233,7 +2301,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       guardShowWaiting: globalSettings.guardShowWaiting,
       autoCompactEnabled: savedGuardEnabled ?? storedSettings.autoCompactEnabled
     }, storedRules, storedStageFence, storedPrompts, storedInjectionScope, storedBot, storedHarness)
-    if (storedBot == null) await orca.storage.set(STORAGE_BOT_INJECTION, hydrated.botInjection).catch(error => logError('迁移 Bot 注入', error))
+    if (storedBot == null) await orca.storage.set(STORAGE_BOT_INJECTION, hydrated.botInjection as unknown as JsonValue).catch(error => logError('迁移 Bot 注入', error))
     if (storedHarness == null) await orca.storage.set(STORAGE_HARNESS_INJECTION, hydrated.harnessInjection as unknown as JsonValue).catch(error => logError('迁移 Harness 注入', error))
     await applySettingsConfig({ ...hydrated, compactRulesByAgent }, true)
     if (Array.isArray(storedLogs) && storedLogs.length !== compactLogs.length) await persistLogsAndCooldowns()
@@ -2282,6 +2350,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (!signal.aborted) void syncKernelModels()
   })
   void Promise.all([hydrate, localCatalogReady]).then(() => {
+    watchKernelConfigFiles()
     if (!signal.aborted) routesFileTimer = setInterval(pollAgentRoutesFile, 2500)
   }).catch(() => {})
 
@@ -2838,6 +2907,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     dispose() {
       return stopping ??= (async () => {
         controller.abort()
+        closeKernelConfigWatchers()
         floatingHttp.closeAllSse()
         clearTimeout(mcpHubBootTimer)
         mcpHubBootTimer = undefined

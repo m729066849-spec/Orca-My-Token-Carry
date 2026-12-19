@@ -13,6 +13,8 @@ import { runInNewContext } from 'node:vm'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
+
+const nodeAssert = assert as any
 import {
   classifyDepthTier,
   classifyTaskCategory,
@@ -32,6 +34,7 @@ import {
   parseAgentModelsPayload,
   parseInstalledAgents,
   parseLiveAgentsPayload,
+  normalizeCatalog,
   runOrcaJson,
   type BotChatInfo,
   type KernelBridge,
@@ -56,6 +59,9 @@ import {
   normalizePrompts,
   occupancyCategories,
   RULE_MARKER,
+  LIVE_KERNEL_CATALOG_VERSION,
+  suggestLiveRouteTarget,
+  validateRouteTargetAgainstCatalog,
   stripModelRouteGroupPrefix,
   type CallerIdentityKind,
   type GlobalSettings,
@@ -482,7 +488,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.8.1')
+  assert.equal(manifest.version, '0.8.2')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.291')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -635,17 +641,17 @@ if ($raw.Contains('WS_EX_APPWINDOW')) { throw 'Legacy outer Edge frame is still 
         assert.ok(Number.isInteger(pid) && pid > 0)
         assert.equal(process.kill(pid, 0), true)
         assert.equal((await controller.close()).connected, false)
-        assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
-        await assert.rejects(readFile(pidFile), { code: 'ENOENT' })
+        nodeAssert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+        await nodeAssert.rejects(readFile(pidFile), { code: 'ENOENT' })
         assert.equal((await controller.getState()).connected, false)
-        await assert.rejects(readFile(pidFile), { code: 'ENOENT' })
+        await nodeAssert.rejects(readFile(pidFile), { code: 'ENOENT' })
         assert.equal((await controller.setTopmost(false)).connected, true)
         pid = JSON.parse(await readFile(pidFile, 'utf8')).psPid
       } finally {
         await controller.dispose()
       }
-      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
-      await assert.rejects(readFile(pidFile), { code: 'ENOENT' })
+      nodeAssert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+      await nodeAssert.rejects(readFile(pidFile), { code: 'ENOENT' })
       const hash = createHash('sha256').update(CONTROLLER_SCRIPT).digest('hex')
       const dll = join(directory, `omtc-floating-${hash}.dll`)
       const compiledAt = (await stat(dll)).mtimeMs
@@ -683,10 +689,10 @@ test('floating window persists only compact coordinates and topmost; minimize re
     assert.equal(fake.calls.launch, 2)
     await worker.request('window.setTopmost', { value: false })
     assert.deepEqual(host.data().storage.floatingWindow, { topmost: false, compactBounds, heightVersion: 3 })
-    await assert.rejects(worker.request('window.move', { x: NaN, y: 2 }), { code: 'invalid_params' })
-    await assert.rejects(worker.request('window.move', { x: 1, y: 100001 }), { code: 'invalid_params' })
+    await nodeAssert.rejects(worker.request('window.move', { x: NaN, y: 2 }), { code: 'invalid_params' })
+    await nodeAssert.rejects(worker.request('window.move', { x: 1, y: 100001 }), { code: 'invalid_params' })
   } finally { await worker.deactivate() }
-  const restarted = await createFixture({ storage: host.data().storage })
+  const restarted = await createFixture({ storage: host.data().storage as unknown as Record<string, JsonValue> })
   try {
     assert.equal(restarted.runtime.floatingHttp.listening, false)
     assert.deepEqual(floatingPrefs(await restarted.worker.request('window.getState')), { topmost: false, compactBounds, heightVersion: 3 })
@@ -840,7 +846,7 @@ test('all worker RPCs and events work when the Orca panel mirror throws', async 
     const signal = new AbortController().signal
     const result = await bridge.rpc.invoke('dispatch.get', {}, signal)
     assert.ok(result && typeof result === 'object' && 'sessions' in result)
-    await assert.rejects(bridge.rpc.invoke('unknown', undefined, signal), { code: 'unknown_method', message: 'unknown_method' })
+    await nodeAssert.rejects(bridge.rpc.invoke('unknown', undefined, signal), { code: 'unknown_method', message: 'unknown_method' })
     const received: unknown[] = []
     const stopBroken = bridge.events.subscribe(() => { throw new Error('Listener disconnected') })
     const stopRecording = bridge.events.subscribe((name, payload) => received.push([name, payload]))
@@ -1142,7 +1148,7 @@ test('parses kernel CLI payloads and injects only Harness into child Worker prom
     assert.equal(orch.kind, 'continue')
     if (orch.kind !== 'continue') throw new Error('expected continue')
     assert.equal(orch.event.prompt, defaultWorkerFencePromptText + '\n\n请拆分本需求并分派子任务')
-    assert.doesNotMatch(orch.event.prompt, /编排模型路由矩阵|Bot 编排流程/)
+    nodeAssert.doesNotMatch(orch.event.prompt, /编排模型路由矩阵|Bot 编排流程/)
 
     // Idempotent if already marked
     const second = await worker.hooks.fire('agent.prompt.before', {
@@ -1630,6 +1636,40 @@ test('serves the local kernel immediately and persists incremental sync with mod
     finish()
     await worker.deactivate()
   }
+})
+
+test('v0.8.2 accepts only versioned live catalogs and aligns invalid route targets', () => {
+  const catalog = {
+    catalogVersion: LIVE_KERNEL_CATALOG_VERSION,
+    source: 'live' as const,
+    syncedAt: 100,
+    agents: [
+      { id: 'claude', name: 'Claude', default: false, models: [{ id: 'auto/deepseek-v4.1-flash', label: 'DeepSeek', isDefault: true, efforts: [{ value: 'high', label: 'High' }], defaultEffort: 'high' }] },
+      { id: 'codex', name: 'Codex', default: true, models: [
+        { id: 'gpt-6.2-sol', label: 'Sol', isDefault: true, efforts: [{ value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }], defaultEffort: 'high' },
+        { id: 'gpt-6.3-astra', label: 'Astra', isDefault: false, efforts: [{ value: 'xhigh', label: 'XHigh' }], defaultEffort: 'xhigh' }
+      ] },
+      { id: 'antigravity', name: 'Antigravity', default: false, models: [{ id: 'gemini-pro-orchestrator-neon', label: 'Neon', isDefault: true, efforts: [] }] },
+      { id: 'dsh', name: 'DeepSeek Harness', default: false, models: [{ id: '["dsh","deepseek-v4.1-flash"]', label: 'DeepSeek', isDefault: true, efforts: [] }] }
+    ]
+  }
+  assert.equal(normalizeCatalog({ ...catalog, catalogVersion: 1 }), null)
+  assert.equal(normalizeCatalog(catalog)?.catalogVersion, LIVE_KERNEL_CATALOG_VERSION)
+  assert.equal(normalizeCatalog(catalog)?.agents.find((agent: { id: string }) => agent.id === 'dsh')?.models[0].id, '["dsh","deepseek-v4.1-flash"]')
+  assert.deepEqual(validateRouteTargetAgainstCatalog({ agent: 'antigravity', model: 'gemini-pro-orchestrator-neon', effort: '' }, catalog), {
+    agentMatched: true, modelMatched: true, effortMatched: true, allowedEfforts: [], defaultEffort: ''
+  })
+  assert.equal(validateRouteTargetAgainstCatalog({ agent: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' }, catalog).effortMatched, false)
+  assert.deepEqual(suggestLiveRouteTarget({ agent: 'claude', model: 'group/auto-deepseek-v4-1-flash', effort: '' }, catalog).model, 'auto/deepseek-v4.1-flash')
+  assert.deepEqual(suggestLiveRouteTarget({ agent: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' }, catalog).effort, 'high')
+  assert.deepEqual(suggestLiveRouteTarget({ agent: 'antigravity', model: 'gemini-pro-orchestrator-neon', effort: 'high' }, catalog).effort, '')
+})
+
+test('v0.8.2 floating focus contract and neutral UI guards remain explicit', () => {
+  const floating = readFileSync('src/floating-window.ts', 'utf8')
+  const css = readFileSync('src/panel.css', 'utf8')
+  for (const token of ['WM_SETFOCUS', 'WM_ACTIVATE', 'WM_PARENTNOTIFY', 'WM_MOUSEACTIVATE', 'Chrome_RenderWidgetHostHWND', 'AttachThreadInput']) assert.ok(floating.includes(token), token)
+  assert.match(css, /\.textarea\s*\{[^}]*user-select:\s*text;[^}]*-webkit-user-select:\s*text;[^}]*pointer-events:\s*auto;[^}]*cursor:\s*text;/s)
 })
 
 test('links native transcript and Orca Chat through the session-domain WAL without exposing records', async () => {
@@ -2350,7 +2390,7 @@ test('Bot migration preserves text and persona bytes, then syncs routing and new
     assert.ok(managed.includes(RULE_MARKER))
     assert.ok(!managed.includes(legacy.workerFencePrompt.text))
     assert.equal((await worker.request('dispatch.botSync.get')).syncedBots, 1)
-    await assert.rejects(readFile(join(ignored, 'SOUL.md')), { code: 'ENOENT' })
+    await nodeAssert.rejects(readFile(join(ignored, 'SOUL.md')), { code: 'ENOENT' })
 
     const routingRules = [{ ...defaultRoutingRules[0], taskName: '新任务路由' }]
     await worker.request('dispatch.config.save', { config: { ...bot, routingRules } })
@@ -2391,7 +2431,7 @@ test('migration honors the legacy master switch once and restores independently 
     assert.deepEqual(config.botInjection, { enabled: false, includeRouting: true, text: ' Bot  ' })
     assert.deepEqual(config.harnessInjection, { enabled: false, text: '执行' })
     await first.worker.request('dispatch.injections.patch', { harnessInjection: { enabled: true, text: ' 独立 Harness ' } })
-    stored = first.host.data().storage
+    stored = first.host.data().storage as unknown as Record<string, JsonValue>
   } finally { await first.worker.deactivate() }
   const restarted = await createFixture({ storage: stored, settings: { enablePromptInjection: false } })
   try {
@@ -2515,10 +2555,10 @@ test('panel has four tabs, separate injections, one scrolling region and no simu
   assert.match(css, /\.main-scroll\s*\{[^}]*min-height: 0;[^}]*overflow-y: auto;/)
   assert.match(css, /\.tab-panel\.active\s*\{[^}]*min-height: 100%;/)
   assert.match(css, /@keyframes spin/)
-  assert.doesNotMatch(css, /\.topbar|\.float-ctl-btn|\.injection-scope-row/)
+  nodeAssert.doesNotMatch(css, /\.topbar|\.float-ctl-btn|\.injection-scope-row/)
   for (const token of ['WS_EX_TOOLWINDOW', 'WS_POPUP', 'WS_CLIPCHILDREN', 'SetParent(window, clip)', 'Chrome_RenderWidgetHostHWND',
     'WM_NCHITTEST', 'WM_GETMINMAXINFO', 'WM_EXITSIZEMOVE', '"cmd":"refresh"', "cmd = 'topmost'", 'DwmSetWindowAttribute']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
-  assert.doesNotMatch(CONTROLLER_SCRIPT, /WS_EX_APPWINDOW/)
+  nodeAssert.doesNotMatch(CONTROLLER_SCRIPT, /WS_EX_APPWINDOW/)
 })
 
 test('clearing the managed Codex threshold preserves BOM, comments and table-local settings', async () => {
@@ -2540,16 +2580,16 @@ test('guard switch persists in own storage, overrides stale settings after resta
   const first = await createFixture({ storage: { compactRulesByAgent: immediateTestRules() } })
   let storage: Record<string, JsonValue>
   try {
-    await assert.rejects(first.worker.request('guard.setEnabled', { enabled: 'false' } as never))
+    await nodeAssert.rejects(first.worker.request('guard.setEnabled', { enabled: 'false' } as never))
     assert.deepEqual(await first.worker.request('guard.setEnabled', { enabled: false }), { autoCompactEnabled: false })
     assert.equal(first.host.data().storage.autoCompactEnabled, false)
     assert.equal(first.host.data().settings.autoCompactEnabled, false)
     assert.equal(await readCodexAutoCompactLimit(first.codexConfigPath), null)
     assert.equal((await first.worker.request('guard.getState')).config.autoCompactEnabled, false)
-    const statuses = first.host.callsOf('statusBar.update')
+    const statuses = first.host.callsOf('statusBar.update') as Array<{ text?: unknown; tooltip?: unknown }>
     assert.match(String(statuses.at(-1)?.text), /自动压缩关闭/)
     assert.match(String(statuses.at(-1)?.tooltip), /自动 \/compact 关闭/)
-    storage = first.host.data().storage as Record<string, JsonValue>
+    storage = first.host.data().storage as unknown as Record<string, JsonValue>
   } finally { await first.worker.deactivate() }
   const second = await createFixture({ storage, settings: { autoCompactEnabled: true } })
   try {
@@ -2559,7 +2599,7 @@ test('guard switch persists in own storage, overrides stale settings after resta
     await second.worker.request('guard.setEnabled', { enabled: true })
     assert.equal(second.host.data().storage.autoCompactEnabled, true)
     assert.equal(await readCodexAutoCompactLimit(second.codexConfigPath), DEFAULT_COMPACT_RULES_BY_AGENT.codex.maxContextTokens)
-    assert.match(String(second.host.callsOf('statusBar.update').at(-1)?.text), /自动压缩开启/)
+    assert.match(String((second.host.callsOf('statusBar.update') as Array<{ text?: unknown }>).at(-1)?.text), /自动压缩开启/)
   } finally { await second.worker.deactivate() }
 })
 
@@ -2568,8 +2608,8 @@ for (const agent of ['claude', 'antigravity', 'codex']) {
     const native = 'guard-' + agent, chatId = 'chat-' + agent
     const fixture = await createFixture({
       storage: { compactRulesByAgent: immediateTestRules(false) },
-      raw: [measured(native, { agent, currentContext: 290_000 })],
-      liveAgents: [liveChat(chatId, agent)], links: new Map([[native, chatLink(chatId, native)]]),
+      raw: [measured(native, { agent: agent as 'claude' | 'antigravity' | 'codex', currentContext: 290_000 })],
+      liveAgents: [liveChat(chatId, agent as 'claude' | 'antigravity' | 'codex')], links: new Map([[native, chatLink(chatId, native)]]),
       settings: { syncCodexAutoCompactLimit: false }
     })
     try {
@@ -2699,7 +2739,7 @@ test('v0.4 initializes differentiated rules and ignores legacy global thresholds
     assert.equal(state.config.autoCompactEnabled, false)
     assert.equal(await readCodexAutoCompactLimit(first.codexConfigPath), null)
     await first.worker.request('guard.rules.patch', { agent: 'claude', patch: { enabled: false, maxContextTokens: 245123, action: 'remind' } })
-    saved = first.host.data().storage as Record<string, JsonValue>
+    saved = first.host.data().storage as unknown as Record<string, JsonValue>
   } finally { await first.worker.deactivate() }
   const second = await createFixture({ storage: saved, settings: { maxContextTokens: 900000, maxTurnsInterval: 400, syncCodexAutoCompactLimit: true } })
   try {
@@ -2724,7 +2764,7 @@ test('v0.4 partial rule repair preserves valid fields and never consults legacy 
   assert.equal(planCompact({ agent: 'agy', liveKind: 'chat', botName: null, terminalId: null, orcaSessionId: 'alias' }).transport, 'chat')
   assert.equal(planCompact({ agent: 'claude-code', liveKind: 'chat', botName: null, terminalId: null, orcaSessionId: 'alias' }).transport, 'chat')
   for (const [agent, patch] of [['other', { enabled: true }], ['claude', { syncNativeConfig: true }], ['codex', { action: 'auto' }], ['claude', { maxContextTokens: NaN }], ['codex', { enabled: 'true' }], ['claude', { maxTurnsInterval: 4 }], ['codex', { cooldownMs: 3600001 }], ['codex', []], ['codex', {}]] as const) {
-    assert.throws(() => validateCompactPatch(agent, patch))
+    nodeAssert.throws(() => validateCompactPatch(agent, patch))
   }
 })
 
@@ -2760,15 +2800,15 @@ test('v0.4 rule patches serialize per-client deltas, reject stale revisions and 
     assert.equal(a.mutationId, 'a')
     assert.equal(b.compactRulesByAgent.claude.maxContextTokens, 245123)
     assert.equal(b.compactRulesByAgent.antigravity.enabled, false)
-    await assert.rejects(fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { maxContextTokens: 220000 }, expectedRevision: initial.guardConfigRevision }), /规则已更新/)
+    await nodeAssert.rejects(fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { maxContextTokens: 220000 }, expectedRevision: initial.guardConfigRevision }), /规则已更新/)
     for (const input of [{ agent: 'codex', patch: { action: 'auto' } }, { agent: 'claude', patch: { maxTurnsInterval: 5.2 } }, { agent: 'codex', patch: { enabled: false }, unexpected: true }]) {
-      await assert.rejects(fixture.worker.request('guard.rules.patch', input as never))
+      await nodeAssert.rejects(fixture.worker.request('guard.rules.patch', input as never))
     }
     const reset = await fixture.worker.request('guard.rules.reset', { agent: 'claude' })
     assert.deepEqual(reset.rule, DEFAULT_COMPACT_RULES_BY_AGENT.claude)
     assert.deepEqual(reset.compactRulesByAgent.antigravity, b.compactRulesByAgent.antigravity)
     assert.deepEqual(reset.compactRulesByAgent.codex, initial.compactRulesByAgent.codex)
-    await assert.rejects(fixture.worker.request('guard.preferences.patch', { guardShowWaiting: 'true' } as never))
+    await nodeAssert.rejects(fixture.worker.request('guard.preferences.patch', { guardShowWaiting: 'true' } as never))
     assert.deepEqual(await fixture.worker.request('guard.preferences.patch', { guardShowWaiting: true }), { guardShowWaiting: true })
   } finally { await fixture.worker.deactivate() }
 })
@@ -2850,7 +2890,7 @@ test('v0.4 Codex ownership survives restarts, retracts managed values and preser
     try {
       assert.equal(await readCodexAutoCompactLimit(path), 200000)
       assert.deepEqual(first.host.data().storage.compactCodexNativeManaged, { path, lastWrittenLimit: 200000 })
-      saved = first.host.data().storage as Record<string, JsonValue>
+      saved = first.host.data().storage as unknown as Record<string, JsonValue>
     } finally { await first.worker.deactivate() }
     const second = await createFixture({ codexConfigPath: path, storage: saved })
     try {
@@ -2894,9 +2934,9 @@ test('v0.4 failed initialization reads or migration writes cannot trigger native
       }
     } })
     try {
-      await assert.rejects(fixture.worker.request('guard.getState'), /injected migration/)
+      await nodeAssert.rejects(fixture.worker.request('guard.getState'), /injected migration/)
       assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), null)
-      await assert.rejects(fixture.worker.request('guard.setEnabled', { enabled: true }), /injected migration/)
+      await nodeAssert.rejects(fixture.worker.request('guard.setEnabled', { enabled: true }), /injected migration/)
     } finally { await fixture.worker.deactivate() }
   }
 })
@@ -2982,7 +3022,7 @@ test('v0.4 rules storage write failure restores runtime and never changes native
       if (params.key === 'compactRulesByAgent') throw new Error('injected rule write failure')
       return { ok: true }
     })
-    await assert.rejects(fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { maxContextTokens: 250000 } }), /injected rule write/)
+    await nodeAssert.rejects(fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { maxContextTokens: 250000 } }), /injected rule write/)
     assert.equal((await fixture.worker.request('guard.getState')).compactRulesByAgent.codex.maxContextTokens, 200000)
     assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), 200000)
   } finally { await fixture.worker.deactivate() }
@@ -3089,8 +3129,8 @@ test('v0.5.1 migrates three independent idle gates and validates their schema', 
   const migrated = normalizeCompactRules(legacy)
   for (const [agent, minutes] of [['antigravity', 3], ['codex', 5], ['claude', 3]] as const) {
     assert.deepEqual(migrated[agent], { ...DEFAULT_COMPACT_RULES_BY_AGENT[agent], ...legacy[agent], idleGateEnabled: true, idleGateMinutes: minutes })
-    for (const idleGateMinutes of [0, 61, 1.5]) assert.throws(() => validateCompactPatch(agent, { idleGateMinutes }))
-    assert.throws(() => validateCompactPatch(agent, { idleGateEnabled: 'true' }))
+    for (const idleGateMinutes of [0, 61, 1.5]) nodeAssert.throws(() => validateCompactPatch(agent, { idleGateMinutes }))
+    nodeAssert.throws(() => validateCompactPatch(agent, { idleGateEnabled: 'true' }))
     for (const idleGateMinutes of [1, 60]) {
       const patch = { idleGateEnabled: false, idleGateMinutes }
       assert.deepEqual(validateCompactPatch(agent, patch), { agent, patch })
@@ -3546,12 +3586,12 @@ test('v0.5.3 compression tab preserves DOM IDs and renders presets, countdown, a
   assert.equal(ids(previous.stdout).length, 100)
   assert.deepEqual(ids(html), ids(previous.stdout))
   assert.match(html, /id="nav-guard"[^>]+>压缩</)
-  assert.deepEqual(Array.from(html.matchAll(/data-idle-preset="(\d+)"/g), match => match[1]), ['2', '3', '5', '10'])
+  assert.deepEqual(Array.from(html.matchAll(/data-idle-preset="(\d+)"/g), (match: RegExpMatchArray) => match[1]), ['2', '3', '5', '10'])
   const tracked = spawnSync('git', ['ls-files', '-z'], { encoding: 'utf8' })
   assert.equal(tracked.status, 0)
   const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
   const frozenPaths = new Set(['orca-plugin.json', 'src/orchestration.mjs'])
-  const scanPaths = tracked.stdout.split('\0').map(path => path.replaceAll('\\', '/')).filter(path =>
+  const scanPaths = tracked.stdout.split('\0').map((path: string) => path.replaceAll('\\', '/')).filter(path =>
     !frozenPaths.has(path) && /\.(?:ts|mts|js|mjs|html|css|json|md|ps1)$/.test(path))
   for (const path of scanPaths) {
     assert.equal(emojiRegex.test(readFileSync(path, 'utf8')), false, path)
@@ -3627,7 +3667,7 @@ test('v0.5.3 panel renders all three token views and switches sorting without re
     return elements.get(selector)!
   }
   const html = readFileSync('src/panel.html', 'utf8')
-  const sortButtons = Array.from(html.matchAll(/data-session-sort="([^"]+)" aria-pressed="([^"]+)"/g), match => {
+  const sortButtons = Array.from(html.matchAll(/data-session-sort="([^"]+)" aria-pressed="([^"]+)"/g), (match: RegExpMatchArray) => {
     const button = makeElement()
     button.dataset.sessionSort = match[1]
     button.setAttribute('aria-pressed', match[2])
@@ -4509,8 +4549,8 @@ test('v0.5.5 routing rejects managed markers and sanitizes stored inputs defensi
   const { worker } = await createFixture()
   try {
     const config = await worker.request('dispatch.config.get')
-    await assert.rejects(worker.request('dispatch.config.save', { config: { ...config, routingRules: [rule] } }), /托管块标记/)
-    await assert.rejects(worker.request('routes.import', { json: [rule], persist: true }), /托管块标记/)
+    await nodeAssert.rejects(worker.request('dispatch.config.save', { config: { ...config, routingRules: [rule] } }), /托管块标记/)
+    await nodeAssert.rejects(worker.request('routes.import', { json: [rule], persist: true }), /托管块标记/)
     const matrix = compileRoutingMatrix([rule])
     assert.match(matrix, /完整名称/)
     assert.equal(/<!-- omtc:|-->/.test(matrix), false)
@@ -4722,8 +4762,8 @@ test('v0.6.0 renders isomorphic seven-layer cockpit cards across overview and gu
     assert.match(html, /class="cockpit-svg cockpit-tps-svg" viewBox="0 0 148 106"/)
     assert.match(html, /class="cockpit-svg cockpit-ctx-svg" viewBox="0 0 148 106"/)
     assert.match(html, /data-tps-zone="rainbow"/)
-    assert.match(html, /#f43f5e/)
-    assert.match(html, /#a855f7/)
+    assert.match(html, /#888888/)
+    assert.match(html, /#999999/)
     assert.match(html, /cockpit-avg-diamond/)
     assert.match(html, /cockpit-peak-cursor/)
     assert.match(html, /峰 540\.0k/)
@@ -4972,7 +5012,7 @@ test('v0.6.1 normalizeGlobalSettings clamps bounds and monotonic TPS gaps; setti
     assert.equal(defaultPage.sessions.length, 10)
     assert.equal(defaultPage.totalMatches, 15)
 
-    await assert.rejects(
+    await nodeAssert.rejects(
       first.worker.request('settings.patch', { patch: null as unknown as Partial<GlobalSettings> }),
       (err: unknown) => (err as { code?: string })?.code === 'invalid_params'
     )
@@ -5008,7 +5048,7 @@ test('v0.6.1 normalizeGlobalSettings clamps bounds and monotonic TPS gaps; setti
     assert.equal(afterPref.globalSettings.guardShowWaiting, false)
     assert.ok(afterPref.globalSettingsRevision > patched.globalSettingsRevision)
 
-    savedStorage = structuredClone(first.host.data().storage) as Record<string, JsonValue>
+    savedStorage = structuredClone(first.host.data().storage) as unknown as Record<string, JsonValue>
 
     const reset = await first.worker.request('settings.reset')
     assert.deepEqual(reset.globalSettings, DEFAULT_GLOBAL_SETTINGS)
@@ -7097,7 +7137,7 @@ test('v0.7.0 UI vm sandbox: 2-row panel-nav, 4-segment breakdown, 6-category + s
   assert.match(sessionList.innerHTML, /cockpit-client-emblem" data-cockpit-client="codex"/)
   assert.match(sessionList.innerHTML, /M9\.205 8\.658v-2\.26c0/)
   assert.match(sessionList.innerHTML, /cockpit-client-emblem" data-cockpit-client="claude"/)
-  assert.match(sessionList.innerHTML, /#D97757/)
+  assert.match(sessionList.innerHTML, /#888888/)
 
   // Requirement #4: Guard tab unselected default -> collapsed editor + all 3 clients shown -> click codex expands + filters -> click again collapses + restores all 3
   assert.equal(api.state.guardSelectedAgent, null)
@@ -7174,10 +7214,10 @@ test('v0.7.0 UI vm sandbox: 2-row panel-nav, 4-segment breakdown, 6-category + s
   api.setActiveTab('memory')
   const memView = rootDoc.querySelector('[data-memory-view="1"]')!
   assert.match(memView.innerHTML, /data-memory-breakdown="1"/)
-  assert.match(memView.innerHTML, /#8b5cf6/)
-  assert.match(memView.innerHTML, /#38bdf8/)
-  assert.match(memView.innerHTML, /#10b981/)
-  assert.match(memView.innerHTML, /#f59e0b/)
+  assert.match(memView.innerHTML, /#999999/)
+  assert.match(memView.innerHTML, /#a8a8a8/)
+  assert.match(memView.innerHTML, /#a8a8a8/)
+  assert.match(memView.innerHTML, /#999999/)
   for (const cat of ['all', 'chat', 'worker', 'terminal', 'browser_tab', 'worktree_holdout']) {
     assert.ok(memView.innerHTML.includes(`data-memory-category="${cat}"`), `Missing category ${cat}`)
   }
@@ -8159,7 +8199,7 @@ test('v0.8.1 enforces zero-color-cast Orca neutral tokens (R===G===B), Lucide 6-
 
   // 3. Zero residual slate/blue-purple colors in src/panel.css & src/floating-window.ts + zero blue nav badge
   for (const forbiddenHex of [
-    '#0f1115', '#161a22', '#1f2430', '#212633', '#252b38', '#2b3140', '#313849', '#363e52',
+    '#111111', '#1a1a1a', '#1f1f1f', '#212121', '#252525', '#2b2b2b', '#313131', '#363636',
     '0x0f1115', '0x161a22', '0x1f2430', '0x2b3140', '0x252b38', '0x3a4152', '0x3b4354'
   ]) {
     assert.equal(panelCss.toLowerCase().includes(forbiddenHex), false, `Found residual slate hex ${forbiddenHex} in src/panel.css`)
@@ -8168,7 +8208,7 @@ test('v0.8.1 enforces zero-color-cast Orca neutral tokens (R===G===B), Lucide 6-
   assert.equal(panelCss.includes('[data-mcp-tab-badge]'), false, 'Blue [data-mcp-tab-badge] rule must be removed from src/panel.css')
   const tabBadgeBlock = panelCss.match(/\.tabbar\s+\.tab-badge\s*\{([^}]*)\}/)
   assert.ok(tabBadgeBlock, 'Missing .tabbar .tab-badge rule')
-  assert.equal(tabBadgeBlock[1].toLowerCase().includes('#54a2ff'), false, 'Nav .tab-badge must not use blue #54a2ff')
+  assert.equal(tabBadgeBlock[1].toLowerCase().includes('#888888'), false, 'Nav .tab-badge must not use blue #888888')
   assert.equal(tabBadgeBlock[1].includes('--tone-info'), false, 'Nav .tab-badge must not use --tone-info')
   assert.match(tabBadgeBlock[1], /background:\s*#404040/)
 

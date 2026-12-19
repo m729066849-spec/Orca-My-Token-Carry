@@ -650,6 +650,8 @@ public static class OmtcWindow {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern IntPtr GetFocus();
+  [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT rect);
   [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr h, out RECT rect);
   [StructLayout(LayoutKind.Sequential)] internal struct POINT { public int X, Y; }
@@ -807,12 +809,27 @@ public static class OmtcWindow {
   }
 
   internal static void FocusEdge(IntPtr edge) {
+    IntPtr target = edge;
+    if (IsWindow(edge)) {
+      EnumChildWindows(edge, (child, param) => {
+        if (!IsWindowVisible(child)) return true;
+        var name = new StringBuilder(128);
+        GetClassName(child, name, name.Capacity);
+        if (name.ToString() == "Chrome_RenderWidgetHostHWND") { target = child; return false; }
+        return true;
+      }, IntPtr.Zero);
+    }
     uint pid;
-    uint target = GetWindowThreadProcessId(edge, out pid), current = GetCurrentThreadId();
-    if (target == 0) return;
-    bool attached = target != current && AttachThreadInput(current, target, true);
-    try { SetFocus(edge); }
-    finally { if (attached) AttachThreadInput(current, target, false); }
+    uint targetThread = GetWindowThreadProcessId(target, out pid), current = GetCurrentThreadId();
+    if (targetThread == 0) return;
+    bool attached = targetThread != current && AttachThreadInput(current, targetThread, true);
+    try { SetFocus(target); }
+    finally { if (attached) AttachThreadInput(current, targetThread, false); }
+  }
+
+  public static bool FocusWithin(IntPtr edge) {
+    IntPtr focus = GetFocus();
+    return focus != IntPtr.Zero && (focus == edge || IsChild(edge, focus));
   }
 
   public static bool MatchesWindow(IntPtr h, string title) {
@@ -922,6 +939,9 @@ public sealed class OmtcHostWindow : IDisposable {
   const int WS_EX_TOOLWINDOW = 0x80, SW_HIDE = 0, SW_SHOW = 5;
   const uint WM_NCCALCSIZE = 0x83, WM_NCHITTEST = 0x84, WM_GETMINMAXINFO = 0x24, WM_DPICHANGED = 0x02E0;
   const uint WM_EXITSIZEMOVE = 0x232, WM_SIZING = 0x214, WM_SIZE = 5, WM_TIMER = 0x113;
+  const uint WM_SETFOCUS = 0x0007, WM_ACTIVATE = 0x0006, WM_MOUSEACTIVATE = 0x0021, WM_PARENTNOTIFY = 0x0210;
+  const uint WM_LBUTTONDOWN = 0x0201;
+  const int MA_ACTIVATE = 1;
   const int HTCLIENT = 1, HTCAPTION = 2, HTTOP = 12, HTBOTTOM = 15;
   const uint InvokeMessage = 0x8001;
   delegate IntPtr WindowProc(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
@@ -1268,6 +1288,24 @@ public sealed class OmtcHostWindow : IDisposable {
     try {
       switch (message) {
       case InvokeMessage: if (pending != null) pending(); return IntPtr.Zero;
+      case WM_SETFOCUS:
+        if (hwnd == handle && edge != IntPtr.Zero) OmtcWindow.FocusEdge(edge);
+        return IntPtr.Zero;
+      case WM_ACTIVATE:
+        if ((wparam.ToInt64() & 0xffff) != 0 && edge != IntPtr.Zero && !OmtcWindow.FocusWithin(edge)) OmtcWindow.FocusEdge(edge);
+        break;
+      case WM_PARENTNOTIFY:
+        if ((wparam.ToInt64() & 0xffff) == WM_LBUTTONDOWN && topmost && OmtcWindow.IsWindowVisible(handle) && OmtcWindow.GetForegroundWindow() != handle) {
+          OmtcWindow.Activate(handle);
+          return IntPtr.Zero;
+        }
+        break;
+      case WM_MOUSEACTIVATE:
+        if (topmost && OmtcWindow.IsWindowVisible(handle) && OmtcWindow.GetForegroundWindow() != handle) {
+          OmtcWindow.Activate(handle);
+          return Result(MA_ACTIVATE);
+        }
+        break;
       case WM_NCCALCSIZE: return IntPtr.Zero;
       case WM_NCHITTEST:
         var point = MousePoint(lparam);

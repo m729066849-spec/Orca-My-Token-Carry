@@ -1,4 +1,3 @@
-import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { existsSync, statSync, type Dirent } from 'node:fs'
 import { readFile, readdir, stat } from 'node:fs/promises'
@@ -6,9 +5,8 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { env, execPath, platform } from 'node:process'
 import type { DatabaseSync } from 'node:sqlite'
-import * as zlib from 'node:zlib'
 import type { LiveAgentInfo } from './audit'
-import type { CallerIdentityKind, KernelAgent, KernelCatalog, KernelEffort, KernelModel } from './protocol'
+import { LIVE_KERNEL_CATALOG_VERSION, type CallerIdentityKind, type KernelAgent, type KernelCatalog, type KernelEffort, type KernelModel } from './protocol'
 
 export type KernelBridge = {
   resolveCli(): string
@@ -270,6 +268,11 @@ function parseEfforts(raw: unknown): KernelEffort[] {
   if (!Array.isArray(raw)) return []
   const list: KernelEffort[] = []
   for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      const value = item.trim()
+      list.push({ value, label: value })
+      continue
+    }
     const obj = asRecord(item)
     const value = typeof obj.value === 'string' ? obj.value.trim() : ''
     if (!value) continue
@@ -288,8 +291,8 @@ function parseModels(raw: unknown): KernelModel[] {
   const models: KernelModel[] = []
   for (const item of raw) {
     const obj = asRecord(item)
-    const id = typeof obj.id === 'string' ? obj.id.trim() : ''
-    if (!id || seen.has(id)) continue
+    const id = typeof obj.id === 'string' ? obj.id : ''
+    if (!id.trim() || seen.has(id)) continue
     seen.add(id)
     models.push({
       id,
@@ -297,16 +300,17 @@ function parseModels(raw: unknown): KernelModel[] {
       ...(typeof obj.description === 'string' ? { description: obj.description } : {}),
       isDefault: Boolean(obj.isDefault),
       efforts: parseEfforts(obj.efforts),
-      ...(typeof obj.defaultEffort === 'string' ? { defaultEffort: obj.defaultEffort } : {})
+      ...(typeof obj.defaultEffort === 'string' ? { defaultEffort: obj.defaultEffort } : {}),
+      ...(typeof obj.resolvedModel === 'string' ? { resolvedModel: obj.resolvedModel } : {})
     })
   }
   return models
 }
 
-const agentNames = new Map([['claude', 'Claude'], ['codex', 'Codex'], ['antigravity', 'Antigravity']])
+const agentNames = new Map([['claude', 'Claude'], ['codex', 'Codex'], ['antigravity', 'Antigravity'], ['dsh', 'DeepSeek Harness']])
 
-function catalogAgent(id: string, models: KernelModel[]): KernelAgent {
-  return { id, name: agentNames.get(id) ?? id, default: false, models }
+function catalogAgent(id: string, models: KernelModel[], name?: string, isDefault = false): KernelAgent {
+  return { id, name: name || agentNames.get(id) || id, default: isDefault, models }
 }
 
 export function mergeKernelAgents(...sources: (readonly KernelAgent[])[]): KernelAgent[] {
@@ -353,40 +357,6 @@ async function readJsonFile(file: string): Promise<Record<string, unknown>> {
     return asRecord(JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, '')))
   } catch {
     return {}
-  }
-}
-
-async function readOrcaModelDatabase(): Promise<KernelAgent[]> {
-  try {
-    const { DatabaseSync } = await import('node:sqlite')
-    const dataDir = env.ORCA_USER_DATA_PATH || join(env.APPDATA || '', 'orca')
-    const database = new DatabaseSync(join(dataDir, 'agent-model-catalog.db'), { readOnly: true })
-    try {
-      const seen = new Set<string>()
-      const agents: KernelAgent[] = []
-      for (const row of database.prepare('SELECT key, value FROM rows ORDER BY seq DESC').iterate()) {
-        if (typeof row.key !== 'string' || typeof row.value !== 'string') continue
-        const agent = row.key.split('\0', 1)[0]
-        if (!agent || seen.has(agent)) continue
-        seen.add(agent)
-        try {
-          let json = row.value
-          if (json.startsWith('z1:')) {
-            if (typeof zlib.zstdDecompressSync !== 'function') continue
-            json = zlib.zstdDecompressSync(Buffer.from(json.slice(3), 'base64')).toString('utf8')
-          }
-          const value = asRecord(JSON.parse(json))
-          const live = parseModels(asRecord(value.live).models)
-          const models = live.length ? live : parseModels(asRecord(value.discovered).models)
-          if (models.length) agents.push(catalogAgent(agent, models))
-        } catch { /* an unreadable row does not invalidate any other agent */ }
-      }
-      return agents
-    } finally {
-      database.close()
-    }
-  } catch {
-    return []
   }
 }
 
@@ -535,62 +505,29 @@ export function lookupTerminalIdentitySync(terminalId: string, orcaDataDir?: str
   }, unknown)
 }
 
-async function readClaudeModels(home: string): Promise<KernelAgent[]> {
-  const settings = await readJsonFile(join(home, '.claude', 'settings.json'))
-  const models = parseModels([{ id: settings.model, isDefault: true }])
-  return models.length ? [catalogAgent('claude', models)] : []
-}
-
-async function readCodexModels(home: string): Promise<KernelAgent[]> {
-  const directory = join(home, '.codex')
-  const [toml, cache] = await Promise.all([
-    readFile(join(directory, 'config.toml'), 'utf8').catch(() => ''),
-    readJsonFile(join(directory, 'models_cache.json'))
-  ])
-  const defaultModel = /^model\s*=\s*"([^"]+)"/m.exec(toml)?.[1]
-  const entries = Array.isArray(cache.models) ? cache.models.map(asRecord) : []
-  const models = parseModels(entries.map(entry => ({
-    id: entry.slug,
-    label: entry.display_name,
-    isDefault: entry.slug === defaultModel,
-    defaultEffort: entry.default_reasoning_level,
-    efforts: Array.isArray(entry.supported_reasoning_levels) ? entry.supported_reasoning_levels.map(level => ({
-      value: asRecord(level).effort,
-      description: asRecord(level).description
-    })) : []
-  })))
-  if (defaultModel && !models.some(model => model.id === defaultModel)) {
-    models.unshift({ id: defaultModel, label: defaultModel, isDefault: true, efforts: [] })
-  }
-  return models.length ? [catalogAgent('codex', models)] : []
-}
-
 export async function readLocalCatalogFast(
   cached: KernelCatalog | null = null,
-  sessions: ObservedModel[] = [],
-  home = homedir()
+  _sessions: ObservedModel[] = [],
+  _home = homedir()
 ): Promise<KernelCatalog> {
-  const [orca, claude, codex] = await Promise.all([
-    readOrcaModelDatabase(),
-    readClaudeModels(home),
-    readCodexModels(home)
-  ])
-  return {
-    agents: mergeKernelAgents(catalogFromSessions(sessions), cached?.agents ?? [], claude, codex, orca),
-    syncedAt: cached?.syncedAt || Date.now(),
-    source: 'cache'
-  }
+  return cached?.catalogVersion === LIVE_KERNEL_CATALOG_VERSION && Array.isArray(cached.agents)
+    ? { ...cached, source: cached.source || 'local', catalogVersion: LIVE_KERNEL_CATALOG_VERSION }
+    : { agents: [], syncedAt: 0, source: 'local', catalogVersion: LIVE_KERNEL_CATALOG_VERSION }
 }
 
 export function normalizeCatalog(raw: unknown): KernelCatalog | null {
   const catalog = asRecord(raw)
-  if (!Array.isArray(catalog.agents)) return null
+  if (catalog.catalogVersion !== LIVE_KERNEL_CATALOG_VERSION || !Array.isArray(catalog.agents)) return null
   const agents = parseInstalledAgents({ result: { agents: catalog.agents } })
   const models = new Map(catalog.agents.map(asRecord).map(agent => [agent.id, parseModels(agent.models)]))
   return {
     agents: agents.map(agent => ({ ...agent, models: models.get(agent.id) ?? [] })),
     syncedAt: typeof catalog.syncedAt === 'number' && Number.isFinite(catalog.syncedAt) ? catalog.syncedAt : 0,
-    source: 'cache'
+    source: catalog.source === 'live' || catalog.source === 'cache' || catalog.source === 'fallback' || catalog.source === 'local'
+      ? catalog.source
+      : 'local',
+    catalogVersion: LIVE_KERNEL_CATALOG_VERSION,
+    ...(typeof catalog.error === 'string' ? { error: catalog.error } : {})
   }
 }
 
@@ -712,17 +649,16 @@ export function createKernelBridge(deps: KernelDeps = {}): KernelBridge {
       const agents = new Map<string, KernelAgent>()
       const failures: string[] = []
       const snapshot = (settled: boolean): KernelCatalog => ({
-        agents: mergeKernelAgents(base.agents, [...agents.values()]),
+        agents: [...agents.values()],
         syncedAt: Date.now(),
         source: settled && !failures.length ? 'live' : 'cache',
-        ...(failures.length ? { error: failures.join('；') } : {})
+        catalogVersion: LIVE_KERNEL_CATALOG_VERSION,
+        ...(failures.length ? { error: '客户端模型探测失败：' + failures.join('；') } : {})
       })
       try {
         const installedPayload = await runOrcaJson(cli, ['agent', 'installed', '--environment', 'local', '--json'], 10_000, deadline)
+        if (!Array.isArray(asRecord(installedPayload.result).agents)) throw new Error('已安装客户端响应格式无效')
         const installed = parseInstalledAgents(installedPayload)
-        if (!installed.length) {
-          failures.push('未发现已安装的本机客户端')
-        }
         await Promise.allSettled(
           installed.map(async agent => {
             try {
@@ -733,15 +669,20 @@ export function createKernelBridge(deps: KernelDeps = {}): KernelBridge {
                 deadline
               )
               if (!Array.isArray(asRecord(payload.result).models)) throw new Error('模型响应格式无效')
-              agents.set(agent.id, { ...agent, models: parseAgentModelsPayload(payload) })
+              agents.set(agent.id, catalogAgent(agent.id, parseAgentModelsPayload(payload), agent.name, agent.default))
             } catch (error) {
-              failures.push(agent.id + ' · ' + (error instanceof Error ? error.message : '模型同步失败'))
+              const previous = base.catalogVersion === LIVE_KERNEL_CATALOG_VERSION
+                ? base.agents.find(item => item.id === agent.id)
+                : undefined
+              if (previous) agents.set(agent.id, previous)
+              failures.push(agent.name + ' (' + agent.id + ') · ' + (error instanceof Error ? error.message : '模型同步失败'))
             }
             if (!deadline.aborted) onProgress?.(snapshot(false))
           })
         )
       } catch (error) {
-        failures.push(error instanceof Error ? error.message : '本机模型同步失败')
+        failures.push('已安装客户端列表 · ' + (error instanceof Error ? error.message : '本机模型同步失败'))
+        return { agents: [], syncedAt: Date.now(), source: 'cache', catalogVersion: LIVE_KERNEL_CATALOG_VERSION, error: failures.join('；') }
       }
       return snapshot(true)
     },

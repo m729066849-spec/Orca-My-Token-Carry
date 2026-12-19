@@ -86,9 +86,44 @@ const config = {
   autoCompactEnabled: true, guardShowWaiting: false, syncCodexAutoCompactLimit: true,
   maxContextTokens: 800000, maxTurnsInterval: 200, compactCommand: '/compact',
   agentRoutesIngestMode: 'auto', routingRules: defaultRoutingRules,
-  ...normalizeInjections(undefined, undefined, defaultPrompts),
+  ...normalizeInjections({ enabled: false }, { enabled: true }, defaultPrompts),
   compactRulesByAgent: structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT), guardConfigRevision: 1
 }
+const liveCatalog = {
+  catalogVersion: 2,
+  syncedAt: Date.now(),
+  source: 'live',
+  agents: [
+    { id: 'codex', name: 'Codex', default: true, models: [
+      { id: 'gpt-6.2-sol', label: 'GPT 6.2 Sol', isDefault: true, efforts: [{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }], defaultEffort: 'high' },
+      { id: 'auto/gpt-6.2-sol', label: 'Auto GPT 6.2 Sol', isDefault: false, efforts: [{ value: 'high', label: 'High' }], defaultEffort: 'high' },
+      { id: 'gpt-6.3-astra', label: 'GPT 6.3 Astra', isDefault: false, efforts: [{ value: 'xhigh', label: 'XHigh' }], defaultEffort: 'xhigh' }
+    ] },
+    { id: 'claude', name: 'Claude', default: false, models: [
+      { id: 'auto/deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', isDefault: true, efforts: [{ value: 'high', label: 'High' }], defaultEffort: 'high' },
+      { id: 'kk-gpt/deepseek-v4.1-flash[1m]', label: 'DeepSeek V4.1 Flash 1M', isDefault: false, efforts: [{ value: 'medium', label: 'Medium' }], defaultEffort: 'medium' }
+    ] },
+    { id: 'antigravity', name: 'Antigravity', default: false, models: [
+      { id: 'gemini-pro-orchestrator-neon', label: 'Gemini Pro Orchestrator Neon', isDefault: true, efforts: [] },
+      { id: 'gemini-pro-orchestrator', label: 'Gemini Pro Orchestrator', isDefault: false, efforts: [] }
+    ] },
+    { id: 'dsh', name: 'DeepSeek Harness', default: false, models: [
+      { id: '["dsh","deepseek-v4.1-flash"]', label: 'DeepSeek V4.1 Flash', isDefault: true, efforts: [{ value: 'high', label: 'High' }], defaultEffort: 'high' }
+    ] }
+  ]
+}
+config.routingRules = structuredClone(defaultRoutingRules)
+const invalidTargets = [
+  { agent: 'claude', model: 'group/auto-deepseek-v4-1-flash', effort: '' },
+  { agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash[1m]', effort: 'xhigh' },
+  { agent: 'codex', model: 'gpt-6.1-terra', effort: 'high' },
+  { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' },
+  { agent: 'codex', model: 'gpt-6.2-sol', effort: 'invalid' },
+  { agent: 'codex', model: 'gpt-6.3-astra', effort: 'high' }
+]
+invalidTargets.forEach((target, index) => {
+  if (config.routingRules[index]) config.routingRules[index].primary = target
+})
 let globalSettings = { ...DEFAULT_GLOBAL_SETTINGS }
 let globalSettingsRevision = 1
 let settingsOpen = false
@@ -1136,7 +1171,7 @@ function request(name, input) {
     settingsOpen = Boolean(input?.open)
     return { ok: true, settingsOpen, visible: windowVisible }
   }
-  if (name === 'kernel.getModels') return { agents: [], syncedAt: Date.now(), source: 'fixture', syncing: false }
+  if (name === 'kernel.getModels' || name === 'kernel.refreshModels') return liveCatalog
   if (name === 'dispatch.botSync.get') return botSyncStatus()
   if (name === 'dispatch.injections.patch') {
     for (const key of ['botInjection', 'harnessInjection']) Object.assign(config[key], input[key])

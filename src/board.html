@@ -16,8 +16,9 @@
         <div class="board-zoom"><button type="button" data-board-zoom="out" aria-label="缩小">−</button><output data-board-zoom-readout>100%</output><button type="button" data-board-zoom="in" aria-label="放大">+</button><button type="button" data-board-zoom="fit">Fit</button></div>
       </div>
     </section>
-    <section class="board-canvas" aria-label="全局工作树导图">
+    <section class="board-canvas board-viewport" aria-label="全局工作树导图">
       <svg width="0" height="0" aria-hidden="true"><defs><linearGradient id="agy-spectrum"><stop stop-color="#4285f4"/><stop offset=".4" stop-color="#34a853"/><stop offset=".65" stop-color="#fbbc04"/><stop offset="1" stop-color="#ea4335"/></linearGradient></defs></svg>
+      <canvas class="board-ocean" aria-hidden="true"></canvas>
       <canvas class="board-edges" aria-hidden="true"></canvas><div id="board-nodes" class="board-nodes"></div>
       <div class="board-empty" hidden><strong>当前没有运行会话</strong><button type="button" data-board-toggle-idle>展开在线空闲会话</button></div>
       <div role="status" class="board-notice" hidden></div>

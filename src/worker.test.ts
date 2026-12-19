@@ -5064,6 +5064,11 @@ test('v0.6.1 normalizeGlobalSettings clamps bounds and monotonic TPS gaps; setti
     overviewPageSize: 50,
     freezeWhenHidden: true,
     lowPowerRender: false,
+    boardOceanEnabled: true,
+    boardOceanLayout: 'horizon',
+    boardOceanTempo: 'linked',
+    boardOceanTone: 'subtle',
+    boardOceanFps: 30,
     compactCooldownMinutes: 1,
     compactCooldownTurns: 100,
     minTurnsContextFloorK: 10,
@@ -5572,6 +5577,8 @@ test('v0.6.1 OmtcHostWindow 5th Settings button, vm sandbox dynamic gauges & set
   assert.match(settingsView.innerHTML, /座舱码表与 TPS 五色段分级/)
   assert.match(settingsView.innerHTML, /性能采样与内存减负/)
   assert.match(settingsView.innerHTML, /压缩全局护栏、AGY 自愈与窗口重置/)
+  assert.match(settingsView.innerHTML, /全局看板虎鲸海景/)
+  assert.equal((settingsView.innerHTML.match(/data-settings-field="boardOcean/g) || []).length, 5)
   assert.match(settingsView.innerHTML, /data-settings-preset="fast"/)
   assert.match(settingsView.innerHTML, /data-settings-preview-slider/)
   assert.match(settingsView.innerHTML, /data-settings-layout="size"/)
@@ -8852,6 +8859,117 @@ test('v0.8.1 prevents #tab-routing expanded header wrapping, replaces truncated 
   assert.ok(summaryIconEl.outerHTML.includes(api.ICONS.palette), 'Expected .rule-summary-icon SVG to update synchronously on icon change')
 })
 
+test('ocean settings reject coercion, preserve valid fallback and reset with the board', async () => {
+  const defaults = { boardOceanEnabled: true, boardOceanLayout: 'horizon', boardOceanTempo: 'linked', boardOceanTone: 'subtle', boardOceanFps: 30 }
+  const custom = { boardOceanEnabled: false, boardOceanLayout: 'free', boardOceanTempo: 'cruise', boardOceanTone: 'wireframe', boardOceanFps: 60 } as const
+  const invalid = { boardOceanEnabled: 0, boardOceanLayout: 'FREE', boardOceanTempo: {}, boardOceanTone: ['crisp'], boardOceanFps: '60' }
+  const ocean = (settings: object) => Object.fromEntries(Object.entries(settings).filter(([key]) => key.startsWith('boardOcean')))
+  assert.deepEqual(ocean(normalizeGlobalSettings({})), defaults)
+  assert.deepEqual(ocean(normalizeGlobalSettings(invalid)), defaults)
+  assert.deepEqual(ocean(normalizeGlobalSettings(invalid, custom)), custom)
+  assert.equal(normalizeGlobalSettings({ boardOceanTone: 'crisp' }).boardOceanTone, 'crisp')
+  for (const fps of [0, 23, 24, 25, 29.9, 30, 59, 60, 61, Infinity, null]) {
+    assert.equal(normalizeGlobalSettings({ boardOceanFps: fps }).boardOceanFps, fps === 24 || fps === 60 ? fps : 30)
+  }
+  const board = fakeBoardWindowController()
+  const { worker, bridge } = await createFixture({ boardWindow: board.controller })
+  const events: any[] = []
+  const unsubscribe = bridge.events.subscribe((event, data) => { if (event === 'board.presentation') events.push(data) })
+  try {
+    await worker.request('board.openWindow')
+    assert.equal(events.at(-1).windowState.visible, true)
+    await worker.request('settings.patch', { patch: custom })
+    assert.deepEqual(ocean(events.at(-1).globalSettings), custom)
+    assert.deepEqual(ocean((await worker.request('board.getState')).globalSettings), custom)
+    await worker.request('board.tuckWindow')
+    assert.equal(events.at(-1).windowState.visible, false)
+    await worker.request('settings.reset')
+    assert.deepEqual(ocean(events.at(-1).globalSettings), defaults)
+    assert.ok(events.every((event, i) => !i || event.revision > events[i - 1].revision))
+  } finally { unsubscribe(); await worker.deactivate() }
+})
+
+test('ocean scheduler releases its buffer, suspends on host hide and reuses the skin gradient', () => {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const engine = source.slice(source.indexOf('const cv='), source.indexOf('const ctx = edges'))
+  let gradients = 0, frames = 0, pending = 0
+  const context = new Proxy({
+    createLinearGradient() { gradients++; return { addColorStop() {} } },
+    clearRect() { frames++ }
+  }, { get: (obj, key) => Reflect.get(obj, key) ?? (() => {}) })
+  const cv = { width: 300, height: 150, getContext: () => context }
+  const document = { hidden: false, querySelector: () => cv }
+  const motion = { matches: false }
+  const snapshot = { orcaHub: { runningCount: 2, waitingCount: 0, totalActiveTps: 125 } }
+  const api = runInNewContext(engine +
+    '\nW=3840; H=2160; ({ tick, apply(data) { presentation(data); ocean(); return { raf, period } } })', {
+    document, motion, snapshot, devicePixelRatio: 2, panX: 0, panY: 0, canvas: { classList: { toggle() {} } },
+    requestAnimationFrame() { return ++pending }, cancelAnimationFrame(id: number) { if (id) pending-- }
+  })
+  const data = { globalSettings: { ...DEFAULT_GLOBAL_SETTINGS }, windowState: { visible: true }, revision: 1 }
+  const settings = data.globalSettings
+  assert.equal(api.apply(data).period, 50)
+  assert.ok(cv.width * cv.height <= 1600000 && cv.width > 1)
+  for (let i = 0; i < 60; i++) { pending--; api.tick(100 + i * 1000 / 60) }
+  assert.equal(frames, 20)
+  assert.equal(pending, 1)
+  snapshot.orcaHub.runningCount = 0
+  assert.equal(api.apply(data).period, 1000 / 15)
+  settings.lowPowerRender = false
+  settings.boardOceanTone = 'wireframe'
+  settings.boardOceanTempo = 'cruise'
+  settings.boardOceanFps = 24
+  assert.equal(api.apply(data).period, 1000 / 24)
+  assert.equal(gradients, 0)
+  settings.boardOceanTone = 'crisp'
+  api.apply(data); api.apply(data)
+  assert.equal(gradients, 1)
+  assert.equal(api.apply({ ...data, windowState: { visible: false }, revision: 2 }).raf, 0)
+  assert.equal(api.apply(data).raf, 0)
+  assert.equal(pending, 0)
+  data.revision = 3
+  assert.ok(api.apply(data).raf)
+  document.hidden = true
+  assert.equal(api.apply(data).raf, 0)
+  document.hidden = false
+  motion.matches = true
+  assert.equal(api.apply(data).raf, 0)
+  motion.matches = false
+  settings.boardOceanEnabled = false
+  assert.equal(api.apply(data).raf, 0)
+  assert.deepEqual([cv.width, cv.height], [1, 1])
+  settings.boardOceanEnabled = true
+  assert.ok(api.apply(data).raf && cv.width > 1)
+})
+
+test('ocean is a passive grayscale layer below the four-level board', () => {
+  const html = readFileSync('src/board.html', 'utf8')
+  assert.match(html, /board-viewport[\s\S]*<canvas class="board-ocean" aria-hidden="true"><\/canvas>\s*<canvas class="board-edges"[\s\S]*id="board-nodes"/)
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const engine = source.slice(source.indexOf('const cv='), source.indexOf('const ctx = edges'))
+  const root = readFileSync('src/board.css', 'utf8').split('}')[0]
+  assert.match(engine, /new Float32Array\(39\)/)
+  assert.match(source, /const MAX_CARDS = 70/)
+  assert.match(source, /Math.max\(0\.42,/)
+  for (const [, hex] of (engine + root).matchAll(/#([0-9a-f]{3,6})\b/gi)) {
+    const rgb = hex.length === 3 ? [...hex] : hex.match(/../g)!
+    assert.equal(new Set(rgb).size, 1, hex)
+  }
+  for (const [, r, g, b] of (engine + root).matchAll(/rgba?\((\d+),\s*(\d+),\s*(\d+)/g)) {
+    assert.equal(r, g); assert.equal(r, b)
+  }
+  for (const file of ['src/panel.html', 'mcp/omtc-orchestration.mjs', 'src/orchestration.mjs', 'orca-plugin.json']) {
+    const baseline = spawnSync('git', ['show', 'ae11b3a:' + file], { encoding: 'utf8' })
+    assert.equal(baseline.status, 0)
+    const current = readFileSync(file, 'utf8')
+    if (file === 'orca-plugin.json') {
+      const manifest = JSON.parse(current)
+      assert.equal(manifest.contributes.statusBarItems.length, 2)
+      assert.deepEqual({ ...manifest, version: '0.9.3' }, JSON.parse(baseline.stdout))
+    } else assert.equal(current, baseline.stdout)
+  }
+})
+
 test('board topology: active folds only online idle and keeps L1 siblings and telemetry thresholds', () => {
   const base = assembleLedger([history('sample')], workspaces, [measured('sample')], [], [], configDefaults)[0]
   const row = { ...base, running: true, isActivelyRunning: false, liveKind: 'chat' as const, liveState: 'done' as const,
@@ -9052,6 +9170,7 @@ test('board layout keeps 1500 leaves and all branches disjoint at both levels of
     const { output, edges, byKey, width, height } = api.buildLayout(data, compact)
     assert.equal(output.length, 1504)
     assert.equal(byKey.get('solo').y, byKey.get('bot:a').y)
+    assert.deepEqual(['hub:orca', 'bot:a', 'home', 'session:1'].map(key => byKey.get(key).kind), ['hub', 'bot', 'worktree', 'session'])
     for (const { parent, node } of edges) assert.ok(parent.y + parent.height <= node.y)
     const active = new Set<any>()
     for (const node of output.sort((a: any, b: any) => a.y - b.y)) {

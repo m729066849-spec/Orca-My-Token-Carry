@@ -20,6 +20,11 @@ const DEFAULT_GLOBAL_SETTINGS = {
   overviewPageSize: 10,
   freezeWhenHidden: true,
   lowPowerRender: true,
+  boardOceanEnabled: true,
+  boardOceanLayout: 'horizon',
+  boardOceanTempo: 'linked',
+  boardOceanTone: 'subtle',
+  boardOceanFps: 30,
   compactCooldownMinutes: 3,
   compactCooldownTurns: 8,
   minTurnsContextFloorK: 50,
@@ -48,6 +53,8 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
   const baseInt = key => (typeof fb[key] === 'number' && Number.isFinite(fb[key]) ? fb[key] : DEFAULT_GLOBAL_SETTINGS[key])
   const baseBool = key => (typeof fb[key] === 'boolean' ? fb[key] : DEFAULT_GLOBAL_SETTINGS[key])
   const pickBool = key => (typeof source[key] === 'boolean' ? source[key] : baseBool(key))
+  const pick = (key, options) =>
+    options.find(v => v === source[key]) ?? options.find(v => v === fb[key]) ?? DEFAULT_GLOBAL_SETTINGS[key]
   const tpsYellowMin = clampGlobalInt(source.tpsYellowMin, baseInt('tpsYellowMin'), 5, 1500)
   const tpsGreenMin = clampGlobalInt(source.tpsGreenMin, baseInt('tpsGreenMin'), tpsYellowMin + 5, 2980)
   const tpsBlueMin = clampGlobalInt(source.tpsBlueMin, baseInt('tpsBlueMin'), tpsGreenMin + 5, 2985)
@@ -67,6 +74,11 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     overviewPageSize: clampGlobalInt(source.overviewPageSize, baseInt('overviewPageSize'), 5, 50),
     freezeWhenHidden: pickBool('freezeWhenHidden'),
     lowPowerRender: pickBool('lowPowerRender'),
+    boardOceanEnabled: pickBool('boardOceanEnabled'),
+    boardOceanLayout: pick('boardOceanLayout', ['horizon', 'free']),
+    boardOceanTempo: pick('boardOceanTempo', ['linked', 'cruise']),
+    boardOceanTone: pick('boardOceanTone', ['subtle', 'crisp', 'wireframe']),
+    boardOceanFps: pick('boardOceanFps', [24, 30, 60]),
     compactCooldownMinutes: clampGlobalInt(source.compactCooldownMinutes, baseInt('compactCooldownMinutes'), 1, 60),
     compactCooldownTurns: clampGlobalInt(source.compactCooldownTurns, baseInt('compactCooldownTurns'), 1, 100),
     minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
@@ -139,6 +151,11 @@ let boardWindow = { width: 650, visible: true, drawerState: 'expanded', pinned: 
 let boardSize = 4
 let idleOnly = false
 let boardRevision = 0
+const presentation = () => ({ windowState: boardWindow, globalSettings, revision: boardRevision })
+function pushPresentation() {
+  boardRevision++
+  emit('board.presentation', presentation())
+}
 function boardState(scope, query = {}) {
   const now = Date.now()
   const ledger = Array.from({ length: boardSize }, (_, i) => {
@@ -163,13 +180,14 @@ function boardState(scope, query = {}) {
       currentContext: index === 3 ? 176000 : 74200, peakContext: index === 3 ? 190000 : 96000, totalTokens: 300000, cachedInputTokens: 160000, freshInputTokens: 95000, totalOutputTokens: 45000, hasTokenBreakdown: true, turns: 18, refetchMultiplier: index === 3 ? 120 : 1.2
     }
   })
-  return buildBoardTopology({ ledger, scope, idleLimit: query.idleLimit, expandedLimits: query.expandedLimits, windowState: boardWindow, generatedAt: now,
+  return { ...buildBoardTopology({ ledger, scope, idleLimit: query.idleLimit, expandedLimits: query.expandedLimits, windowState: boardWindow, generatedAt: now,
     settings: { ...globalSettings, maxContextTokens: 200000, maxTurnsInterval: 40 },
     workspaces: boardSize > 200 ? Array.from({ length: Math.ceil(boardSize / 20) }, (_, i) => ({ id: 'stress-' + i, name: 'bench', branch: 'branch/' + i })) : [{ id: 'main', name: 'research', branch: 'main', isBotHome: true }, { id: 'feature', name: 'omtc-global-board', branch: 'feature/board' }, { id: 'sub', name: 'omtc-global-board', branch: 'feature/detail' }]
-  })
+  }), ...presentation() }
 }
 function changeBoard(drawerState, pinned = boardWindow.pinned) {
   boardWindow = { ...boardWindow, drawerState, pinned, visible: drawerState === 'expanded', handleArmed: drawerState !== 'closed' }
+  pushPresentation()
   emit('board.changed', { revision: ++boardRevision, windowState: boardWindow })
   return boardWindow
 }
@@ -1188,6 +1206,7 @@ function request(name, input) {
       mcpHubLastEventNote = '已关闭总开关并恢复三端原生 stdio'
     }
     const settingsRes = { globalSettings, globalSettingsRevision, memorySummary: buildMemoryState().summary, mcpHubSummary: buildMcpHubState().summary }
+    pushPresentation()
     emit('settings.changed', settingsRes)
     if (prev.memoryAutoT1ThresholdPct !== globalSettings.memoryAutoT1ThresholdPct) {
       emit('memory.changed', buildMemoryState())
@@ -1212,6 +1231,7 @@ function request(name, input) {
       emit('dispatch.config.changed', config)
     }
     const settingsRes = { globalSettings, globalSettingsRevision, memorySummary: buildMemoryState().summary, mcpHubSummary: buildMcpHubState().summary }
+    pushPresentation()
     emit('settings.changed', settingsRes)
     emit('memory.changed', buildMemoryState())
     emit('mcpHub.changed', buildMcpHubState())

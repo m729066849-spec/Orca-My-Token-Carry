@@ -2501,8 +2501,9 @@ export function createBoardWindowController(options: {
   function sync(snapshot: FloatingWindowSnapshot): BoardWindowState {
     if (!snapshot.connected) { configured = bound = false; reconnect() }
     const handleArmed = bound && snapshot.connected
-    return apply({ visible: snapshot.visible, bounds: snapshot.hwnd ? bounds(snapshot) : null, handleArmed,
-      drawerState: snapshot.visible ? 'expanded' : handleArmed || snapshot.hwnd ? 'tucked' : 'closed' })
+    const visible = snapshot.connected && snapshot.visible && !snapshot.iconic
+    return apply({ visible, bounds: snapshot.hwnd ? bounds(snapshot) : null, handleArmed,
+      drawerState: visible ? 'expanded' : handleArmed || snapshot.hwnd ? 'tucked' : 'closed' })
   }
   const unlisten = floating.onEvent(event => {
     if (event.type === 'state' || event.type === 'placement') sync(event.snapshot)

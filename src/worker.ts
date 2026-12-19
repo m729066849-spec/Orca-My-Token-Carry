@@ -625,9 +625,16 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       bridge.events.emit('ui', { type: 'ui', event })
     }
   })
+  const presentation = () => ({ windowState: boardWindowState, globalSettings, revision: boardRevision })
+  function pushPresentation() {
+    boardRevision++
+    bridge.events.emit('board.presentation', presentation())
+  }
   boardWindow.onEvent(next => {
     const prefsChanged = boardWindowState.pinned !== next.pinned || boardWindowState.width !== next.width
+    const changed = boardWindowState.drawerState !== next.drawerState || boardWindowState.visible !== next.visible
     boardWindowState = next
+    if (changed) pushPresentation()
     if (prefsChanged) void persistBoardState()
     publishBoard()
   })
@@ -1039,6 +1046,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     await orca.storage.set(STORAGE_GLOBAL_SETTINGS, next as unknown as JsonValue)
     globalSettings = next
     globalSettingsRevision++
+    pushPresentation()
     if (previous.boardShortcut !== next.boardShortcut) await configureBoardHotkey().catch(error => logError('看板快捷键', error))
 
     if (previous.guardShowWaiting !== next.guardShowWaiting) {
@@ -2708,7 +2716,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     boardTrees = new Map([...snapshot.standaloneWorktrees, ...snapshot.managedWorktrees].map(tree => [tree.id, tree]))
     boardBots = new Map(snapshot.bots.map(bot => [bot.id, bot]))
     void refreshBoardCache().then(publishBoard).catch(() => {})
-    return { ...snapshot, windowState: boardWindowState }
+    return { ...snapshot, ...presentation() }
   })
   async function openBoard() {
     await ensureFloatingStarted()

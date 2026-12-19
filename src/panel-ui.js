@@ -262,6 +262,11 @@ const DEFAULT_GLOBAL_SETTINGS = {
   overviewPageSize: 10,
   freezeWhenHidden: true,
   lowPowerRender: true,
+  boardOceanEnabled: true,
+  boardOceanLayout: 'horizon',
+  boardOceanTempo: 'linked',
+  boardOceanTone: 'subtle',
+  boardOceanFps: 30,
   compactCooldownMinutes: 3,
   compactCooldownTurns: 8,
   minTurnsContextFloorK: 50,
@@ -336,6 +341,7 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
   }
   const baseBool = (key) => (typeof fb[key] === 'boolean' ? fb[key] : DEFAULT_GLOBAL_SETTINGS[key])
   const pickBool = (key) => (typeof source[key] === 'boolean' ? source[key] : baseBool(key))
+  const pick = (key, options) => options.find(v => v === source[key]) ?? options.find(v => v === fb[key]) ?? DEFAULT_GLOBAL_SETTINGS[key]
 
   const tpsYellowMin = clampGlobalInt(source.tpsYellowMin, baseInt('tpsYellowMin'), 5, 1500)
   const tpsGreenMin = clampGlobalInt(source.tpsGreenMin, baseInt('tpsGreenMin'), tpsYellowMin + 5, 2980)
@@ -357,6 +363,11 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     overviewPageSize: clampGlobalInt(source.overviewPageSize, baseInt('overviewPageSize'), 5, 50),
     freezeWhenHidden: pickBool('freezeWhenHidden'),
     lowPowerRender: pickBool('lowPowerRender'),
+    boardOceanEnabled: pickBool('boardOceanEnabled'),
+    boardOceanLayout: pick('boardOceanLayout', ['horizon', 'free']),
+    boardOceanTempo: pick('boardOceanTempo', ['linked', 'cruise']),
+    boardOceanTone: pick('boardOceanTone', ['subtle', 'crisp', 'wireframe']),
+    boardOceanFps: pick('boardOceanFps', [24, 30, 60]),
     compactCooldownMinutes: clampGlobalInt(source.compactCooldownMinutes, baseInt('compactCooldownMinutes'), 1, 60),
     compactCooldownTurns: clampGlobalInt(source.compactCooldownTurns, baseInt('compactCooldownTurns'), 1, 100),
     minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
@@ -3598,6 +3609,16 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
     </div>
   `
 
+  const toggle = (field, title, hint) => `
+    <div class="switch-row settings-switch-row">
+      <span class="settings-switch-text"><strong>${title}</strong><small class="muted-text">${hint}</small></span>
+      <label class="toggle sm"><input type="checkbox" data-settings-field="${field}" ${cfg[field] ? 'checked' : ''} aria-label="${title}" /><span class="toggle-track"></span></label>
+    </div>`
+  const ocean = (field, label, choices) => `
+    <label>${label}<select class="select" data-settings-field="${field}" ${cfg.boardOceanEnabled ? '' : 'disabled'}>
+      ${Object.entries(choices).map(([v, name]) => `<option value="${v}" ${String(cfg[field]) === v ? 'selected' : ''}>${name}</option>`).join('')}
+    </select></label>`
+
   const numField = (field, label, unit, min, max, extraCls = '') => `
     <label class="settings-num-field ${extraCls}">
       <span class="settings-num-label">${esc(label)}</span>
@@ -3671,26 +3692,8 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
         </div>
       </div>
       <div class="settings-toggle-list">
-        <div class="switch-row settings-switch-row">
-          <span class="settings-switch-text">
-            <strong>隐藏态冻结推送与定时器</strong>
-            <small class="muted-text">悬浮窗隐藏后暂停 SSE 与前端高频刷新，唤起时立即补齐</small>
-          </span>
-          <label class="toggle sm">
-            <input type="checkbox" data-settings-field="freezeWhenHidden" ${cfg.freezeWhenHidden ? 'checked' : ''} aria-label="隐藏态冻结推送与定时器" />
-            <span class="toggle-track"></span>
-          </label>
-        </div>
-        <div class="switch-row settings-switch-row">
-          <span class="settings-switch-text">
-            <strong>低功耗渲染</strong>
-            <small class="muted-text">剥离高开销 SVG 高斯光晕合成，保留清晰 1px 描边与色段对比</small>
-          </span>
-          <label class="toggle sm">
-            <input type="checkbox" data-settings-field="lowPowerRender" ${cfg.lowPowerRender ? 'checked' : ''} aria-label="低功耗渲染" />
-            <span class="toggle-track"></span>
-          </label>
-        </div>
+        ${toggle('freezeWhenHidden', '隐藏态冻结推送与定时器', '悬浮窗隐藏后暂停 SSE 与前端高频刷新，唤起时立即补齐')}
+        ${toggle('lowPowerRender', '低功耗渲染', '剥离高开销 SVG 高斯光晕合成，保留清晰 1px 描边与色段对比')}
         <div class="settings-row board-shortcut">
           <strong class="settings-row-label">全局看板快捷键</strong>
           <kbd data-board-shortcut-value>${esc(cfg.boardShortcut || '已禁用')}</kbd>
@@ -3698,6 +3701,16 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
           <button type="button" class="chip-btn" data-board-shortcut="reset">重置</button>
           <button type="button" class="chip-btn" data-board-shortcut="clear">清空</button>
         </div>
+      </div>
+    </div>
+
+    <div class="card settings-card" data-settings-card="ocean">
+      ${toggle('boardOceanEnabled', '全局看板虎鲸海景', '低功耗上限 20 fps，联动空闲时 15 fps')}
+      <div class="ocean-options">
+        ${ocean('boardOceanLayout', '构图', { horizon: '双层海平线巡游', free: '全画布自由破水' })}
+        ${ocean('boardOceanTempo', '节拍', { linked: '随负载联动', cruise: '固定巡演' })}
+        ${ocean('boardOceanTone', '明度', { subtle: '克制银灰', crisp: '清晰版画高光', wireframe: '极简流线线稿' })}
+        ${ocean('boardOceanFps', '帧率上限', { 24: '24 fps', 30: '30 fps', 60: '60 fps' })}
       </div>
     </div>
 
@@ -3712,26 +3725,8 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
         ${numField('bootDormantSkipHours', '冷启闲置豁免', '小时', 1, 48)}
       </div>
       <div class="settings-toggle-list">
-        <div class="switch-row settings-switch-row">
-          <span class="settings-switch-text">
-            <strong>Antigravity 0s 失败自愈</strong>
-            <small class="muted-text">压缩下发 10 秒后仍空闲且上下文未降时自动补发 1 次</small>
-          </span>
-          <label class="toggle sm">
-            <input type="checkbox" data-settings-field="agyAutoRetryOnZeroSecFail" ${cfg.agyAutoRetryOnZeroSecFail ? 'checked' : ''} aria-label="Antigravity 0s 失败自愈" />
-            <span class="toggle-track"></span>
-          </label>
-        </div>
-        <div class="switch-row settings-switch-row">
-          <span class="settings-switch-text">
-            <strong>包含等待输入会话</strong>
-            <small class="muted-text">与压缩页「包含等待输入会话」开关双向实时同步</small>
-          </span>
-          <label class="toggle sm">
-            <input type="checkbox" data-settings-field="guardShowWaiting" ${cfg.guardShowWaiting ? 'checked' : ''} aria-label="包含等待输入会话" />
-            <span class="toggle-track"></span>
-          </label>
-        </div>
+        ${toggle('agyAutoRetryOnZeroSecFail', 'Antigravity 0s 失败自愈', '压缩下发 10 秒后仍空闲且上下文未降时自动补发 1 次')}
+        ${toggle('guardShowWaiting', '包含等待输入会话', '与压缩页「包含等待输入会话」开关双向实时同步')}
       </div>
       <div class="settings-layout-actions">
         <button type="button" class="btn btn-secondary btn-xs" data-settings-layout="size">${iconSvg('sliders')}<span>重置默认尺寸 480×820</span></button>
@@ -3744,26 +3739,8 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
         <span class="card-title inline-icon-text">${iconSvg('memory')}<span>内存管家与弹性休眠</span></span>
       </div>
       <div class="settings-toggle-list">
-        <div class="switch-row settings-switch-row">
-          <span class="settings-switch-text">
-            <strong>T0 自动无损清理</strong>
-            <small class="muted-text">定时回收已退出死终端、旧预览页、已结算 Worker 与已完结巡检残影</small>
-          </span>
-          <label class="toggle sm">
-            <input type="checkbox" data-settings-field="memoryAutoT0Enabled" ${cfg.memoryAutoT0Enabled ? 'checked' : ''} aria-label="T0 自动无损清理" />
-            <span class="toggle-track"></span>
-          </label>
-        </div>
-        <div class="switch-row settings-switch-row">
-          <span class="settings-switch-text">
-            <strong>T1 高压自动弹性休眠</strong>
-            <small class="muted-text">整机物理内存达到阈值时，按体积从大到小自动休眠已完结支线，保留 100% 聊天记录</small>
-          </span>
-          <label class="toggle sm">
-            <input type="checkbox" data-settings-field="memoryAutoT1Enabled" ${cfg.memoryAutoT1Enabled ? 'checked' : ''} aria-label="T1 高压自动弹性休眠" />
-            <span class="toggle-track"></span>
-          </label>
-        </div>
+        ${toggle('memoryAutoT0Enabled', 'T0 自动无损清理', '定时回收已退出死终端、旧预览页、已结算 Worker 与已完结巡检残影')}
+        ${toggle('memoryAutoT1Enabled', 'T1 高压自动弹性休眠', '整机物理内存达到阈值时，按体积从大到小自动休眠已完结支线，保留 100% 聊天记录')}
       </div>
       <div class="settings-range-list">
         <div class="settings-range-field">
@@ -3800,26 +3777,8 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
         <span class="card-title inline-icon-text">${iconSvg('plug')}<span>MCP 共享中枢与防死锁哨兵</span></span>
       </div>
       <div class="settings-toggle-list">
-        <div class="switch-row settings-switch-row">
-          <span class="settings-switch-text">
-            <strong>启用三端 MCP 共享中枢</strong>
-            <small class="muted-text">跨 Claude / Codex / AGY 复用本地 stdio MCP 子进程；关闭时立即按 WAL 账本还原原生配置</small>
-          </span>
-          <label class="toggle sm">
-            <input type="checkbox" data-settings-field="mcpHubEnabled" ${cfg.mcpHubEnabled ? 'checked' : ''} aria-label="启用三端 MCP 共享中枢" />
-            <span class="toggle-track"></span>
-          </label>
-        </div>
-        <div class="switch-row settings-switch-row">
-          <span class="settings-switch-text">
-            <strong>新装全局 stdio 自动智能接管</strong>
-            <small class="muted-text">扫描到新增可复用全局 stdio MCP 时自动接管共享，自动跳过豁免隔离服务</small>
-          </span>
-          <label class="toggle sm">
-            <input type="checkbox" data-settings-field="mcpHubAutoTakeover" ${cfg.mcpHubAutoTakeover ? 'checked' : ''} aria-label="新装全局 stdio 自动智能接管" />
-            <span class="toggle-track"></span>
-          </label>
-        </div>
+        ${toggle('mcpHubEnabled', '启用三端 MCP 共享中枢', '跨 Claude / Codex / AGY 复用本地 stdio MCP 子进程；关闭时立即按 WAL 账本还原原生配置')}
+        ${toggle('mcpHubAutoTakeover', '新装全局 stdio 自动智能接管', '扫描到新增可复用全局 stdio MCP 时自动接管共享，自动跳过豁免隔离服务')}
       </div>
       <div class="settings-num-grid">
         ${numField('mcpHubPort', '回环监听端口', 'TCP', 10240, 65500)}
@@ -5058,6 +5017,7 @@ function ensureSettingsViewContainer() {
   if (!mainScroll || typeof mainScroll.appendChild !== 'function') return null
   const section = document.createElement('section')
   section.className = 'settings-view hidden'
+  section.id = 'tab-settings'
   section.dataset.settingsView = '1'
   section.setAttribute('role', 'region')
   section.setAttribute('aria-label', '全局设置')
@@ -5098,7 +5058,8 @@ function syncSettingsDomInPlace(forceAll = false) {
   for (const el of Array.from(view.querySelectorAll?.('[data-settings-field]') || [])) {
     const field = el.dataset.settingsField
     if (!(field in cfg)) continue
-    if (!forceAll && activeEl === el) continue
+    if (el.type === 'select-one') el.disabled = !cfg.boardOceanEnabled
+    else if (!forceAll && activeEl === el) continue
     if (el.type === 'checkbox') {
       el.checked = Boolean(cfg[field])
     } else {
@@ -5615,6 +5576,10 @@ function bindSettingsView(view) {
     if (!input) return
     const field = input.dataset.settingsField
     if (!field) return
+    if (input.type === 'select-one') {
+      if (e.type === 'change') queueGlobalSettingsPatch({ [field]: field === 'boardOceanFps' ? +input.value : input.value }, true)
+      return
+    }
     if (input.type === 'checkbox') {
       queueGlobalSettingsPatch({ [field]: input.checked }, true)
       return

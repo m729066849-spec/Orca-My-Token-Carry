@@ -300,6 +300,11 @@ export type GlobalSettings = {
   overviewPageSize: number
   freezeWhenHidden: boolean
   lowPowerRender: boolean
+  boardOceanEnabled: boolean
+  boardOceanLayout: 'horizon' | 'free'
+  boardOceanTempo: 'linked' | 'cruise'
+  boardOceanTone: 'subtle' | 'crisp' | 'wireframe'
+  boardOceanFps: 24 | 30 | 60
   compactCooldownMinutes: number
   compactCooldownTurns: number
   minTurnsContextFloorK: number
@@ -354,6 +359,11 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   overviewPageSize: 10,
   freezeWhenHidden: true,
   lowPowerRender: true,
+  boardOceanEnabled: true,
+  boardOceanLayout: 'horizon',
+  boardOceanTempo: 'linked',
+  boardOceanTone: 'subtle',
+  boardOceanFps: 30,
   compactCooldownMinutes: 3,
   compactCooldownTurns: 8,
   minTurnsContextFloorK: 50,
@@ -416,6 +426,8 @@ export function normalizeGlobalSettings(
     typeof fb[key] === 'boolean' ? (fb[key] as boolean) : (DEFAULT_GLOBAL_SETTINGS[key] as boolean)
   const pickBool = (key: keyof GlobalSettings): boolean =>
     typeof source[key] === 'boolean' ? (source[key] as boolean) : baseBool(key)
+  const pick = <K extends keyof GlobalSettings>(key: K, options: GlobalSettings[K][]) =>
+    options.find(v => v === source[key]) ?? options.find(v => v === fb[key]) ?? DEFAULT_GLOBAL_SETTINGS[key]
 
   const tpsYellowMin = clampGlobalInt(source.tpsYellowMin, baseInt('tpsYellowMin'), 5, 1500)
   const tpsGreenMin = clampGlobalInt(source.tpsGreenMin, baseInt('tpsGreenMin'), tpsYellowMin + 5, 2980)
@@ -437,6 +449,11 @@ export function normalizeGlobalSettings(
     overviewPageSize: clampGlobalInt(source.overviewPageSize, baseInt('overviewPageSize'), 5, 50),
     freezeWhenHidden: pickBool('freezeWhenHidden'),
     lowPowerRender: pickBool('lowPowerRender'),
+    boardOceanEnabled: pickBool('boardOceanEnabled'),
+    boardOceanLayout: pick('boardOceanLayout', ['horizon', 'free']),
+    boardOceanTempo: pick('boardOceanTempo', ['linked', 'cruise']),
+    boardOceanTone: pick('boardOceanTone', ['subtle', 'crisp', 'wireframe']),
+    boardOceanFps: pick('boardOceanFps', [24, 30, 60]),
     compactCooldownMinutes: clampGlobalInt(source.compactCooldownMinutes, baseInt('compactCooldownMinutes'), 1, 60),
     compactCooldownTurns: clampGlobalInt(source.compactCooldownTurns, baseInt('compactCooldownTurns'), 1, 100),
     minTurnsContextFloorK: clampGlobalInt(source.minTurnsContextFloorK, baseInt('minTurnsContextFloorK'), 10, 500),
@@ -961,6 +978,7 @@ export type BoardScopeMode = 'active' | 'all'
 export type BoardQuery = { scope?: BoardScopeMode; idleLimit?: number; expandedLimits?: Record<string, number> }
 export type BoardCardMode = 'lod' | 'telemetry' | 'compact'
 
+type BoardPresentation = { windowState: BoardWindowState; globalSettings: GlobalSettings; revision: number }
 export type BoardWindowState = {
   visible: boolean
   drawerState: 'expanded' | 'tucked' | 'closed'
@@ -1113,7 +1131,7 @@ export type AgentRoutesFileResult = Partial<Omit<RoutesImportResult, 'saved'>> &
 
 declare module 'orca' {
   interface PluginRequests {
-    'board.getState': { input: BoardQuery | undefined; output: BoardTopologySnapshot }
+    'board.getState': { input: BoardQuery | undefined; output: BoardTopologySnapshot & BoardPresentation }
     'board.openWindow': { output: BoardWindowState }
     'board.tuckWindow': { output: BoardWindowState }
     'board.closeWindow': { output: BoardWindowState }
@@ -1159,6 +1177,7 @@ declare module 'orca' {
     'mcpHub.applyTakeover': { input: Record<string, never> | undefined; output: McpHubActionResult }
   }
   interface PluginPanelEvents {
+    'board.presentation': BoardPresentation
     'board.changed': { revision: number; windowState: BoardWindowState }
     'board.fit': { windowState: BoardWindowState }
     'dispatch.changed': { revision: number }

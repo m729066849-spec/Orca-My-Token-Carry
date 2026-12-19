@@ -3602,6 +3602,10 @@ html, body {
   gap: 6px;
 }
 
+.ocean-options { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; }
+.ocean-options label { min-width: 0; font-size: 11px; color: var(--muted-fg); }
+.ocean-options select { margin-top: 3px; padding: 5px; font-size: 11px; }
+.ocean-options select:disabled { opacity: .45; cursor: default; }
 .board-shortcut { flex-wrap: wrap; gap: 6px; }
 .board-shortcut kbd { padding: 3px 6px; border: 1px solid var(--border); border-radius: 4px; background: #101010; color: var(--omtc-tone-warn); font: 11px var(--font-mono); }
 .board-shortcut button[aria-pressed="true"] { color: var(--omtc-tone-run); border-color: var(--omtc-tone-run-bd); }

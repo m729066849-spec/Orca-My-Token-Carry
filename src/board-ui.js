@@ -25,7 +25,7 @@
   // Measure disjoint subtree spans bottom-up, then position each layer in one pass.
   function buildLayout(data, compact, layoutDirection = 'lr') {
     const gap = 24, cardHeight = compact ? 64 : 136, horizontal = layoutDirection === 'lr'
-    const sessionCross = 296, sessionDepth = horizontal ? 296 : cardHeight
+    const sessionCross = horizontal ? cardHeight : 296, sessionDepth = horizontal ? 296 : cardHeight
     const branch = (row, kind, width, height, key) => ({ row, kind, width: horizontal ? height : width,
       height: horizontal ? width : height, displayWidth: width, displayHeight: height, key, children: [], sessions: [] })
     const bots = new Map(), trees = new Map()
@@ -39,7 +39,7 @@
     const span = children => children.reduce((sum, child) => sum + child.span + gap, -gap)
     for (let i = queue.length - 1; i >= 0; i--) {
       const node = queue[i]
-      node.columns = Math.min(2, node.sessions.length)
+      node.columns = horizontal ? node.sessions.length : Math.min(2, node.sessions.length)
       node.sessionWidth = node.columns ? node.columns * (sessionCross + gap) - gap : 0
       node.span = Math.max(node.width, span(node.children) + (node.columns ? gap + node.sessionWidth : 0))
       node.status = node.row.runningCount || node.children.some(c => c.status === 'running') ? 'running'

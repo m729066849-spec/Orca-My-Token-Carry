@@ -82,8 +82,8 @@ button { color: var(--text); font: inherit; cursor: pointer; }
 .is-vertical .board-hub-layer .hub-kpis > span { display: flex; justify-content: space-between; align-items: center; padding: 2px 5px; }
 .is-vertical .board-hub-layer .hub-kpis small { font-size: 8px; }
 .is-vertical .board-hub-layer .hub-kpis b { margin: 0; font-size: 10px; }
-.is-vertical .board-hub-layer .rhythm-well { width: 60px; height: 28px; margin: 0 auto; display: grid; grid-template-columns: repeat(2, 1fr); grid-template-rows: repeat(12, 1fr); grid-auto-flow: column; align-items: end; justify-items: center; gap: 1px; padding: 2px; }
-.is-vertical .board-hub-layer .r-seg { width: 7px; height: 100%; transform: scaleY(.25); transform-origin: bottom; background: #49453e; animation-name: column-beat; }
+.is-vertical .board-hub-layer .rhythm-well { width: 126px; max-width: 100%; height: 22px; margin: 0 auto; display: flex; align-items: center; gap: 2px; padding: 3px; }
+.is-vertical .board-hub-layer .r-seg { width: auto; height: 12px; flex: 1; transform: scaleY(.25); transform-origin: center; background: #49453e; animation-name: column-beat; }
 .is-vertical .board-hub-layer .r-seg:nth-child(3n) { animation-delay: .16s; }
 .is-vertical .board-hub-layer .r-seg:nth-child(4n) { animation-delay: .32s; }
 .is-vertical .board-hub-layer .r-seg:nth-child(5n) { animation-delay: .48s; }

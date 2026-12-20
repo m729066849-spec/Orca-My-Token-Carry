@@ -155,7 +155,8 @@ let boardWindow = { width: 650, height: 420, dockMode: 'horizontal', directionBy
 let boardSize = 4
 let idleOnly = false
 let boardRevision = 0
-const presentation = () => ({ windowState: boardWindow, globalSettings, revision: boardRevision })
+const presentation = () => ({ windowState: boardWindow, globalSettings, boardPresentation: { visible: boardWindow.visible, dockMode: boardWindow.dockMode, pinned: boardWindow.pinned },
+  oceanSettings: Object.fromEntries(['boardOceanEnabled', 'boardOceanLayout', 'boardOceanTempo', 'boardOceanTone', 'boardOceanFps', 'lowPowerRender'].map(key => [key, globalSettings[key]])), revision: boardRevision })
 function pushPresentation() {
   boardRevision++
   emit('board.presentation', presentation())
@@ -769,6 +770,7 @@ function statePayload() {
     guardRevision: revision,
     scanning: false,
     globalSettings,
+    windowState: { visible: windowVisible },
     globalSettingsRevision,
     memorySummary: buildMemoryState().summary,
     mcpHubSummary: buildMcpHubState().summary
@@ -1305,6 +1307,7 @@ const server = createServer(async (req, res) => {
     if (path === '/board' || path === '/board/') {
       boardSize = parsedUrl.searchParams.has('stress') ? clampGlobalInt(Number(parsedUrl.searchParams.get('stress')), 1500, 1, 10000) : 4
       idleOnly = parsedUrl.searchParams.get('idle') === '1'
+      windowVisible = parsedUrl.searchParams.get('hostHidden') !== '1'
       boardWindow = { ...boardWindow, visible: true, drawerState: 'expanded', handleArmed: true }
     }
     if (path === '/events') {

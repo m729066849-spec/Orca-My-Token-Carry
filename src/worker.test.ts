@@ -8998,6 +8998,7 @@ test('board topology: active folds only online idle and keeps L1 siblings and te
   const ledger = [
     { ...row, key: 'idle', workspaceId: 'home', botName: 'review-bot' },
     { ...row, key: 'wait', workspaceId: 'home', botName: 'review-bot', compactStatus: 'waiting_idle' as const },
+    { ...row, key: 'run', workspaceId: 'home', botName: 'review-bot', liveState: 'working' as const },
     { ...row, key: 'offline', liveState: 'offline' as const },
     { ...row, key: 'closed', botChatClosed: true },
     ...[39, 40, 90, 150, 300].map((effectiveTps, i) => ({ ...row, key: 'repo-' + i, effectiveTps, liveState: 'working' as const, updatedAt: 10 - i }))
@@ -9023,7 +9024,7 @@ test('board topology: active folds only online idle and keeps L1 siblings and te
   assert.equal(active.standaloneWorktrees[0].parentBotId, null)
   assert.equal(active.managedWorktrees[0].parentBotId, active.bots[0].id)
   assert.equal(active.managedWorktrees[0].isStandalone, false)
-  assert.deepEqual(active.counts, { running: 5, waiting: 1, idle: 0, foldedIdle: 1, totalActiveTps: 619 })
+  assert.deepEqual(active.counts, { running: 6, waiting: 1, idle: 0, foldedIdle: 1, totalActiveTps: 619 })
   assert.deepEqual(active.sessions.slice(0, 5).map(row => row.tpsZone), ['red', 'amber', 'green', 'blue', 'rainbow'])
   assert.equal(active.sessions[0].contextPct, 85)
   assert.equal(active.sessions[0].peakContextPct, 95)
@@ -9035,6 +9036,100 @@ test('board topology: active folds only online idle and keeps L1 siblings and te
   assert.equal(all.counts.foldedIdle, 0)
   assert.equal(buildBoardTopology({ ...input, windowState: { height: 420 } as BoardWindowState }).windowState.height, 0)
   assert.equal(buildBoardTopology({ ...input, windowState: { height: 646 } as BoardWindowState }).windowState.height, 646)
+})
+
+test('board topology: live refreshes keep deterministic status-first ordering', () => {
+  const base = assembleLedger([history('sample')], workspaces, [measured('sample')], [], [], configDefaults)[0]
+  const row = { ...base, liveKind: 'chat' as const, compactCapability: 'auto_supported' as const, compactStatus: 'waterline_ok' as const }
+  const ledger = [
+    { ...row, key: 'idle-b', sessionId: 'idle-b', workspaceId: 'wt-idle-b', botName: 'sample-bot', liveState: 'done' as const, updatedAt: 100 },
+    { ...row, key: 'run-b', sessionId: 'run-b', workspaceId: 'wt-run-b', botName: 'sample-bot', liveState: 'working' as const, updatedAt: 100 },
+    { ...row, key: 'wait-a', sessionId: 'wait-a', workspaceId: 'wt-wait-a', botName: 'sample-bot', liveState: 'done' as const, compactStatus: 'waiting_idle' as const, updatedAt: 100 },
+    { ...row, key: 'run-a', sessionId: 'run-a', workspaceId: 'wt-run-a', botName: 'sample-bot', liveState: 'working' as const, updatedAt: 100 },
+    { ...row, key: 'beta-run', sessionId: 'beta-run', workspaceId: 'wt-beta', botName: 'beta-bot', liveState: 'working' as const, updatedAt: 100 },
+    { ...row, key: 'alpha-run', sessionId: 'alpha-run', workspaceId: 'wt-alpha', botName: 'alpha-bot', liveState: 'working' as const, updatedAt: 100 }
+  ]
+  const baseInput = { ledger, scope: 'all' as const, generatedAt: 5000, settings: { ...DEFAULT_GLOBAL_SETTINGS, maxContextTokens: 200000 }, worktreePs: { result: { worktrees: [
+    { worktreeId: 'wt-run-b', parentWorktreeId: 'wt-run-a', bot: 'sample-bot', branch: 'feature/b' },
+    { worktreeId: 'wt-run-a', bot: 'sample-bot', botHome: true, path: 'C:/bots/sample', branch: 'main' },
+    { worktreeId: 'wt-wait-a', bot: 'sample-bot', branch: 'feature/a' },
+    { worktreeId: 'wt-idle-b', bot: 'sample-bot', branch: 'feature/c' },
+    { worktreeId: 'wt-beta', bot: 'beta-bot', botHome: true, path: 'C:/bots/beta', branch: 'main' },
+    { worktreeId: 'wt-alpha', bot: 'alpha-bot', botHome: true, path: 'C:/bots/alpha', branch: 'main' }
+  ] } } }
+  const before = buildBoardTopology(baseInput)
+  assert.deepEqual(before.bots.map(bot => bot.id), ['bot:alpha-bot', 'bot:beta-bot', 'bot:sample-bot'])
+  assert.deepEqual(before.managedWorktrees.map(tree => tree.id), [
+    'worktree:wt-alpha', 'worktree:wt-beta', 'worktree:wt-run-b', 'worktree:wt-run-a', 'worktree:wt-wait-a', 'worktree:wt-idle-b'
+  ])
+  assert.deepEqual(before.sessions.map(session => session.key), ['alpha-run', 'beta-run', 'run-b', 'run-a', 'wait-a', 'idle-b'])
+  const live = [
+    buildBoardTopology({ ...baseInput, ledger: ledger.map((item, i) => ({ ...item, updatedAt: [900, 100, 800, 200, 950, 50][i] })) }),
+    buildBoardTopology({ ...baseInput, ledger: [...ledger].reverse().map((item, i) => ({ ...item, updatedAt: [100, 900, 200, 800, 50, 950][i] })) }),
+    buildBoardTopology({ ...baseInput, generatedAt: 100_000, ledger: ledger.map((item, i) => ({ ...item, updatedAt: [500, 700, 300, 100, 900, 200][i] })) })
+  ]
+  for (const snapshot of live) {
+    assert.deepEqual(snapshot.bots.map(bot => bot.id), before.bots.map(bot => bot.id))
+    assert.deepEqual(snapshot.managedWorktrees.map(tree => tree.id), before.managedWorktrees.map(tree => tree.id))
+    assert.deepEqual(snapshot.sessions.map(session => session.key), before.sessions.map(session => session.key))
+  }
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('// Local spine coordinates'))
+  const api = runInNewContext(math + '\n;({ buildLayout })')
+  for (const direction of ['lr', 'tb']) {
+    const shapes = live.map(snapshot => {
+      const layout = api.buildLayout(snapshot, false, direction)
+      return layout.output.map((item: any) => [item.kind, item.key, item.x, item.y, item.width, item.height])
+    })
+    assert.deepEqual(shapes[1], shapes[0])
+    assert.deepEqual(shapes[2], shapes[0])
+  }
+})
+
+test('board topology: active excludes zero-running bots and empty branches while keeping ancestors', () => {
+  const base = assembleLedger([history('sample')], workspaces, [measured('sample')], [], [], configDefaults)[0]
+  const row = { ...base, liveKind: 'chat' as const, compactCapability: 'auto_supported' as const, compactStatus: 'waterline_ok' as const }
+  const workspacesForBoard = [
+    { id: 'idle-home', name: 'idle-home', branch: 'main', botName: 'idle-bot', isBotHome: true, kind: 'folder' },
+    { id: 'idle-child', name: 'idle-child', branch: 'feature/idle', botName: 'idle-bot', parentWorktreeId: 'idle-home' },
+    { id: 'run-home', name: 'run-home', branch: 'main', botName: 'run-bot', isBotHome: true, kind: 'folder' },
+    { id: 'run-parent', name: 'run-parent', branch: 'feature/parent', botName: 'run-bot', parentWorktreeId: 'run-home' },
+    { id: 'run-leaf', name: 'run-leaf', branch: 'feature/leaf', botName: 'run-bot', parentWorktreeId: 'run-parent' },
+    { id: 'run-sibling', name: 'run-sibling', branch: 'feature/sibling', botName: 'run-bot', parentWorktreeId: 'run-home' },
+    { id: 'orphan-wait', name: 'orphan-wait', branch: 'feature/wait', botName: 'wait-only-bot' },
+    { id: 'solo-idle', name: 'solo-idle', branch: 'feature/solo', kind: 'folder' }
+  ]
+  const ledger = [
+    { ...row, key: 'idle-1', sessionId: 'idle-1', workspaceId: 'idle-home', liveState: 'done' as const, botName: 'idle-bot', updatedAt: 100 },
+    { ...row, key: 'idle-2', sessionId: 'idle-2', workspaceId: 'idle-child', liveState: 'done' as const, botName: 'idle-bot', updatedAt: 200 },
+    { ...row, key: 'wait-only', sessionId: 'wait-only', workspaceId: 'orphan-wait', liveState: 'done' as const, compactStatus: 'waiting_idle' as const, botName: 'wait-only-bot', updatedAt: 300 },
+    { ...row, key: 'run-1', sessionId: 'run-1', workspaceId: 'run-parent', liveState: 'working' as const, botName: 'run-bot', updatedAt: 400 },
+    { ...row, key: 'run-2', sessionId: 'run-2', workspaceId: 'run-leaf', liveState: 'working' as const, botName: 'run-bot', updatedAt: 500 },
+    { ...row, key: 'run-3', sessionId: 'run-3', workspaceId: 'run-home', liveState: 'done' as const, compactStatus: 'waiting_idle' as const, botName: 'run-bot', updatedAt: 600 },
+    { ...row, key: 'solo-idle-key', sessionId: 'solo-idle-key', workspaceId: 'solo-idle', liveState: 'done' as const, updatedAt: 700 }
+  ]
+  const input = { ledger, workspaces: workspacesForBoard, generatedAt: 5000, settings: { ...DEFAULT_GLOBAL_SETTINGS, maxContextTokens: 200000 } }
+  const active = buildBoardTopology(input)
+  assert.deepEqual(active.bots.map(bot => bot.id), ['bot:run-bot'])
+  assert.deepEqual(active.managedWorktrees.map(tree => tree.worktreeId), ['run-leaf', 'run-parent', 'run-home'])
+  assert.deepEqual(active.standaloneWorktrees, [])
+  assert.deepEqual(active.sessions.map(session => session.key), ['run-2', 'run-1', 'run-3'])
+  assert.equal(active.managedWorktrees.some(tree => tree.worktreeId === 'run-sibling'), false)
+  const all = buildBoardTopology({ ...input, scope: 'all', expandedLimits: Object.fromEntries(workspacesForBoard.map(workspace => ['worktree:' + workspace.id, 10])) })
+  assert.deepEqual(all.bots.map(bot => bot.id).sort(), ['bot:idle-bot', 'bot:run-bot', 'bot:wait-only-bot'])
+  assert.ok(all.managedWorktrees.some(tree => tree.worktreeId === 'idle-child'))
+  assert.ok(all.managedWorktrees.some(tree => tree.worktreeId === 'orphan-wait'))
+  assert.ok(all.standaloneWorktrees.some(tree => tree.worktreeId === 'solo-idle'))
+  assert.equal(all.sessions.length, 7)
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('// Local spine coordinates'))
+  const api = runInNewContext(math + '\n;({ buildLayout })')
+  for (const direction of ['lr', 'tb']) {
+    const keys = api.buildLayout(active, false, direction).output.map((item: any) => item.key)
+    assert.equal(keys.some((key: string) => key.includes('idle')), false)
+    assert.equal(keys.some((key: string) => key.includes('orphan-wait')), false)
+    assert.equal(keys.some((key: string) => key.includes('run-sibling')), false)
+  }
 })
 
 test('board controls default to active and LR sessions occupy two rows across columns', () => {

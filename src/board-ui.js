@@ -26,6 +26,25 @@
   const attr = (node, name, value) => { if (node.getAttribute(name) !== String(value)) node.setAttribute(name, value) }
   function buildHorizontalLayout(data, compact) {
     const gap = 24, levelGap = 46, cardHeight = compact ? 64 : 136, sessionWidth = 296
+    const boardRank = value => value === 'running' ? 0 : value === 'waiting_idle' ? 1 : 2
+    const compareBoardText = (a, b) => String(a ?? '').localeCompare(String(b ?? ''), undefined, { numeric: true, sensitivity: 'base' })
+    const compareSessions = (a, b) => boardRank(a.boardStatus) - boardRank(b.boardStatus) ||
+      compareBoardText(a.botName, b.botName) || compareBoardText(a.title, b.title) ||
+      compareBoardText(a.key, b.key) || compareBoardText(a.sessionId, b.sessionId)
+    const compareRoots = (a, b) => boardRank(a.status) - boardRank(b.status) ||
+      compareBoardText(a.row?.botName || a.row?.repoName || a.row?.worktreeId || a.row?.id || a.key,
+        b.row?.botName || b.row?.repoName || b.row?.worktreeId || b.row?.id || b.key) ||
+      compareBoardText(a.key, b.key)
+    const compareChildren = (a, b) => boardRank(a.status) - boardRank(b.status) ||
+      compareBoardText(a.row?.repoName || a.row?.worktreeId || a.key, b.row?.repoName || b.row?.worktreeId || b.key) ||
+      compareBoardText(a.key, b.key)
+    const branchStatus = (row, children, sessions) => {
+      const running = Number(row?.runningCount) || 0
+      const waiting = Number(row?.waitingCount) || 0
+      const hasRunning = running > 0 || (sessions || []).some(item => item.boardStatus === 'running') || children.some(child => child.status === 'running')
+      const hasWaiting = waiting > 0 || (sessions || []).some(item => item.boardStatus === 'waiting_idle') || children.some(child => child.status === 'waiting_idle')
+      return hasRunning ? 'running' : hasWaiting ? 'waiting_idle' : 'idle'
+    }
     const branch = (row, kind, width, height, key) => ({ row, kind, width, height, displayWidth: width, displayHeight: height, key, children: [], sessions: [] })
     const bots = new Map(), trees = new Map()
     const hub = { row: data.orcaHub, kind: 'hub', key: 'hub:orca', width: 536, height: 100, x: 12, y: 10 }
@@ -33,10 +52,15 @@
     for (const row of [...(data.standaloneWorktrees || []), ...(data.managedWorktrees || [])]) trees.set(row.id, branch(row, 'worktree', 236, 78, row.id))
     for (const tree of trees.values()) if (tree.row.parentBotId) bots.get(tree.row.parentBotId)?.children.push(tree)
     for (const row of data.sessions || []) trees.get(row.worktreeNodeId)?.sessions.push(row)
-    const rank = value => value === 'running' ? 0 : value === 'waiting_idle' ? 1 : 2
-    const activity = rows => rows.reduce((latest, row) => Math.max(latest, Number(row.updatedAt) || 0), 0)
-    const compare = (a, b) => rank(a.status || a.row?.boardStatus) - rank(b.status || b.row?.boardStatus) || activity(b.sessions || []) - activity(a.sessions || [])
-    const roots = [...bots.values(), ...[...trees.values()].filter(tree => !tree.row.parentBotId)].sort(compare)
+    for (const node of [...bots.values(), ...trees.values()]) {
+      node.sessions.sort(compareSessions)
+      node.status = branchStatus(node.row, node.children, node.sessions)
+    }
+    for (const bot of bots.values()) {
+      for (const child of bot.children) child.status = branchStatus(child.row, [], child.sessions)
+      bot.status = branchStatus(bot.row, bot.children, bot.sessions)
+    }
+    const roots = [...bots.values(), ...[...trees.values()].filter(tree => !tree.row.parentBotId)].sort(compareRoots)
     const output = [], edges = [], byKey = new Map()
     let width = 0, height = 0
     const place = (node, x, y, parent) => {
@@ -46,14 +70,14 @@
     }
     let rootY = 0
     for (const root of roots) {
-      const children = root.kind === 'bot' ? root.children : []
+      const children = root.kind === 'bot' ? root.children.sort(compareChildren) : []
       const worktrees = root.kind === 'bot' ? children : [root]
       const sessionStartX = root.kind === 'bot' ? root.width + levelGap + 236 + levelGap : root.width + levelGap
       let blockHeight = root.kind === 'bot' ? root.height : 0
       if (root.kind === 'bot') place(root, 0, rootY, undefined)
       let childY = rootY
       for (const tree of worktrees) {
-        const rows = tree.sessions.sort((a, b) => rank(a.boardStatus) - rank(b.boardStatus) || (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+        const rows = tree.sessions
         const rowCount = rows.length ? Math.min(2, rows.length) : 1
         const treeHeight = Math.max(tree.height, rowCount * (cardHeight + gap) - gap)
         const treeX = root.kind === 'bot' ? root.width + levelGap : 0
@@ -88,41 +112,47 @@
   function buildLayout(data, compact, layoutDirection = 'lr') {
     if (layoutDirection === 'lr') return buildHorizontalLayout(data, compact)
     const gap = 24, cardHeight = compact ? 64 : 136, horizontal = layoutDirection === 'lr'
+    const boardRank = value => value === 'running' ? 0 : value === 'waiting_idle' ? 1 : 2
+    const compareBoardText = (a, b) => String(a ?? '').localeCompare(String(b ?? ''), undefined, { numeric: true, sensitivity: 'base' })
+    const compareSessions = (a, b) => boardRank(a.boardStatus) - boardRank(b.boardStatus) ||
+      compareBoardText(a.botName, b.botName) || compareBoardText(a.title, b.title) ||
+      compareBoardText(a.key, b.key) || compareBoardText(a.sessionId, b.sessionId)
+    const compareRoots = (a, b) => boardRank(a.status) - boardRank(b.status) ||
+      compareBoardText(a.row?.botName || a.row?.repoName || a.row?.worktreeId || a.row?.id || a.key,
+        b.row?.botName || b.row?.repoName || b.row?.worktreeId || b.row?.id || b.key) ||
+      compareBoardText(a.key, b.key)
+    const compareChildren = (a, b) => boardRank(a.status) - boardRank(b.status) ||
+      compareBoardText(a.row?.repoName || a.row?.worktreeId || a.key, b.row?.repoName || b.row?.worktreeId || b.key) ||
+      compareBoardText(a.key, b.key)
+    const branchStatus = (row, children, sessions) => {
+      const running = Number(row?.runningCount) || 0
+      const waiting = Number(row?.waitingCount) || 0
+      const hasRunning = running > 0 || (sessions || []).some(item => item.boardStatus === 'running') || children.some(child => child.status === 'running')
+      const hasWaiting = waiting > 0 || (sessions || []).some(item => item.boardStatus === 'waiting_idle') || children.some(child => child.status === 'waiting_idle')
+      return hasRunning ? 'running' : hasWaiting ? 'waiting_idle' : 'idle'
+    }
     const sessionCross = horizontal ? cardHeight : 296, sessionDepth = horizontal ? 296 : cardHeight
     const branch = (row, kind, width, height, key) => ({ row, kind, width: horizontal ? height : width,
       height: horizontal ? width : height, displayWidth: width, displayHeight: height, key, children: [], sessions: [] })
     const bots = new Map(), trees = new Map()
     const hub = { row: data.orcaHub, kind: 'hub', key: 'hub:orca', width: 536, height: 100, x: 12, y: 10 }
-    for (const row of data.bots) bots.set(row.id, branch(row, 'bot', 252, 88, row.id))
-    for (const row of [...data.standaloneWorktrees, ...data.managedWorktrees]) trees.set(row.id, branch(row, 'worktree', 236, 78, row.id))
+    for (const row of data.bots || []) bots.set(row.id, branch(row, 'bot', 252, 88, row.id))
+    for (const row of [...(data.standaloneWorktrees || []), ...(data.managedWorktrees || [])]) trees.set(row.id, branch(row, 'worktree', 236, 78, row.id))
     for (const tree of trees.values()) if (tree.row.parentBotId) bots.get(tree.row.parentBotId)?.children.push(tree)
-    for (const row of data.sessions) trees.get(row.worktreeNodeId)?.sessions.push(row)
+    for (const row of data.sessions || []) trees.get(row.worktreeNodeId)?.sessions.push(row)
+    for (const node of [...bots.values(), ...trees.values()]) node.sessions.sort(compareSessions)
     const forest = [...bots.values(), ...[...trees.values()].filter(tree => !tree.row.parentBotId)], queue = [...forest]
-    const activityAt = new Map()
-    for (const row of data.sessions) {
-      const activity = Number(row.updatedAt) || 0
-      for (const key of [row.worktreeNodeId, row.rootId]) if (key) activityAt.set(key, Math.max(activityAt.get(key) || 0, activity))
-    }
     for (const node of queue) for (const child of node.children) queue.push(child)
-    const span = children => children.reduce((sum, child) => sum + child.span + gap, -gap)
+    const span = (children, spacing) => children.reduce((sum, child) => sum + child.span + spacing, -spacing)
     for (let i = queue.length - 1; i >= 0; i--) {
       const node = queue[i]
-      node.columns = horizontal ? node.sessions.length : Math.min(2, node.sessions.length)
+      node.children.sort(compareChildren)
+      node.columns = Math.min(2, node.sessions.length)
       node.sessionWidth = node.columns ? node.columns * (sessionCross + gap) - gap : 0
-      node.span = Math.max(node.width, span(node.children) + (node.columns ? gap + node.sessionWidth : 0))
-      node.status = node.row.runningCount || node.children.some(c => c.status === 'running') ? 'running'
-        : node.row.waitingCount || node.children.some(c => c.status === 'waiting_idle') ? 'waiting_idle' : 'idle'
+      node.span = Math.max(node.width, span(node.children, gap) + (node.columns ? gap + node.sessionWidth : 0))
+      node.status = branchStatus(node.row, node.children, node.sessions)
     }
-    const rootRank = node => node.status === 'running' ? 0 : node.status === 'waiting_idle' ? 1 : 2
-    const rootBefore = (a, b) => rootRank(a) - rootRank(b) || (activityAt.get(b.key) || 0) - (activityAt.get(a.key) || 0) ||
-      String(a.row.botName || a.row.repoName || '').localeCompare(String(b.row.botName || b.row.repoName || ''))
-    const orderedRoots = []
-    for (const root of forest) {
-      let index = orderedRoots.length
-      while (index > 0 && rootBefore(root, orderedRoots[index - 1]) < 0) index--
-      orderedRoots.splice(index, 0, root)
-    }
-    forest.splice(0, forest.length, ...orderedRoots)
+    forest.sort(compareRoots)
     const output = [], edges = [], byKey = new Map()
     let height = 0, left = 0
     function place(node, x, y, parent, lane) {
@@ -138,7 +168,7 @@
       left += root.span + gap
     }
     for (const node of queue) {
-      const contentWidth = node.children.length ? span(node.children) : node.sessionWidth
+      const contentWidth = node.children.length ? span(node.children, gap) : node.sessionWidth
       let x = node.x + (node.width - contentWidth) / 2
       const top = node.y + node.height + 46
       for (const child of node.children) {

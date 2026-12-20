@@ -135,6 +135,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   const sortRank = { running: 0, waiting_idle: 1, idle: 2 }
   const activityByWorktree = new Map<string, number>(), activityByBot = new Map<string, number>()
   const ordered = [...online].sort((a, b) => sortRank[statusFor(a)] - sortRank[statusFor(b)] || b.updatedAt - a.updatedAt)
+  const idleShownByTree = new Map<string, number>()
   for (const row of ordered) {
     const info = infos.get(row)!
     const botName = owners.get(info.id) ?? null
@@ -161,7 +162,13 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
     activityByWorktree.set(nodeId, Math.max(activityByWorktree.get(nodeId) ?? 0, activityAt))
     if (botName) activityByBot.set(botName, Math.max(activityByBot.get(botName) ?? 0, activityAt))
     const session = toBoardSession(row, rootId, nodeId, settings, row.effectiveRule?.maxContextTokens ?? maxContext, row.effectiveRule?.maxTurnsInterval ?? maxTurns)
-    const show = true
+    const idleLimit = input.scope === 'all' ? input.expandedLimits?.[nodeId] ?? input.idleLimit ?? Number.POSITIVE_INFINITY : 0
+    const idleShown = idleShownByTree.get(nodeId) ?? 0
+    const show = status !== 'idle' || idleShown < idleLimit
+    if (status === 'idle') {
+      if (show) idleShownByTree.set(nodeId, idleShown + 1)
+      else tree.hiddenIdleCount++
+    }
     if (status !== 'idle') tree.isActive = true
     session.botName = botName
     addSession(tree, session, show)
@@ -175,7 +182,6 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   }
 
   for (const [id, tree] of worktrees) {
-    // The default board shows every online session, including idle chats.
     const bot = bots.get(tree.rootId)
     if (bot) {
       bot.managedWorktreeCount++

@@ -28,13 +28,13 @@ button { color: var(--text); font: inherit; cursor: pointer; }
   font-variant-numeric: tabular-nums;
 }
 [hidden] { display: none !important; }
-.board-toolbar { min-height: 47px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; overflow: hidden; white-space: nowrap; background: var(--toolbar); border-bottom: 1px solid var(--line); }
+.board-toolbar { min-height: 47px; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; overflow: hidden; white-space: nowrap; background: var(--toolbar); border-bottom: 1px solid var(--line); }
 .board-summary, .board-controls, .board-segment, .board-zoom { display: flex; align-items: center; min-width: 0; }
-.board-summary { gap: 14px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.board-summary { gap: 9px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .board-summary b { color: var(--text); font-family: var(--font-mono); font-weight: 600; }
-.board-controls { gap: 5px; flex: 0 0 auto; }
+.board-controls { gap: 4px; flex: 0 0 auto; white-space: nowrap; }
 .board-segment { gap: 2px; padding: 2px; background: var(--track); border: 1px solid var(--line); border-radius: 5px; }
-.board-segment button, .board-zoom button { height: 25px; padding: 0 6px; background: transparent; border: 1px solid transparent; border-radius: 3px; white-space: nowrap; }
+.board-segment button, .board-zoom button { height: 25px; padding: 0 5px; background: transparent; border: 1px solid transparent; border-radius: 3px; white-space: nowrap; }
 .board-segment button[aria-pressed="true"] { background: var(--selected); border-color: var(--line); }
 .board-zoom { gap: 3px; }
 .board-zoom button { min-width: 28px; background: var(--track); border-color: var(--line); }
@@ -192,5 +192,5 @@ button { color: var(--text); font: inherit; cursor: pointer; }
 .board-empty strong { color: var(--text); font-size: 15px; }
 .board-empty button { padding: 7px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--track); pointer-events: auto; }
 .hidden { display: none !important; }
+@media (max-width: 1249px) { .board-toolbar { flex-wrap: wrap; overflow: visible; } }
 @media (max-width: 930px) { .board-toolbar { gap: 4px; padding-inline: 5px; } .board-summary { gap: 6px; font-size: 10px; } .board-controls { gap: 3px; } .board-segment button, .board-zoom button { padding-inline: 4px; font-size: 10px; } }
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; } }

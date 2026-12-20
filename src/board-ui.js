@@ -9,11 +9,13 @@
   const plugin = window.orca.plugin
   const cards = new Map(), pool = [], clocks = new Map(), expandedLimits = Object.create(null)
   let selected, focusBranch, queryRevision = 0
-  let snapshot, layout, hubCard, scope = 'all', cardMode = 'lod', dockMode = 'horizontal'
+  const storedScope = (() => { try { const value = localStorage.getItem('omtc.board.scope'); return value === 'all' || value === 'active' ? value : 'active' } catch { return 'active' } })()
+  const storedCardMode = (() => { try { const value = localStorage.getItem('omtc.board.cardMode'); return value === 'full' || value === 'telemetry' ? 'full' : value === 'compact' ? 'compact' : 'lod' } catch { return 'lod' } })()
+  let snapshot, layout, hubCard, scope = storedScope, cardMode = storedCardMode, dockMode = 'horizontal'
   let directionByMode = { horizontal: 'lr', vertical: 'lr' }
   let direction = 'lr'
   let panX = 0, panY = 0, scale = 1, userViewportDirty = false, fitPending = true
-  const compactAt = scale => cardMode === 'compact' || (cardMode === 'lod' && scale < 0.45)
+  const compactAt = scale => cardMode === 'compact' || (cardMode === 'lod' && scale < 0.75)
   const clamp = value => Math.max(0.42, Math.min(1.65, value))
   const pct = value => Math.max(0, Math.min(100, Number(value) || 0)) + '%'
   const orcaLogo = cls => '<svg class="' + cls + '" viewBox="0 0 318.60232 202.66667" xmlns="http://www.w3.org/2000/svg"><g transform="translate(-6.6666669,-70.666669)"><path fill="currentColor" d="m 177.81311,248.33334 c 23.82304,-41.29793 40.54045,-66.84626 49.51207,-75.66667 6.81685,-6.70196 10.07373,-8.7374 20.07265,-12.54475 34.57822,-13.16655 61.04674,-26.78733 72.37222,-37.24295 9.62924,-8.88966 9.34286,-9.01142 -23.43671,-9.964 -35.71756,-1.03796 -43.72989,0.42119 -62.17546,11.323 -16.72118,9.88265 -34.20103,30.11225 -42.74704,49.47157 -2.57353,5.82985 -14.81294,44.3056 -27.96399,87.90747 -2.86036,9.48343 -3.02466,11.71633 -0.86213,11.71633 0.44382,0 7.29659,-11.25 15.22839,-25 z m -65.14644,-8.32267 C 120,239.3326 130.5,237.50979 136,235.95998 c 5.5,-1.5498 12.25,-3.13783 15,-3.52895 2.75,-0.39111 5,-0.95485 5,-1.25275 0,-0.29789 2.15135,-7.58487 4.78078,-16.19328 8.49209,-27.80201 12.21334,-40.41629 21.13747,-71.65166 4.81891,-16.86667 11.23502,-39.185 14.25802,-49.596301 5.12803,-17.66103 5.74763,-23.07037 2.64253,-23.07037 -1.84887,0 -4.07048,6.908293 -16.72243,52.000001 -21.78975,77.65896 -20.80806,74.74393 -26.84794,79.72251 -7.5925,6.25838 -25.03916,14.82524 -36.10856,17.73044 -17.0947,4.48656 -33.410599,3.86724 -53.116765,-2.01622 -18.569242,-5.54403 -23.142662,-5.80284 -33.639754,-1.9037 -5.875424,2.18242 -9.864152,5.04363 -16.716684,11.99127 -4.95,5.0187 -9.0000001,10.02884 -9.0000001,11.13364 0,1.75174 5.9276921,2.00299 46.3333351,1.96383 25.483334,-0.0247 52.333338,-0.59969 59.666668,-1.27777 z M 252.69513,104.63708 c 12.18267,-3.48651 15.77304,-7.895503 9.63821,-11.835773 -10.19296,-6.546726 -36.19849,-1.77301 -41.19436,7.561863 -1.2556,2.3461 -0.98698,3.2037 1.68353,5.375 2.69471,2.19098 4.59991,2.47691 12.53928,1.88189 5.14899,-0.3859 12.94899,-1.72824 17.33334,-2.98298 z"/></g></svg>'
@@ -22,8 +24,69 @@
   const rate = (value, digits = 1) => (Number.isFinite(value) ? value.toFixed(digits) : '—') + ' tok/s'
   const text = (node, value) => { if (node.textContent !== String(value)) node.textContent = value }
   const attr = (node, name, value) => { if (node.getAttribute(name) !== String(value)) node.setAttribute(name, value) }
+  function buildHorizontalLayout(data, compact) {
+    const gap = 24, levelGap = 46, cardHeight = compact ? 64 : 136, sessionWidth = 296
+    const branch = (row, kind, width, height, key) => ({ row, kind, width, height, displayWidth: width, displayHeight: height, key, children: [], sessions: [] })
+    const bots = new Map(), trees = new Map()
+    const hub = { row: data.orcaHub, kind: 'hub', key: 'hub:orca', width: 536, height: 100, x: 12, y: 10 }
+    for (const row of data.bots || []) bots.set(row.id, branch(row, 'bot', 252, 88, row.id))
+    for (const row of [...(data.standaloneWorktrees || []), ...(data.managedWorktrees || [])]) trees.set(row.id, branch(row, 'worktree', 236, 78, row.id))
+    for (const tree of trees.values()) if (tree.row.parentBotId) bots.get(tree.row.parentBotId)?.children.push(tree)
+    for (const row of data.sessions || []) trees.get(row.worktreeNodeId)?.sessions.push(row)
+    const rank = value => value === 'running' ? 0 : value === 'waiting_idle' ? 1 : 2
+    const activity = rows => rows.reduce((latest, row) => Math.max(latest, Number(row.updatedAt) || 0), 0)
+    const compare = (a, b) => rank(a.status || a.row?.boardStatus) - rank(b.status || b.row?.boardStatus) || activity(b.sessions || []) - activity(a.sessions || [])
+    const roots = [...bots.values(), ...[...trees.values()].filter(tree => !tree.row.parentBotId)].sort(compare)
+    const output = [], edges = [], byKey = new Map()
+    let width = 0, height = 0
+    const place = (node, x, y, parent) => {
+      node.x = x; node.y = y; output.push(node); byKey.set(node.key, node)
+      width = Math.max(width, x + node.width); height = Math.max(height, y + node.height)
+      if (parent) edges.push({ parent, node })
+    }
+    let rootY = 0
+    for (const root of roots) {
+      const children = root.kind === 'bot' ? root.children : []
+      const worktrees = root.kind === 'bot' ? children : [root]
+      const sessionStartX = root.kind === 'bot' ? root.width + levelGap + 236 + levelGap : root.width + levelGap
+      let blockHeight = root.kind === 'bot' ? root.height : 0
+      if (root.kind === 'bot') place(root, 0, rootY, undefined)
+      let childY = rootY
+      for (const tree of worktrees) {
+        const rows = tree.sessions.sort((a, b) => rank(a.boardStatus) - rank(b.boardStatus) || (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+        const rowCount = rows.length ? Math.min(2, rows.length) : 1
+        const treeHeight = Math.max(tree.height, rowCount * (cardHeight + gap) - gap)
+        const treeX = root.kind === 'bot' ? root.width + levelGap : 0
+        tree.height = 78
+        place(tree, treeX, childY, root.kind === 'bot' ? root : undefined)
+        const startX = sessionStartX
+        let previousByRow = [null, null]
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i], line = i % 2, col = Math.floor(i / 2)
+          const session = { kind: 'session', row, key: 'session:' + row.key, width: sessionWidth, height: cardHeight,
+            displayWidth: sessionWidth, displayHeight: cardHeight, status: row.boardStatus }
+          place(session, startX + col * (sessionWidth + gap), childY + line * (cardHeight + gap), previousByRow[line] || tree)
+          previousByRow[line] = session
+          if (!tree.firstSession) tree.firstSession = session
+        }
+        if (tree.row.hiddenIdleCount) {
+          const col = Math.ceil(rows.length / 2)
+          place({ kind: 'more', key: 'more:' + tree.row.id, row: tree.row, width: 34, height: cardHeight,
+            displayWidth: 34, displayHeight: cardHeight }, startX + col * (sessionWidth + gap), childY)
+        }
+        const end = startX + Math.max(0, Math.ceil(rows.length / 2)) * (sessionWidth + gap) - (rows.length ? gap : 0)
+        width = Math.max(width, end)
+        childY += treeHeight + gap
+        blockHeight = Math.max(blockHeight, childY - rootY - gap)
+      }
+      if (root.kind === 'bot' && !children.length) blockHeight = root.height
+      rootY += blockHeight + gap
+    }
+    return { output, edges, width, height: Math.max(0, rootY - gap), compact, byKey, hub }
+  }
   // Measure disjoint subtree spans bottom-up, then position each layer in one pass.
   function buildLayout(data, compact, layoutDirection = 'lr') {
+    if (layoutDirection === 'lr') return buildHorizontalLayout(data, compact)
     const gap = 24, cardHeight = compact ? 64 : 136, horizontal = layoutDirection === 'lr'
     const sessionCross = horizontal ? cardHeight : 296, sessionDepth = horizontal ? 296 : cardHeight
     const branch = (row, kind, width, height, key) => ({ row, kind, width: horizontal ? height : width,
@@ -132,7 +195,6 @@
     return priority.concat(regular).slice(0, MAX_CARDS)
   }
 
-  const motion = matchMedia('(prefers-reduced-motion: reduce)')
   // Local spine coordinates, from melon to flukes. P writes into shared scratch registers.
   const cv=document.querySelector('.board-ocean'),g=cv.getContext('2d')
   const {sin,cos,PI,min,max,sqrt,atan2}=Math,T=2*PI
@@ -189,12 +251,12 @@
       const a=max(0,i-4),b=min(62,i+2)
       g.bezierCurveTo(p[i-2]+(p[i]-p[a])/6,p[i-1]+(p[i+1]-p[a+1])/6,p[i]-(p[b]-p[i-2])/6,p[i+1]-(p[b+1]-p[i-1])/6,p[i],p[i+1])
     }
-    paint(skin,ink?.42:.25);g.save();g.clip()
+    paint(skin,ink?.42:.43);g.save();g.clip()
     M(.52,-.111);C(.559,-.062,.6,-.024,.647,-.019);C(.617,-.05,.616,-.096,.712,-.082);mark(.21)
     M(-.01,.018);C(.053,.031,.093,.018,.153,.039-r*.35);C(.234,.079-r,.282,.055-r,.385,.087-r)
     C(.473,.115-r,.532,.08-r,.593,.046-r);C(.635,.023-r,.668,.006-r,.768,.002-r*.4)
-    C(.69,.018-r*.45,.683,.044-r*.45,.668,.066-r*.3);C(.623,.126,.318,.165,.111,.094);C(.049,.073,-.012,.048,-.01,.018);mark(.44)
-    M(.148,-.005-r/2);C(.154,-.032-r/2,.199,-.054-r/2,.254,-.044-r/2);C(.254,-.02-r/2,.198,.002-r/2,.148,-.005-r/2);mark(.6)
+    C(.69,.018-r*.45,.683,.044-r*.45,.668,.066-r*.3);C(.623,.126,.318,.165,.111,.094);C(.049,.073,-.012,.048,-.01,.018);mark(.53)
+    M(.148,-.005-r/2);C(.154,-.032-r/2,.199,-.054-r/2,.254,-.044-r/2);C(.254,-.02-r/2,.198,.002-r/2,.148,-.005-r/2);mark(.68)
     M(.001,.016);C(.041,.03,.09,.014,.135,.038-r*.34);g.strokeStyle='#111';g.stroke()
     P(.128,.003-r*.42);dot(X,Y,.008,'#111');dot(X,Y,.003,'#ddd')
     M(.074,-.068);C(.17,-.115,.293,-.117,.394,-.112);line(.16,w)
@@ -331,11 +393,12 @@
       ring(sonarX, sonarY, mod(t, 2.9), Math.min(188, W * .24))
       ring(sonarX, sonarY, mod(t + 1.28, 2.9), Math.min(148, W * .19))
     }
-    if(!idle){
+    if(!idle || a === 0){
       if(!a){ // Breach
+        const breachX=W*(d>0?.68:.32)+dx*.08
         const u=(q-.62)/2.86,r=min(W*.256,L*1.13),h=min(201,y*.51,L*.81),turn=sin(PI*sat(u))
-        if(q<4.2)orca(x+d*(u-.5)*r,y-4*u*(1-u)*h,L,d,atan2((2*u-1)*h*2.06,r),.34+.95*turn,4.12*q,.66,.88*turn,y)
-        impact(x-d*r*.59,y,q-.34,L/435);impact(x+d*r*.53,y,q-3.13,L/285)
+        if(q<4.2)orca(breachX+d*(u-.5)*r,y-4*u*(1-u)*h,L,d,atan2((2*u-1)*h*2.06,r),.34+.95*turn,4.12*q,.66,.88*turn,y)
+        impact(breachX-d*r*.59,y,q-.34,L/435);impact(breachX+d*r*.53,y,q-3.13,L/285)
       }else if(a===1)pod(W*.5+dx*.16,y,L*.648,d,q)
       else if(a===2){ // Tail slap
         const hit=sat((q-2.21)/.63)**2.28,u=ramp(.09,1.84,q)*(1-hit)
@@ -370,33 +433,46 @@
   function presentation(data){
     if(!data||typeof data!=='object')return
     if(data.revision<revision)return
+    const wasHidden = boardHiddenByHost || !snapshot
     revision=data.revision
     cfg=data.oceanSettings||data.globalSettings||cfg
     boardHiddenByHost=data.boardPresentation?data.boardPresentation.visible===false:data.windowState?.visible===false
+    if (wasHidden && !boardHiddenByHost) { age = 0; cycle = 0; oceanFiberCenterX = 0 }
     canvas.classList.toggle('paused',boardHiddenByHost||document.hidden)
+  }
+  let wakeFlight
+  function wakeBoard(){
+    if (!boardHiddenByHost || document.hidden || window.innerWidth <= 64 || window.innerHeight <= 64) return
+    if (wakeFlight) return
+    wakeFlight = plugin.request('board.getState', { scope, idleLimit: 6, expandedLimits: { ...expandedLimits } }).then(next => {
+      if (next?.boardPresentation?.visible === false || next?.windowState?.visible === false) return
+      presentation(next)
+      snapshot = next
+      syncTimer()
+    }).catch(() => {}).finally(() => { wakeFlight = undefined })
   }
   function ocean(){
     const explicitlyDisabled=cfg?.boardOceanEnabled===false
-    if(explicitlyDisabled||boardHiddenByHost||document.hidden||motion.matches||!W||!H){
+    if(explicitlyDisabled||boardHiddenByHost||document.hidden||!W||!H){
       cancelAnimationFrame(raf);raf=last=due=0
       if(explicitlyDisabled&&(cv.width!==1||cv.height!==1)){cv.width=1;cv.height=1}
       return
     }
-    const hub=snapshot.orcaHub,linked=cfg.boardOceanTempo==='linked',low=cfg.lowPowerRender
+    const hub=snapshot.orcaHub,linked=cfg.boardOceanTempo==='linked'
     idle=linked&&!hub.runningCount&&!hub.waitingCount
     goal=idle?.32:linked?.43+1.18*sat(hub.runningCount*.06+hub.totalActiveTps/240):1
-    period=1000/(idle?15:min(cfg.boardOceanFps,low?20:60))
-    ink=cfg.boardOceanTone==='wireframe';boost=cfg.boardOceanTone==='crisp'?1.57:1
+    period=1000/(idle?24:min(Math.max(24,cfg.boardOceanFps || 30),60))
+    ink=cfg.boardOceanTone==='wireframe';boost=cfg.boardOceanTone==='crisp'?1.25:1
     free=cfg.boardOceanLayout==='free'
     const r=min(1.25,devicePixelRatio||1,sqrt(1600000/max(1,W*H)))
     const w=max(1,W*r|0),h=max(1,H*r|0)
     if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
     g.setTransform(r,0,0,r,0,0);g.lineJoin=g.lineCap='round'
-    if(!ink&&!low&&!gradient){
+    if(!ink&&!gradient){
       gradient=g.createLinearGradient(0,-.14,0,.14)
-      gradient.addColorStop(0,'#343434');gradient.addColorStop(.6,'#242424');gradient.addColorStop(1,'#303030')
+      gradient.addColorStop(0,'#3a3a3a');gradient.addColorStop(.6,'#292929');gradient.addColorStop(1,'#353535')
     }
-    skin=ink||low?'#282828':gradient
+    skin=ink?'#f0f0f0':gradient
     if(!raf)raf=requestAnimationFrame(tick)
   }
   const ctx = edges.getContext('2d')
@@ -487,7 +563,7 @@
         }
       }
     }
-    if (active.length && !boardHiddenByHost && !motion.matches && !document.hidden) edgeFrame = setTimeout(() => paintEdges(performance.now()), 50)
+    if (active.length && !boardHiddenByHost && !document.hidden) edgeFrame = setTimeout(() => paintEdges(performance.now()), 50)
   }
 
   const icon = kind => kind === 'bot' ? '<svg viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2m16 0h2m-13-1v2m6-2v2"/></svg>' : '<svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 9h18"/></svg>'
@@ -660,7 +736,7 @@
 
   function syncRhythm() {
     const segments = hubCard?.segments
-    const active = segments && snapshot.orcaHub.runningCount > 0 && !document.hidden && !motion.matches && !boardHiddenByHost
+    const active = segments && !document.hidden && !boardHiddenByHost
     if (!active) {
       clearInterval(rhythmTimer)
       rhythmTimer = undefined
@@ -676,7 +752,7 @@
       }
     }
     beat()
-    rhythmTimer = setInterval(beat, 160)
+    rhythmTimer = setInterval(beat, snapshot.orcaHub.runningCount > 0 ? 160 : 900)
   }
 
   function tickElapsed() {
@@ -783,9 +859,9 @@
     mountHub(layout.hub)
     const inset = safeInsets(), availableWidth = Math.max(1, w - inset.left - 24), availableHeight = Math.max(1, h - inset.top - 24)
     const available = () => Math.min(availableWidth / Math.max(1, layout.width), availableHeight / Math.max(1, layout.height))
-    const comfortMin = dockMode === 'vertical' ? 0.85 : 0.82
+    const comfortMin = 0.88
     if (!overview && direction === 'lr') scale = Math.max(comfortMin, Math.min(1, availableWidth / Math.max(1, layout.width)))
-    else scale = Math.max(overview ? 0.34 : 0.78, Math.min(1, available()))
+    else scale = Math.max(overview ? 0.42 : 0.88, Math.min(1, available()))
     focusComfortView(inset, availableWidth, availableHeight, overview)
     fitPending = false
     userViewportDirty = false
@@ -822,7 +898,7 @@
     for (const [name, value] of Object.entries({ running: c.running, waiting: c.waiting, idle: c.idle + c.foldedIdle, tps: rate(c.totalActiveTps) })) {
       text(document.querySelector('[data-count="' + name + '"]'), value)
     }
-    for (const button of document.querySelectorAll('[data-board-scope]')) attr(button, 'aria-pressed', button.dataset.boardScope === scope)
+    syncControls()
     empty.hidden = next.sessions.length > 0
     empty.querySelector('[data-board-toggle-idle]').hidden = true
     if (focusBranch) {
@@ -835,6 +911,11 @@
       layout = buildLayout(next, compactAt(scale), direction)
       viewport()
     }
+  }
+
+  function syncControls(){
+    for (const button of document.querySelectorAll('[data-board-scope]')) attr(button, 'aria-pressed', button.dataset.boardScope === scope)
+    for (const button of document.querySelectorAll('[data-board-card-mode]')) attr(button, 'aria-pressed', button.dataset.boardCardMode === cardMode)
   }
 
   function load() {
@@ -941,14 +1022,17 @@
     }
     if (data.boardScope || data.boardToggleIdle != null) {
       scope = data.boardScope || (scope === 'all' ? 'active' : 'all')
+      try { localStorage.setItem('omtc.board.scope', scope) } catch {}
+      syncControls()
       fitPending = true
       userViewportDirty = false
       focusBranch = selected = null
       queryRevision++
       void load()
     } else if (data.boardCardMode) {
-      cardMode = data.boardCardMode
-      for (const mode of document.querySelectorAll('[data-board-card-mode]')) attr(mode, 'aria-pressed', button === mode)
+      cardMode = data.boardCardMode === 'telemetry' ? 'full' : data.boardCardMode === 'compact' ? 'compact' : 'lod'
+      try { localStorage.setItem('omtc.board.cardMode', cardMode) } catch {}
+      syncControls()
       if (snapshot) fitToView()
     } else if (data.boardZoom === 'fit') fitToView(true)
     else if (data.boardZoom === 'comfort') fitToView()
@@ -968,8 +1052,7 @@
       } finally { jumping = false }
     }
   })
-  new ResizeObserver(() => { if (fitPending && !userViewportDirty) fitToView(); else viewport() }).observe(canvas)
-  motion.addEventListener('change', syncTimer)
+  new ResizeObserver(() => { wakeBoard(); if (fitPending && !userViewportDirty) fitToView(); else viewport() }).observe(canvas)
   plugin.on('ready', load)
   plugin.on('board.presentation', data => { presentation(data); syncTimer() })
   plugin.on('board.changed', load)
@@ -989,6 +1072,8 @@
     viewport()
   }
   document.addEventListener('visibilitychange', syncTimer)
+  window.addEventListener('focus', wakeBoard)
+  syncControls()
   syncTimer()
   void load()
 })()

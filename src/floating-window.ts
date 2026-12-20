@@ -2022,7 +2022,7 @@ function Launch-Window([string]$url) {
     ('"--user-data-dir=' + $ProfileDir + '"'), ('"--app=' + $url + '"'),
     "--window-size=$width,$height", "--window-position=$($bounds.Left),$($bounds.Top)",
     '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-breakpad',
-    '--disable-background-mode', '--disable-features=msEdgeStartupBoost'
+    '--disable-background-mode', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-features=msEdgeStartupBoost,CalculateNativeWinOcclusion'
   )
   try {
     $script:hostWindow = [OmtcHostWindow]::new($bounds, $script:version, $script:boardMode)

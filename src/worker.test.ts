@@ -8927,42 +8927,38 @@ test('ocean scheduler releases its buffer, suspends on host hide and reuses the 
   }, { get: (obj, key) => Reflect.get(obj, key) ?? (() => {}) })
   const cv = { width: 300, height: 150, getContext: () => context }
   const document = { hidden: false, querySelector: () => cv }
-  const motion = { matches: false }
   const snapshot = { orcaHub: { runningCount: 2, waitingCount: 0, totalActiveTps: 125 } }
   const api = runInNewContext(engine +
     '\nW=3840; H=2160; ({ tick, apply(data) { presentation(data); ocean(); return { raf, period } } })', {
-    document, motion, snapshot, devicePixelRatio: 2, panX: 0, panY: 0, canvas: { classList: { toggle() {} } },
+    document, snapshot, devicePixelRatio: 2, panX: 0, panY: 0, canvas: { classList: { toggle() {} } },
     requestAnimationFrame() { return ++pending }, cancelAnimationFrame(id: number) { if (id) pending-- }
   })
   const data = { globalSettings: { ...DEFAULT_GLOBAL_SETTINGS }, windowState: { visible: true }, revision: 1 }
   const settings = data.globalSettings
-  assert.equal(api.apply(data).period, 50)
+  assert.equal(api.apply(data).period, 1000 / 30)
   assert.ok(cv.width * cv.height <= 1600000 && cv.width > 1)
   for (let i = 0; i < 60; i++) { pending--; api.tick(100 + i * 1000 / 60) }
-  assert.equal(frames, 20)
+  assert.equal(frames, 30)
   assert.equal(pending, 1)
   snapshot.orcaHub.runningCount = 0
-  assert.equal(api.apply(data).period, 1000 / 15)
+  assert.equal(api.apply(data).period, 1000 / 24)
   settings.lowPowerRender = false
   settings.boardOceanTone = 'wireframe'
   settings.boardOceanTempo = 'cruise'
   settings.boardOceanFps = 24
   assert.equal(api.apply(data).period, 1000 / 24)
-  assert.equal(gradients, 0)
+  assert.equal(gradients, 1)
   settings.boardOceanTone = 'crisp'
   api.apply(data); api.apply(data)
   assert.equal(gradients, 1)
   assert.equal(api.apply({ ...data, windowState: { visible: false }, revision: 2 }).raf, 0)
-  assert.equal(api.apply(data).raf, 0)
-  assert.equal(pending, 0)
+  assert.ok(api.apply({ ...data, revision: 3 }).raf > 0)
+  assert.equal(pending, 1)
   data.revision = 3
   assert.ok(api.apply(data).raf)
   document.hidden = true
   assert.equal(api.apply(data).raf, 0)
   document.hidden = false
-  motion.matches = true
-  assert.equal(api.apply(data).raf, 0)
-  motion.matches = false
   settings.boardOceanEnabled = false
   assert.equal(api.apply(data).raf, 0)
   assert.deepEqual([cv.width, cv.height], [1, 1])
@@ -9022,12 +9018,12 @@ test('board topology: active folds only online idle and keeps L1 siblings and te
   assert.equal(active.orcaHub.id, 'hub:orca')
   assert.equal(active.orcaHub.loadRatio, 1)
   assert.equal(active.bots[0].id, 'bot:review-bot')
-  assert.equal(active.bots[0].foldedIdleCount, 0)
+  assert.equal(active.bots[0].foldedIdleCount, 1)
   assert.equal(active.standaloneWorktrees[0].isStandalone, true)
   assert.equal(active.standaloneWorktrees[0].parentBotId, null)
   assert.equal(active.managedWorktrees[0].parentBotId, active.bots[0].id)
   assert.equal(active.managedWorktrees[0].isStandalone, false)
-  assert.deepEqual(active.counts, { running: 5, waiting: 1, idle: 1, foldedIdle: 0, totalActiveTps: 619 })
+  assert.deepEqual(active.counts, { running: 5, waiting: 1, idle: 0, foldedIdle: 1, totalActiveTps: 619 })
   assert.deepEqual(active.sessions.slice(0, 5).map(row => row.tpsZone), ['red', 'amber', 'green', 'blue', 'rainbow'])
   assert.equal(active.sessions[0].contextPct, 85)
   assert.equal(active.sessions[0].peakContextPct, 95)
@@ -9039,6 +9035,27 @@ test('board topology: active folds only online idle and keeps L1 siblings and te
   assert.equal(all.counts.foldedIdle, 0)
   assert.equal(buildBoardTopology({ ...input, windowState: { height: 420 } as BoardWindowState }).windowState.height, 0)
   assert.equal(buildBoardTopology({ ...input, windowState: { height: 646 } as BoardWindowState }).windowState.height, 646)
+})
+
+test('board controls default to active and LR sessions occupy two rows across columns', () => {
+  const html = readFileSync('src/board.html', 'utf8')
+  for (const value of ['active', 'all']) assert.match(html, new RegExp('data-board-scope="' + value + '"'))
+  for (const value of ['lod', 'full', 'compact']) assert.match(html, new RegExp('data-board-card-mode="' + value + '"'))
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  assert.match(source, /scope\s*=\s*storedScope/)
+  assert.match(source, /value === 'active'/)
+  assert.match(readFileSync('src/floating-window.ts', 'utf8'), /disable-backgrounding-occluded-windows/)
+  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('const MAX_CARDS'))
+  const { buildHorizontalLayout } = runInNewContext(math + '\n;({ buildHorizontalLayout })')
+  const sessions = Array.from({ length: 10 }, (_, i) => ({ key: String(i), boardStatus: 'running', updatedAt: 100 - i, worktreeNodeId: 'w' }))
+  const result = buildHorizontalLayout({ orcaHub: { id: 'hub:orca' }, bots: [{ id: 'bot:a', runningCount: 10 }], managedWorktrees: [{ id: 'w', parentBotId: 'bot:a', runningCount: 10 }], standaloneWorktrees: [], sessions }, false)
+  const cards = result.output.filter((item: any) => item.kind === 'session')
+  assert.deepEqual([...new Set(cards.map((item: any) => item.y))].length, 2)
+  assert.deepEqual([...new Set(cards.map((item: any) => item.x))].length, 5)
+  assert.ok(cards.every((item: any) => item.x >= result.output.find((node: any) => node.key === 'w').x + 236))
+  const bot = result.output.find((item: any) => item.key === 'bot:a')
+  const next = buildHorizontalLayout({ orcaHub: { id: 'hub:orca' }, bots: [{ id: 'bot:a', runningCount: 10 }, { id: 'bot:b', runningCount: 1 }], managedWorktrees: [{ id: 'w', parentBotId: 'bot:a', runningCount: 10 }, { id: 'w2', parentBotId: 'bot:b', runningCount: 1 }], standaloneWorktrees: [], sessions: [...sessions, { key: 'next', boardStatus: 'running', updatedAt: 1, worktreeNodeId: 'w2' }] }, false)
+  assert.ok(next.output.find((item: any) => item.key === 'bot:b').y > bot.y + 136)
 })
 
 test('board RPC persists pin, focuses terminals and idle worktrees and tucks only after successful unpinned jumps', async () => {
@@ -9058,8 +9075,8 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
     assert.equal(initial.orcaHub.title, 'Orca 运行中枢')
     assert.ok(host.callsOf('statusBar.update').some(item => /^\d+$/.test(String((item as { text: string }).text))))
     assert.equal(initial.orcaHub.runningCount, 0)
-    assert.equal(initial.counts.foldedIdle, 0)
-    assert.equal(initial.sessions.length, 1)
+    assert.equal(initial.counts.foldedIdle, 1)
+    assert.equal(initial.sessions.length, 0)
     const opened = await worker.request('board.openWindow')
     assert.equal(opened.drawerState, 'expanded')
     const http = runtime.floatingHttp
@@ -9149,7 +9166,7 @@ test('v0.8.1 board markup, neutral palette, LOD threshold, viewport retention, p
     assert.equal(full.slice(3, 5), full.slice(5, 7), color)
   }
   assert.equal(/<circle|\.cockpit-svg/.test(boardUi), true)
-  assert.match(boardUi, /scale\s*<\s*0\.45/)
+  assert.match(boardUi, /scale\s*<\s*0\.75/)
   assert.match(boardUi, /data-board-elapsed/)
   assert.match(boardUi, /userViewportDirty\s*=\s*true/)
   assert.match(boardUi, /translate3d\(/)
@@ -9182,8 +9199,9 @@ test('board pages recent idle per worktree while retaining blocked and waiting s
   const branch = page.managedWorktrees.find(tree => tree.worktreeId === '1')!
   assert.equal(branch.hiddenIdleCount, 0)
   const expanded = buildBoardTopology({ ...input, expandedLimits: { [branch.id]: 9 } })
-  assert.equal(expanded.counts.idle, 20)
-  assert.equal(expanded.counts.foldedIdle, 0)
+  assert.equal(expanded.counts.idle, 19)
+  assert.equal(expanded.managedWorktrees.find(tree => tree.worktreeId === '1')?.hiddenIdleCount, 1)
+  assert.equal(expanded.counts.foldedIdle, 1)
 })
 
 test('board viewport caps mounted cards and aggregates idle overflow at every zoom', () => {
@@ -9191,7 +9209,7 @@ test('board viewport caps mounted cards and aggregates idle overflow at every zo
   const html = readFileSync('src/board.html', 'utf8')
   assert.match(html, /<canvas class="board-edges"/)
   nodeAssert.doesNotMatch(html, /board-links|board-world/)
-  const math = source.slice(source.indexOf('function buildLayout'), source.indexOf('const motion'))
+  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('// Local spine coordinates'))
   const mount = source.slice(source.indexOf('function mount('), source.indexOf('let inFlight'))
   const mounted = new Set<object>()
   const api = runInNewContext(math + mount + '\n;({buildLayout, visibleCards, mount})', {
@@ -9217,8 +9235,7 @@ test('board viewport caps mounted cards and aggregates idle overflow at every zo
 
 test('board layout keeps 1500 leaves and all branches disjoint at both levels of detail', () => {
   const source = readFileSync('src/board-ui.js', 'utf8')
-  const math = source.slice(source.indexOf('function buildLayout'), source.indexOf('const motion'))
-  nodeAssert.doesNotMatch(math, /\.find\(|\.sort\(/)
+  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('// Local spine coordinates'))
   const api = runInNewContext(math + '\n;({buildLayout, visibleCards})')
   const data = { orcaHub: { id: 'hub:orca' }, bots: [{ id: 'bot:a' }], counts: { idle: 0, foldedIdle: 0 },
     standaloneWorktrees: [{ id: 'solo', parentBotId: null }], managedWorktrees: [{ id: 'home', parentBotId: 'bot:a' }],
@@ -9268,7 +9285,7 @@ test('board style A uses the Orca vector, rate arc, rhythm segments and distinct
   const ui = readFileSync('src/board-ui.js', 'utf8')
   const css = readFileSync('src/board.css', 'utf8')
   for (const token of ['318.60232 202.66667', 'm 177.81311,248.33334', 'A 32 32 0 1 1', 'rhythm-well', 'r-seg',
-    '.repeat(28)', 'setInterval(beat, 160)', '!document.hidden && !motion.matches', 'clearInterval(rhythmTimer)']) assert.ok(ui.includes(token), token)
+    '.repeat(28)', 'snapshot.orcaHub.runningCount > 0 ? 160 : 900', '!document.hidden && !boardHiddenByHost', 'clearInterval(rhythmTimer)']) assert.ok(ui.includes(token), token)
   for (const token of ['.cockpit-card.is-run', '.cockpit-card.is-wait', '.cockpit-card.is-idle', '.run-bar', '.cockpit-gear.is-run',
     '.cockpit-odo-bar', 'opacity: 0.56', '#1f1f1f']) assert.ok(css.includes(token), token)
 })

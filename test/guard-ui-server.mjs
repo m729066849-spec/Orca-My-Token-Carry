@@ -3,8 +3,6 @@
 import { buildBoardTopology } from '../src/board-topology.ts'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { homedir } from 'node:os'
 import { DEFAULT_COMPACT_RULES_BY_AGENT } from '../src/compact-rules.ts'
 import { defaultPrompts, defaultRoutingRules, normalizeInjections } from '../src/orchestration.mjs'
 
@@ -147,11 +145,9 @@ let settingsOpen = false
 let windowVisible = true
 const calls = []
 const clients = new Set()
-const guardBotsDir = process.env.ORCA_BOTS_DIR || join(homedir(), '.orca', 'bots')
-const knownBotFolders = new Set(['research-bot'])
 let revision = 1
 const boardStarted = Date.now()
-let boardWindow = { width: 650, height: 420, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, visible: true, drawerState: 'expanded', pinned: false, handleArmed: false, bounds: null }
+let boardWindow = { width: 650, visible: true, drawerState: 'expanded', pinned: false, handleArmed: false, bounds: null }
 let boardSize = 4
 let idleOnly = false
 let boardRevision = 0
@@ -326,7 +322,7 @@ let memoryItems = [
     title: '运行中 Worker · 静态检查守护',
     subtitle: 'antigravity · live',
     worktreeId: 'wt-active-work',
-    worktreePath: 'C:/dev/omtc',
+    worktreePath: 'F:/orca-dispatch-plugin',
     agent: 'antigravity',
     memoryBytes: 540 * MB,
     cpuPct: 4.1,
@@ -441,7 +437,7 @@ let memoryItems = [
     title: '核心编码会话 · v0.7.0 执行中',
     subtitle: 'codex · working',
     worktreeId: 'wt-active-work',
-    worktreePath: 'C:/dev/omtc',
+    worktreePath: 'F:/orca-dispatch-plugin',
     agent: 'codex',
     memoryBytes: 1.24 * GB,
     cpuPct: 12.6,
@@ -683,7 +679,7 @@ let mcpHubServers = [
     sources: [
       { client: 'claude', configPath: 'C:/Users/Administrator/.claude.json', scope: 'plugin', currentlyPatched: false }
     ],
-    commandPreview: 'node C:/dev/omtc/mcp/omtc-orchestration.mjs',
+    commandPreview: 'node F:/orca-dispatch-plugin/mcp/omtc-orchestration.mjs',
     sharedEndpointPreview: null,
     rawProcessCount: 1,
     rawMemoryBytes: 42 * MB,
@@ -922,17 +918,6 @@ function request(name, input) {
   if (name === 'board.tuckWindow') return changeBoard('tucked')
   if (name === 'board.closeWindow') return changeBoard('tucked')
   if (name === 'board.setPinned') return changeBoard(boardWindow.drawerState, Boolean(input?.pinned))
-  if (name === 'board.setDockMode') {
-    boardWindow = { ...boardWindow, dockMode: input?.mode === 'vertical' ? 'vertical' : 'horizontal' }
-    pushPresentation()
-    return boardWindow
-  }
-  if (name === 'board.setDirection') {
-    const mode = boardWindow.dockMode === 'vertical' ? 'vertical' : 'horizontal'
-    boardWindow = { ...boardWindow, directionByMode: { ...boardWindow.directionByMode, [mode]: input?.direction === 'tb' ? 'tb' : 'lr' } }
-    pushPresentation()
-    return boardWindow
-  }
   if (name === 'board.openNode') {
     const all = boardState('all', { idleLimit: boardSize })
     const row = all.sessions.find(item => item.key === input?.key)
@@ -1355,13 +1340,6 @@ const server = createServer(async (req, res) => {
     }
     if (path === '/fixture.js') { res.setHeader('content-type', 'text/javascript'); res.end(shim); return }
     if (path === '/favicon.ico') { res.writeHead(204).end(); return }
-    if (path === '/api/bot-avatar' && req.method === 'GET') {
-      const folder = parsedUrl.searchParams.get('bot') || ''
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(folder) || !knownBotFolders.has(folder)) { res.writeHead(404).end(); return }
-      try { const image = await readFile(join(guardBotsDir, folder, 'avatar.png')); res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(image) }
-      catch { res.writeHead(404).end() }
-      return
-    }
     const asset = path === '/' ? 'panel.html' : path === '/board' || path === '/board/' ? 'board.html' : path.slice(1)
     if (!['panel.html', 'panel-ui.js', 'panel.css', 'board.html', 'board-ui.js', 'board.css'].includes(asset)) { res.writeHead(404).end(); return }
     let body = await readFile(new URL('../src/' + asset, import.meta.url), 'utf8')

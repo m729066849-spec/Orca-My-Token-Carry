@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { access, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import { access, readFile, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, sep } from 'node:path'
@@ -112,9 +112,6 @@ export type FloatingWindowSnapshot = FloatingWindowPrefs & {
   visible: boolean
   iconic: boolean
   settingsOpen?: boolean
-  boardWidth?: number
-  boardHeight?: number
-  boardDockMode?: 'horizontal' | 'vertical'
 }
 export type FloatingControllerEvent =
   | { type: 'state'; snapshot: FloatingWindowSnapshot }
@@ -125,15 +122,13 @@ export type FloatingControllerEvent =
   | { type: 'placement'; snapshot: FloatingWindowSnapshot }
 
 export type FloatingWindowController = {
-  setBoardHotkey?(shortcut: string, pinned: boolean, dockMode: 'horizontal' | 'vertical', width: number, height: number): Promise<FloatingWindowSnapshot>
-  setBoardDockMode?(mode: 'horizontal' | 'vertical', width: number, height: number): Promise<FloatingWindowSnapshot>
+  setBoardHotkey?(shortcut: string, pinned: boolean, width: number): Promise<FloatingWindowSnapshot>
   toggle(): Promise<FloatingWindowSnapshot>
   show(): Promise<FloatingWindowSnapshot>
   hide(): Promise<FloatingWindowSnapshot>
   close(): Promise<FloatingWindowSnapshot>
   setTopmost(value: boolean): Promise<FloatingWindowSnapshot>
   afterJump?(pinned: boolean): Promise<FloatingWindowSnapshot>
-  prepareJump?(): Promise<FloatingWindowSnapshot>
   move(x: number, y: number): Promise<FloatingWindowSnapshot>
   getState(): Promise<FloatingWindowSnapshot>
   restore(prefs: FloatingWindowPrefs): Promise<FloatingWindowSnapshot>
@@ -235,11 +230,9 @@ export function resolvePanelAssetDir(
   const data = process.env.ORCA_USER_DATA_PATH || (process.env.APPDATA && join(process.env.APPDATA, 'orca'))
   let installError: unknown
   if (data && isAbsolute(data)) {
-    const pluginId = (() => { try { return JSON.parse(readFileSync(join(dirname(modulePanelPath), '..', 'orca-plugin.json'), 'utf8')).id } catch { return '' } })()
-    const root = (() => { try { for (const entry of readdirSync(join(data, 'plugins'), { withFileTypes: true })) { if (!entry.isDirectory()) continue; const candidate = join(data, 'plugins', entry.name); try { const hash = readFileSync(join(candidate, 'current'), 'utf8').trim(); if (!/^[a-f0-9]{64}$/.test(hash)) continue; const manifestPath = join(candidate, hash, 'orca-plugin.json'); const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {}; if (!pluginId || manifest.id === pluginId || entry.name.endsWith('.' + pluginId)) return candidate } catch {} } } catch {} return '' })()
+    const root = join(data, 'plugins', 'local.token-dispatch-console')
     let hash: string | undefined
     try {
-      if (!root) throw new Error('plugin_not_found')
       hash = readFileSync(join(root, 'current'), 'utf8').trim()
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') installError = error
@@ -336,8 +329,6 @@ const FROZEN_SSE_EVENTS = new Set([
 
 export function createFloatingHttpServer(options: {
   assetDir?: string
-  botAvatarDir?: string
-  getKnownBotFolders?: () => ReadonlySet<string>
   log?(message: string): void
   port?: number
   themeClass?: 'dark' | 'light'
@@ -523,32 +514,6 @@ export function createFloatingHttpServer(options: {
     }).find(Boolean)
     if (!session) return forbidden()
 
-    let requestUrl: URL
-    try { requestUrl = new URL(target, origin || 'http://127.0.0.1') }
-    catch { return forbidden() }
-    if (req.method === 'GET' && requestUrl.pathname === '/api/bot-avatar') {
-      const folders = options.getKnownBotFolders?.()
-      const values = requestUrl.searchParams.getAll('bot')
-      const folder = values.length === 1 ? values[0] : ''
-      if (!options.botAvatarDir || !folder || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(folder) ||
-          [...requestUrl.searchParams.keys()].some(key => key !== 'bot' && key !== 'rev') || !folders?.has(folder)) {
-        res.writeHead(404).end()
-        return
-      }
-      try {
-        const root = await realpath(options.botAvatarDir)
-        const file = await realpath(join(root, folder, 'avatar.png'))
-        if (!file.toLowerCase().startsWith((root + sep).toLowerCase()) || !(await stat(file)).isFile()) {
-          res.writeHead(404).end()
-          return
-        }
-        const image = await readFile(file)
-        res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': image.length, 'Cache-Control': 'no-store' }).end(image)
-      } catch { res.writeHead(404).end() }
-      return
-    }
-    if (req.method === 'GET' && requestUrl.pathname === '/favicon.ico') { res.writeHead(204).end(); return }
-
     if (req.method === 'POST' && target === '/api/rpc') return handleRpc(req, res)
     if (req.method !== 'GET') return forbidden()
     switch (target) {
@@ -720,7 +685,6 @@ public static class OmtcWindow {
   [DllImport("user32.dll", CharSet=CharSet.Auto)] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
-  [DllImport("user32.dll", EntryPoint="SetWindowLongPtrW", SetLastError=true)] internal static extern IntPtr SetWindowLongPtr(IntPtr h, int index, IntPtr value);
   [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT rect, int size);
   [DllImport("user32.dll", SetLastError=true)] internal static extern int SetWindowLong(IntPtr h, int index, int value);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
@@ -740,7 +704,6 @@ public static class OmtcWindow {
   [DllImport("user32.dll")] internal static extern IntPtr GetParent(IntPtr child);
   [DllImport("user32.dll")] internal static extern IntPtr SetFocus(IntPtr window);
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
-  [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
   [DllImport("user32.dll")] internal static extern bool ScreenToClient(IntPtr window, ref POINT point);
   [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int kind, out uint x, out uint y);
 
@@ -778,7 +741,6 @@ public static class OmtcWindow {
     if (now < nextOrcaCheck && (valid || orcaHwnd == IntPtr.Zero)) return orcaHwnd;
     nextOrcaCheck = now + 1000;
     if (valid && IsWindowVisible(orcaHwnd)) return orcaHwnd;
-    if (valid && IsIconic(orcaHwnd)) return orcaHwnd;
     var checkedOwners = new Dictionary<uint, bool>();
     IntPtr result = IntPtr.Zero;
     long largest = 0;
@@ -808,32 +770,14 @@ public static class OmtcWindow {
     int width = orcaBounds.Right - orcaBounds.Left;
     return Math.Max(Scale(340, dpi), Math.Min(width - Scale(160, dpi), (int)Math.Round(width * 0.88)));
   }
-  public static RECT BoardBounds(int widthDip, int heightDip, bool vertical) {
+  public static RECT BoardBounds(int widthDip) {
     IntPtr host = FindOrcaMainWindow();
     if (host == IntPtr.Zero || IsIconic(host) || !IsWindowVisible(host)) return new RECT();
     var bounds = ExtendedFrameBounds(host);
     uint dpi = Math.Max(96u, GetDpiForWindow(host));
-    int usableTop = bounds.Top + Scale(36, dpi), usableBottom = bounds.Bottom - Scale(24, dpi);
-    int usableHeight = Math.Max(Scale(240, dpi), usableBottom - usableTop);
-    if (vertical) {
-      int height = Math.Max(Scale(240, dpi), Math.Min(usableHeight, Scale(heightDip > 0 ? heightDip : ToDip((int)Math.Round(usableHeight * .5), dpi), dpi)));
-      return new RECT { Left = bounds.Left, Top = usableBottom - height, Right = bounds.Right, Bottom = usableBottom };
-    }
-    int width = Math.Max(Scale(340, dpi), Math.Min(BoardMaxWidth(bounds, dpi), Scale(Math.Max(340, widthDip), dpi)));
-    return new RECT { Left = bounds.Right - width, Top = usableTop, Right = bounds.Right, Bottom = usableBottom };
+    bounds.Left = bounds.Right - Math.Min(BoardMaxWidth(bounds, dpi), Scale(Math.Max(340, widthDip), dpi));
+    return bounds;
   }
-  public static bool IsOrcaForeground() {
-    IntPtr orca = FindOrcaMainWindow();
-    if (orca == IntPtr.Zero) return false;
-    uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid);
-    return pid != 0 && pid == orcaPid;
-  }
-  public static bool IsOutsideWindow(IntPtr window) {
-    POINT point; RECT rect;
-    return GetCursorPos(out point) && GetWindowRect(window, out rect) &&
-      (point.X < rect.Left || point.X >= rect.Right || point.Y < rect.Top || point.Y >= rect.Bottom);
-  }
-  public static bool IsMouseButtonDown() { return GetAsyncKeyState(0x01) < 0 || GetAsyncKeyState(0x02) < 0; }
 
   public static IntPtr OrcaWindow() {
     IntPtr result = FindOrcaMainWindow();
@@ -1117,7 +1061,6 @@ public sealed class OmtcHostWindow : IDisposable {
   const uint WM_EXITSIZEMOVE = 0x232, WM_SIZING = 0x214, WM_SIZE = 5, WM_TIMER = 0x113;
   const uint WM_SETFOCUS = 0x0007, WM_ACTIVATE = 0x0006, WM_MOUSEACTIVATE = 0x0021, WM_PARENTNOTIFY = 0x0210;
   const uint WM_LBUTTONDOWN = 0x0201;
-  const uint WM_NCACTIVATE = 0x0086;
   const int MA_ACTIVATE = 1;
   const int HTCLIENT = 1, HTCAPTION = 2, HTLEFT = 10, HTTOP = 12, HTBOTTOM = 15;
   const uint InvokeMessage = 0x8001;
@@ -1209,20 +1152,17 @@ public sealed class OmtcHostWindow : IDisposable {
   uint dpi = 96, insetsDpi = 96;
   int hover = -1, pressed = -1, resizeHit, resizeStartY, layoutWidth, layoutHeight, layoutTitleHeight;
   int fallbackRgnWidth, fallbackRgnHeight;
-  bool boardVertical;
   uint fallbackRgnDpi;
   volatile bool sizing;
   public bool IsSizing { get { return sizing; } }
   public int BoardWidth { get; private set; }
-  public int BoardHeight { get; private set; }
-  public bool BoardVertical { get { return boardVertical; } }
   bool topmost, measuredInsets, settingsOpen, useFallbackCornerRgn;
 
   public IntPtr Handle { get { return handle; } }
   public bool HasEdge { get { return OmtcWindow.IsWindow(edge); } }
   public bool HasEvents { get { return !events.IsEmpty; } }
   const uint WM_CLOSE = 0x0010;
-  void CloseFromChrome() { if (boardMode) events.Enqueue("manual-tuck"); else { Hide(); events.Enqueue("close"); } }
+  void CloseFromChrome() { Hide(); events.Enqueue(boardMode ? "tuck" : "close"); }
   public void SlideOpen(OmtcWindow.RECT target) {
     int width = target.Right - target.Left;
     var initial = target;
@@ -1246,8 +1186,6 @@ public sealed class OmtcHostWindow : IDisposable {
   public OmtcHostWindow(OmtcWindow.RECT bounds, string versionLabel, bool isBoard = false) {
     version = versionLabel;
     boardMode = isBoard;
-    BoardWidth = 650;
-    BoardHeight = 420;
     className = (isBoard ? "OmtcBoardWindow-" : "OmtcHostWindow-") + Guid.NewGuid().ToString("N");
     procedure = ProcessMessage;
     gripProcedure = ProcessGripMessage;
@@ -1321,7 +1259,6 @@ public sealed class OmtcHostWindow : IDisposable {
     OmtcWindow.SetWindowPos(window, IntPtr.Zero, 0, 0, 0, 0, 0x37);
     OnHost(() => {
       edge = window;
-      if (boardMode) BindOwner();
       if (boardMode) OmtcWindow.ShowWindow(clip, SW_SHOW);
       insets = found ? initial : new OmtcWindow.RECT { Left = OmtcWindow.Scale(7, initialDpi), Top = OmtcWindow.Scale(30, initialDpi),
         Right = OmtcWindow.Scale(7, initialDpi), Bottom = OmtcWindow.Scale(7, initialDpi) };
@@ -1342,22 +1279,6 @@ public sealed class OmtcHostWindow : IDisposable {
 
   public void Place(OmtcWindow.RECT bounds) {
     OnHost(() => PlaceOnHost(handle, bounds));
-  }
-  public void SetBoardLayout(int width, int height, bool vertical) {
-    if (!boardMode) return;
-    OnHost(() => {
-      BoardWidth = Math.Max(340, width);
-      BoardHeight = vertical && height <= 0 ? 0 : Math.Max(240, height);
-      boardVertical = vertical;
-      BindOwner();
-      OmtcWindow.RECT target = OmtcWindow.BoardBounds(BoardWidth, BoardHeight, boardVertical);
-      if (target.Right > target.Left && target.Bottom > target.Top) PlaceOnHost(handle, target);
-    });
-  }
-  public void BindOwner() {
-    if (!boardMode) return;
-    IntPtr owner = OmtcWindow.FindOrcaMainWindow();
-    if (owner != IntPtr.Zero && owner != handle) OmtcWindow.SetWindowLongPtr(handle, -8 /* GWLP_HWNDPARENT */, owner);
   }
   static void PlaceOnHost(IntPtr window, OmtcWindow.RECT bounds) {
     if (!OmtcWindow.SetWindowPos(window, IntPtr.Zero, bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, 0x14))
@@ -1407,8 +1328,6 @@ public sealed class OmtcHostWindow : IDisposable {
     try {
       int preference = 2; // DWMWCP_ROUND
       int hr = DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, ref preference, Marshal.SizeOf(typeof(int)));
-      int borderColor = 0x002A2A2A;
-      DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, ref borderColor, Marshal.SizeOf(typeof(int)));
       if (hr == 0) return;
     } catch { }
     useFallbackCornerRgn = true;
@@ -1528,11 +1447,7 @@ public sealed class OmtcHostWindow : IDisposable {
         return IntPtr.Zero;
       case WM_ACTIVATE:
         if (boardMode && !topmost && !sizing && HasEdge && (wparam.ToInt64() & 0xffff) == 0 && OmtcWindow.IsWindowVisible(handle)) {
-          if (OmtcWindow.IsOutsideWindow(handle) && OmtcWindow.IsMouseButtonDown()) {
-            KillTimer(hwnd, BlurTimer);
-            events.Enqueue("auto-tuck");
-            return IntPtr.Zero;
-          }
+          // A status-bar click deactivates the drawer before Orca dispatches the toggle.
           SetTimer(hwnd, BlurTimer, 200, IntPtr.Zero);
           return IntPtr.Zero;
         }
@@ -1552,11 +1467,10 @@ public sealed class OmtcHostWindow : IDisposable {
         }
         break;
       case WM_NCCALCSIZE: return IntPtr.Zero;
-      case WM_NCACTIVATE: return Result(1);
       case WM_NCHITTEST:
         var point = MousePoint(lparam);
         OmtcWindow.ScreenToClient(hwnd, ref point);
-        if (boardMode) return Result(boardVertical ? (point.Y < Px(6) ? HTTOP : HTCLIENT) : (point.X < Px(6) ? HTLEFT : HTCLIENT));
+        if (boardMode) return Result(point.X < Px(8) ? HTLEFT : HTCLIENT);
         OmtcWindow.RECT rect;
         OmtcWindow.GetClientRect(hwnd, out rect);
         if (point.Y >= rect.Bottom - Px(7)) return Result(HTBOTTOM);
@@ -1566,17 +1480,17 @@ public sealed class OmtcHostWindow : IDisposable {
         }
         return Result(HTCLIENT);
       case 0x00A1:
-        if (boardMode && (wparam.ToInt32() == HTLEFT || wparam.ToInt32() == HTTOP)) {
+        if (boardMode && wparam.ToInt32() == HTLEFT) {
           sizing = true;
-          try { SendMessage(hwnd, 0x0112, Result(0xF000 | wparam.ToInt32()), lparam); }
+          try { SendMessage(hwnd, 0x0112, Result(0xF001), lparam); }
           finally { sizing = false; }
           return IntPtr.Zero;
         }
         if (!boardMode && (wparam.ToInt64() == HTTOP || wparam.ToInt64() == HTBOTTOM)) { BeginResize(wparam.ToInt32()); return IntPtr.Zero; }
         break;
       case 0x0020:
-        if (boardMode && (lparam.ToInt64() & 0xffff) == (boardVertical ? HTTOP : HTLEFT)) {
-          SetCursor(LoadCursor(IntPtr.Zero, Result(boardVertical ? 32645 : 32644)));
+        if (boardMode && (lparam.ToInt64() & 0xffff) == HTLEFT) {
+          SetCursor(LoadCursor(IntPtr.Zero, Result(32644)));
           return Result(1);
         }
         if (!boardMode && (resizeHit != 0 || (lparam.ToInt64() & 0xffff) == HTTOP || (lparam.ToInt64() & 0xffff) == HTBOTTOM)) {
@@ -1590,17 +1504,9 @@ public sealed class OmtcHostWindow : IDisposable {
         if (boardMode) {
           var anchor = OmtcWindow.FindOrcaMainWindow();
           var orcaBounds = anchor == IntPtr.Zero ? work : OmtcWindow.ExtendedFrameBounds(anchor);
-          if (boardVertical) {
-            int usableTop = orcaBounds.Top + Px(36), usableBottom = orcaBounds.Bottom - Px(24);
-            limits.MinTrackSize.X = limits.MaxTrackSize.X = Math.Max(1, orcaBounds.Right - orcaBounds.Left);
-            limits.MinTrackSize.Y = Px(240);
-            limits.MaxTrackSize.Y = Math.Max(Px(240), usableBottom - usableTop);
-          } else {
-            OmtcWindow.RECT docked = OmtcWindow.BoardBounds(BoardWidth, BoardHeight, false);
-            limits.MinTrackSize.X = Px(340);
-            limits.MaxTrackSize.X = OmtcWindow.BoardMaxWidth(orcaBounds, dpi);
-            limits.MinTrackSize.Y = limits.MaxTrackSize.Y = Math.Max(1, docked.Bottom - docked.Top);
-          }
+          limits.MinTrackSize.X = Px(340);
+          limits.MaxTrackSize.X = OmtcWindow.BoardMaxWidth(orcaBounds, dpi);
+          limits.MinTrackSize.Y = limits.MaxTrackSize.Y = Math.Max(1, orcaBounds.Bottom - orcaBounds.Top);
         } else {
           limits.MinTrackSize.X = limits.MaxTrackSize.X = Px(480);
           limits.MaxTrackSize.Y = work.Bottom - work.Top;
@@ -1627,18 +1533,9 @@ public sealed class OmtcHostWindow : IDisposable {
         sizing = true;
         if (boardMode) {
           var proposed = (OmtcWindow.RECT)Marshal.PtrToStructure(lparam, typeof(OmtcWindow.RECT));
-          IntPtr anchor = OmtcWindow.FindOrcaMainWindow();
-          var locked = OmtcWindow.BoardBounds(BoardWidth, BoardHeight, boardVertical);
-          if (anchor != IntPtr.Zero && boardVertical) {
-            var orcaBounds = OmtcWindow.ExtendedFrameBounds(anchor);
-            int usableTop = orcaBounds.Top + Px(36), usableBottom = orcaBounds.Bottom - Px(24);
-            int top = Math.Max(usableBottom - Math.Max(Px(240), usableBottom - usableTop), Math.Min(usableBottom - Px(240), proposed.Top));
-            locked.Left = orcaBounds.Left; locked.Right = orcaBounds.Right; locked.Top = top; locked.Bottom = usableBottom;
-          } else if (anchor != IntPtr.Zero) {
-            var orcaBounds = OmtcWindow.ExtendedFrameBounds(anchor);
-            int width = Math.Max(Px(340), Math.Min(orcaBounds.Right - proposed.Left, OmtcWindow.BoardMaxWidth(orcaBounds, dpi)));
-            locked.Left = orcaBounds.Right - width; locked.Right = orcaBounds.Right;
-          }
+          var locked = OmtcWindow.ExtendedFrameBounds(OmtcWindow.FindOrcaMainWindow());
+          int width = Math.Max(Px(340), Math.Min(locked.Right - proposed.Left, OmtcWindow.BoardMaxWidth(locked, dpi)));
+          locked.Left = locked.Right - width;
           Marshal.StructureToPtr(locked, lparam, false);
           return Result(1);
         }
@@ -1648,7 +1545,6 @@ public sealed class OmtcHostWindow : IDisposable {
           OmtcWindow.RECT final;
           if (sizing && OmtcWindow.GetWindowRect(hwnd, out final)) {
             BoardWidth = Math.Max(340, OmtcWindow.ToDip(final.Right - final.Left, dpi));
-            BoardHeight = Math.Max(240, OmtcWindow.ToDip(final.Bottom - final.Top, dpi));
             events.Enqueue("resized");
           }
           sizing = false;
@@ -1661,8 +1557,8 @@ public sealed class OmtcHostWindow : IDisposable {
       case WM_TIMER:
         if (boardMode && wparam.ToInt64() == 2) {
           KillTimer(hwnd, BlurTimer);
-          if (!sizing && !topmost && OmtcWindow.IsWindowVisible(hwnd) && OmtcWindow.GetForegroundWindow() != hwnd && !OmtcWindow.IsOrcaForeground()) {
-            events.Enqueue("auto-tuck");
+          if (!sizing && !topmost && OmtcWindow.IsWindowVisible(hwnd) && OmtcWindow.GetForegroundWindow() != hwnd) {
+            Hide(); events.Enqueue("tuck");
           }
         } else if (OmtcWindow.IsWindowVisible(hwnd)) Layout(hwnd);
         return IntPtr.Zero;
@@ -1817,7 +1713,6 @@ public sealed class OmtcHostWindow : IDisposable {
 
 public sealed class OmtcInput {
   readonly System.Collections.Concurrent.BlockingCollection<string> lines = new System.Collections.Concurrent.BlockingCollection<string>();
-  bool leftDown, rightDown;
   public OmtcInput() {
     var thread = new System.Threading.Thread(() => {
       try { string line; while ((line = Console.ReadLine()) != null) lines.Add(line); }
@@ -1830,22 +1725,14 @@ public sealed class OmtcInput {
   public void ToggleBoard() {
     try { lines.Add("hotkey"); } catch (InvalidOperationException) { }
   }
-  public string ReadBoard(OmtcHostWindow host, int width, int height, bool vertical, bool pinned, bool restore, DateTime jumpGraceUntil) {
+  public string ReadBoard(OmtcHostWindow host, int width, bool restore) {
     string line;
     while (!Ended) {
       if (host == null) return lines.TryTake(out line, -1) ? line : null;
       if (host.HasEvents) return null;
       bool visible = OmtcWindow.IsWindowVisible(host.Handle);
-      bool left = OmtcWindow.GetAsyncKeyState(0x01) < 0, right = OmtcWindow.GetAsyncKeyState(0x02) < 0;
-      bool outsidePress = (left && !leftDown || right && !rightDown) && OmtcWindow.IsOutsideWindow(host.Handle);
-      leftDown = left; rightDown = right;
-      if (visible && !pinned) {
-        IntPtr orca = OmtcWindow.FindOrcaMainWindow();
-        if (outsidePress || orca != IntPtr.Zero && OmtcWindow.IsIconic(orca) ||
-            OmtcWindow.GetForegroundWindow() != host.Handle && !OmtcWindow.IsOrcaForeground() && DateTime.UtcNow >= jumpGraceUntil) return "auto-tuck";
-      }
       if ((visible || restore) && !host.IsSizing) {
-        var target = OmtcWindow.BoardBounds(width, height, vertical);
+        var target = OmtcWindow.BoardBounds(width);
         OmtcWindow.RECT actual;
         if (target.Right > target.Left) {
           if (!visible || !OmtcWindow.GetWindowRect(host.Handle, out actual) || !actual.Equals(target)) return null;
@@ -1890,10 +1777,6 @@ $script:title = ''
 $script:version = ''
 $script:boardMode = $false
 $script:boardWidth = 650
-$script:boardHeight = 0
-$script:boardDockMode = 'horizontal'
-$script:jumpGraceUntil = [DateTime]::MinValue
-$script:holdingAfterJump = $false
 $script:restoreBoard = $false
 $script:boardUrl = $null
 $script:anchorWindow = [OmtcWindow]::OrcaWindow()
@@ -1939,11 +1822,6 @@ function Get-Snapshot {
   }
   if ($script:prefs.positionedByUser) { $snapshot.positionedByUser = $true }
   if ($script:prefs.resizedByUser) { $snapshot.resizedByUser = $true }
-  if ($script:boardMode) {
-    $snapshot.boardWidth = $script:boardWidth
-    $snapshot.boardHeight = $script:boardHeight
-    $snapshot.boardDockMode = $script:boardDockMode
-  }
   return $snapshot
 }
 
@@ -1963,7 +1841,7 @@ function Save-Bounds {
 
 function Get-Bounds {
   if ($script:boardMode) {
-    return [OmtcWindow]::BoardBounds($script:boardWidth, $script:boardHeight, $script:boardDockMode -eq 'vertical')
+    return [OmtcWindow]::BoardBounds($script:boardWidth)
   }
   $saved = $script:prefs.compactBounds
   $positioned = [bool]($saved -and $script:prefs.positionedByUser)
@@ -2019,7 +1897,6 @@ function Launch-Window([string]$url) {
   )
   try {
     $script:hostWindow = [OmtcHostWindow]::new($bounds, $script:version, $script:boardMode)
-    if ($script:boardMode) { $script:hostWindow.SetBoardLayout($script:boardWidth, $script:boardHeight, $script:boardDockMode -eq 'vertical') }
     if ($script:boardMode) { $script:hostWindow.SlideOpen($bounds) }
     $script:edgeJob = [OmtcWindow]::CreateEdgeJob()
     [OmtcWindow]::StartEdge($script:edgeJob, $script:edgePath, ($arguments -join ' '))
@@ -2060,7 +1937,6 @@ function Sync-BoardPlacement {
   $visible = [OmtcWindow]::IsWindowVisible($script:hostWindow.Handle)
   if (-not $visible -and -not $script:restoreBoard) { return }
   $next = Get-Bounds
-  $script:hostWindow.BindOwner()
   if ($next.Right -le $next.Left -or $next.Bottom -le $next.Top) {
     if (-not $visible) { return }
     $script:restoreBoard = [bool]$script:prefs.topmost
@@ -2083,14 +1959,8 @@ function Animate-BoardTuck {
     while ($true) {
       $progress = [Math]::Min(1.0, ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $started) / 180.0)
       $easeOutCubic = 1.0 - [Math]::Pow(1.0 - $progress, 3.0)
-      if ($script:boardDockMode -eq 'vertical') {
-        $height = $bounds.Bottom - $bounds.Top
-        $currentHeight = [Math]::Max(1, [int][Math]::Round($height * (1.0 - $easeOutCubic)))
-        $script:hostWindow.Place((New-Object OmtcWindow+RECT -Property @{ Left = $bounds.Left; Top = $bounds.Bottom - $currentHeight; Right = $bounds.Right; Bottom = $bounds.Bottom }))
-      } else {
-        $currentWidth = [Math]::Max(1, [int][Math]::Round($width * (1.0 - $easeOutCubic)))
-        $script:hostWindow.Place((New-Object OmtcWindow+RECT -Property @{ Left = $bounds.Right - $currentWidth; Top = $bounds.Top; Right = $bounds.Right; Bottom = $bounds.Bottom }))
-      }
+      $currentWidth = [Math]::Max(1, [int][Math]::Round($width * (1.0 - $easeOutCubic)))
+      $script:hostWindow.Place((New-Object OmtcWindow+RECT -Property @{ Left = $bounds.Right - $currentWidth; Top = $bounds.Top; Right = $bounds.Right; Bottom = $bounds.Bottom }))
       if ($progress -ge 1.0) { break }
       Start-Sleep -Milliseconds 12
     }
@@ -2098,7 +1968,6 @@ function Animate-BoardTuck {
   $script:hostWindow.Hide()
   if ($width -gt 0 -and $bounds.Bottom -gt $bounds.Top) { $script:hostWindow.Place($bounds) }
   $script:restoreBoard = $false
-  $script:holdingAfterJump = $false
 }
 
 function Read-NativeEvents {
@@ -2113,14 +1982,9 @@ function Read-NativeEvents {
       'tuck' {
         $script:restoreBoard = $false
       }
-      'auto-tuck' {
-        if (-not $script:prefs.topmost) { Animate-BoardTuck }
-      }
-      'manual-tuck' { Animate-BoardTuck }
       'resized' {
         $script:boardWidth = $script:hostWindow.BoardWidth
-        $script:boardHeight = $script:hostWindow.BoardHeight
-        [Console]::WriteLine((@{ event = 'resized'; width = $script:boardWidth; height = $script:boardHeight; dockMode = $script:boardDockMode } | ConvertTo-Json -Compress))
+        [Console]::WriteLine((@{ event = 'resized'; width = $script:boardWidth } | ConvertTo-Json -Compress))
       }
       'move' { $script:prefs | Add-Member -NotePropertyName positionedByUser -NotePropertyValue $true -Force }
       'resize' {
@@ -2170,8 +2034,7 @@ try {
   while (-not $commandInput.Ended) {
     if (Read-NativeEvents) { return }
     if ($script:boardMode) {
-      if ($script:holdingAfterJump -and [DateTime]::UtcNow -ge $script:jumpGraceUntil) { $script:holdingAfterJump = $false }
-      $line = $commandInput.ReadBoard($script:hostWindow, $script:boardWidth, $script:boardHeight, $script:boardDockMode -eq 'vertical', [bool]$script:prefs.topmost, $script:restoreBoard, $script:jumpGraceUntil)
+      $line = $commandInput.ReadBoard($script:hostWindow, $script:boardWidth, $script:restoreBoard)
       if ($null -eq $line) {
         if (-not $commandInput.Ended -and $script:hostWindow -and -not $script:hostWindow.HasEvents) { Sync-BoardPlacement }
         continue
@@ -2184,8 +2047,6 @@ try {
         } catch { [Console]::Error.WriteLine($_.Exception.Message) }
         continue
       }
-      if ($line -eq 'auto-tuck') { Animate-BoardTuck; [Console]::WriteLine((@{ event = 'state'; state = (Get-Snapshot) } | ConvertTo-Json -Depth 6 -Compress)); continue }
-      if ($line -eq 'manual-tuck') { Animate-BoardTuck; [Console]::WriteLine((@{ event = 'state'; state = (Get-Snapshot) } | ConvertTo-Json -Depth 6 -Compress)); continue }
     } else { $line = $commandInput.Read() }
     if ($null -eq $line) { continue }
     $request = $null
@@ -2206,9 +2067,6 @@ try {
           $script:boardUrl = $parameters.url
           $script:prefs.topmost = [bool]$parameters.pinned
           $script:boardWidth = [Math]::Max(340, [int]$parameters.width)
-          $script:boardHeight = if ([int]$parameters.height -gt 0) { [Math]::Max(240, [int]$parameters.height) } else { 0 }
-          $script:boardDockMode = if ($parameters.dockMode -eq 'vertical') { 'vertical' } else { 'horizontal' }
-          if ($script:hostWindow) { $script:hostWindow.SetBoardLayout($script:boardWidth, $script:boardHeight, $script:boardDockMode -eq 'vertical') }
           if ($script:hotkey) { $script:hotkey.Dispose(); $script:hotkey = $null }
           if ($parameters.shortcut) {
             $script:hotkey = [OmtcHotKey]::new($parameters.shortcut, $parameters.key, $commandInput)
@@ -2222,25 +2080,13 @@ try {
         }
         'show' { Show-Floating $parameters.url }
         'hide' {
-          if ($script:hostWindow) { if ($script:boardMode) { Animate-BoardTuck } else { $script:hostWindow.Hide() } }
+          if ($script:hostWindow) { $script:hostWindow.Hide() }
           $script:restoreBoard = $false
-        }
-        'prepare-jump' {
-          $script:jumpGraceUntil = [DateTime]::UtcNow.AddMilliseconds(1500)
-          $script:holdingAfterJump = $true
         }
         'after-jump' {
           $script:anchorWindow = [OmtcWindow]::FindOrcaMainWindow()
-          $script:jumpGraceUntil = [DateTime]::UtcNow.AddMilliseconds(1500)
-          $script:holdingAfterJump = $true
           if ($script:anchorWindow -ne [IntPtr]::Zero) { [OmtcWindow]::Activate($script:anchorWindow) }
-        }
-        'set-dock-mode' {
-          $script:boardDockMode = if ($parameters.mode -eq 'vertical') { 'vertical' } else { 'horizontal' }
-          $script:boardWidth = [Math]::Max(340, [int]$parameters.width)
-          $script:boardHeight = if ([int]$parameters.height -gt 0) { [Math]::Max(240, [int]$parameters.height) } else { 0 }
-          if ($script:hostWindow) { $script:hostWindow.SetBoardLayout($script:boardWidth, $script:boardHeight, $script:boardDockMode -eq 'vertical') }
-          Save-Bounds
+          if ($script:hostWindow -and -not [bool]$parameters.pinned) { Animate-BoardTuck }
         }
         'state' { if ($script:hostWindow -and -not $script:hostWindow.HasEdge) { Destroy-Floating } }
         'setTopmost' {
@@ -2337,8 +2183,6 @@ function boardVirtualKey(shortcut: string): number {
 
 type ControllerReply = {
   width?: number
-  height?: number
-  dockMode?: 'horizontal' | 'vertical'
   id: number
   state?: FloatingWindowSnapshot
   error?: string
@@ -2434,7 +2278,7 @@ export function createFloatingWindowController(options: {
   title: string
   profileDir?: string
   boardMode?: boolean
-  onBoardResize?(width: number, height: number, dockMode: 'horizontal' | 'vertical'): void
+  onBoardResize?(width: number): void
   log?(message: string): void
 }): FloatingWindowController {
   const profileDir = options.profileDir ?? PROFILE_DIR
@@ -2454,7 +2298,6 @@ export function createFloatingWindowController(options: {
   }
 
   function update(next: FloatingWindowSnapshot): FloatingWindowSnapshot {
-    const nextDockMode = next.boardDockMode ?? state.boardDockMode
     const ordered: FloatingWindowSnapshot = {
       ...floatingPrefs(next),
       ...(options.boardMode ? { compactBounds: next.compactBounds } : {}),
@@ -2462,12 +2305,7 @@ export function createFloatingWindowController(options: {
       hwnd: next.hwnd,
       visible: next.visible,
       iconic: next.iconic,
-      settingsOpen: next.settingsOpen === true,
-      ...(options.boardMode ? {
-        boardWidth: next.boardWidth ?? state.boardWidth,
-        boardHeight: nextDockMode === 'vertical' ? next.boardHeight ?? state.boardHeight : state.boardHeight,
-        boardDockMode: nextDockMode
-      } : {})
+      settingsOpen: next.settingsOpen === true
     }
     const changed = JSON.stringify(state) !== JSON.stringify(ordered)
     state = ordered
@@ -2485,10 +2323,7 @@ export function createFloatingWindowController(options: {
     if (disposed) throw rpcError('cancelled')
     const current = connectController(controllerPath, profileDir, controllerBase + '.dll', reply => {
       if (connection !== current || disposed) return
-      if (reply.event === 'resized' && typeof reply.width === 'number' && Number.isInteger(reply.width) && reply.width >= 340 &&
-          typeof reply.height === 'number' && Number.isInteger(reply.height) && reply.height >= 240) {
-        options.onBoardResize?.(reply.width, reply.height, reply.dockMode === 'vertical' ? 'vertical' : 'horizontal')
-      }
+      if (reply.event === 'resized' && typeof reply.width === 'number' && Number.isInteger(reply.width) && reply.width >= 340) options.onBoardResize?.(reply.width)
       if (reply.event === 'command' && (reply.cmd === 'refresh' || reply.cmd === 'fit')) emit({ type: 'command', cmd: reply.cmd })
       if (!reply.state) return
       const snapshot = update(reply.state)
@@ -2556,8 +2391,7 @@ export function createFloatingWindowController(options: {
   }
 
   return {
-    setBoardHotkey: (shortcut, pinned, dockMode, width, height) => action('set-hotkey', { url: options.getLaunchUrl(), shortcut, key: boardVirtualKey(shortcut), pinned, dockMode, width, height }),
-    setBoardDockMode: (mode, width, height) => action('set-dock-mode', { mode, width, height }),
+    setBoardHotkey: (shortcut, pinned, width) => action('set-hotkey', { url: options.getLaunchUrl(), shortcut, key: boardVirtualKey(shortcut), pinned, width }),
     toggle: () => action('toggle', { url: options.getLaunchUrl() }),
     show: () => action('show', { url: options.getLaunchUrl() }),
     hide: () => action('hide'),
@@ -2574,7 +2408,6 @@ export function createFloatingWindowController(options: {
     }),
     setTopmost: value => action('setTopmost', { value }),
     afterJump: pinned => action('after-jump', { pinned }),
-    prepareJump: () => action('prepare-jump'),
     move: (x, y) => action('move', { x, y }),
     getState: () => run(async () => connection ? update(await connection.request('state')) : state),
     restore: prefs => run(async () => connection
@@ -2618,15 +2451,13 @@ export function createFloatingWindowController(options: {
 }
 
 export type BoardWindowController = {
-  setHotkey?(shortcut: string, pinned: boolean, dockMode: 'horizontal' | 'vertical', width: number, height: number): Promise<BoardWindowState>
-  setDockMode?(mode: 'horizontal' | 'vertical'): Promise<BoardWindowState>
+  setHotkey?(shortcut: string, pinned: boolean, width: number): Promise<BoardWindowState>
   open(): Promise<BoardWindowState>
   tuck(): Promise<BoardWindowState>
   close(): Promise<BoardWindowState>
   setPinned(value: boolean): Promise<BoardWindowState>
   getState(): Promise<BoardWindowState>
   afterJump(): Promise<BoardWindowState>
-  prepareJump?(): Promise<BoardWindowState>
   onEvent(listener: (state: BoardWindowState) => void): () => void
   dispose(): Promise<void>
 }
@@ -2645,10 +2476,10 @@ export function createBoardWindowController(options: {
     title: options.title,
     profileDir: options.profileDir ?? BOARD_PROFILE_DIR,
     boardMode: true,
-    onBoardResize: (width, height, dockMode) => { apply({ width, dockMode, ...(dockMode === 'vertical' ? { height } : {}) }) },
+    onBoardResize: width => { apply({ width }) },
     log: options.log
   })
-  let state: BoardWindowState = { width: 650, height: 0, dockMode: 'horizontal', visible: false, drawerState: 'closed', pinned: false, handleArmed: false, bounds: null }
+  let state: BoardWindowState = { width: 650, visible: false, drawerState: 'closed', pinned: false, handleArmed: false, bounds: null }
   let disposed: Promise<void> | undefined
   const listeners = new Set<(next: BoardWindowState) => void>()
   const emit = () => { for (const listener of listeners) { try { listener(state) } catch {} } }
@@ -2667,19 +2498,19 @@ export function createBoardWindowController(options: {
     if (!armed || disposed || retry) return
     retry = setTimeout(() => {
       retry = undefined
-      void setHotkey(shortcut, state.pinned, state.dockMode ?? 'horizontal', state.width ?? 650, state.height ?? 0).catch(() => {})
+      void setHotkey(shortcut, state.pinned, state.width ?? 650).catch(() => {})
     }, Math.min(30_000, 1000 * 2 ** Math.min(5, failures++)))
     retry.unref()
   }
-  async function setHotkey(value: string, pinned: boolean, dockMode: 'horizontal' | 'vertical', width: number, height: number) {
+  async function setHotkey(value: string, pinned: boolean, width: number) {
     if (disposed) throw rpcError('cancelled')
     disarm()
     shortcut = value
     armed = Boolean(value)
-    state = { ...state, pinned, dockMode, width, height }
+    state = { ...state, pinned, width }
     if (!value && !configured && !state.visible && !state.bounds) return state
     try {
-      const snapshot = await floating.setBoardHotkey!(shortcut, pinned, dockMode, width, height)
+      const snapshot = await floating.setBoardHotkey!(shortcut, pinned, width)
       failures = 0
       configured = true
       bound = Boolean(shortcut)
@@ -2694,7 +2525,6 @@ export function createBoardWindowController(options: {
     const handleArmed = bound && snapshot.connected
     const visible = snapshot.connected && snapshot.visible && !snapshot.iconic
     return apply({ visible, bounds: snapshot.hwnd ? bounds(snapshot) : null, handleArmed,
-      width: snapshot.boardWidth ?? state.width, height: snapshot.boardHeight ?? state.height, dockMode: snapshot.boardDockMode ?? state.dockMode,
       drawerState: visible ? 'expanded' : handleArmed || snapshot.hwnd ? 'tucked' : 'closed' })
   }
   const unlisten = floating.onEvent(event => {
@@ -2707,7 +2537,7 @@ export function createBoardWindowController(options: {
     setHotkey,
     async open() {
       if (!configured && !shortcut) {
-        await floating.setBoardHotkey!('', state.pinned, state.dockMode ?? 'horizontal', state.width ?? 650, state.height ?? 0)
+        await floating.setBoardHotkey!('', state.pinned, state.width ?? 650)
         configured = true
       }
       return sync(await floating.show())
@@ -2717,11 +2547,6 @@ export function createBoardWindowController(options: {
     async setPinned(value) { sync(await floating.setTopmost(value)); return apply({ pinned: value }) },
     async getState() { return sync(await floating.getState()) },
     async afterJump() { return sync(await floating.afterJump!(state.pinned)) },
-    async prepareJump() { return sync(await floating.prepareJump!()) },
-    async setDockMode(mode) {
-      const next = sync(await floating.setBoardDockMode!(mode, state.width ?? 650, state.height ?? 0))
-      return apply({ ...next, dockMode: mode })
-    },
     onEvent(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
     dispose() { return disposed ??= Promise.resolve().then(async () => { disarm(); unlisten(); listeners.clear(); await floating.dispose() }) }
   }

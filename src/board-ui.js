@@ -1,7 +1,6 @@
 (() => {
   const canvas = document.querySelector('.board-canvas')
   const nodes = document.querySelector('.board-nodes')
-  const hubLayer = document.querySelector('.board-hub-layer')
   const edges = document.querySelector('.board-edges')
   const empty = document.querySelector('.board-empty')
   const notice = document.querySelector('.board-notice')
@@ -9,9 +8,7 @@
   const plugin = window.orca.plugin
   const cards = new Map(), pool = [], clocks = new Map(), expandedLimits = Object.create(null)
   let selected, focusBranch, queryRevision = 0
-  let snapshot, layout, hubCard, scope = 'all', cardMode = 'lod', dockMode = 'horizontal'
-  let directionByMode = { horizontal: 'lr', vertical: 'lr' }
-  let direction = 'lr'
+  let snapshot, layout, scope = 'active', cardMode = 'lod'
   let panX = 0, panY = 0, scale = 1, userViewportDirty = false, fitPending = true
   const compactAt = scale => cardMode === 'compact' || (cardMode === 'lod' && scale < 0.78)
   const clamp = value => Math.max(0.42, Math.min(1.65, value))
@@ -23,24 +20,23 @@
   const text = (node, value) => { if (node.textContent !== String(value)) node.textContent = value }
   const attr = (node, name, value) => { if (node.getAttribute(name) !== String(value)) node.setAttribute(name, value) }
   // Measure disjoint subtree spans bottom-up, then position each layer in one pass.
-  function buildLayout(data, compact, layoutDirection = 'lr') {
-    const gap = 24, cardHeight = compact ? 64 : 136, horizontal = layoutDirection === 'lr'
-    const sessionCross = 296, sessionDepth = horizontal ? 296 : cardHeight
-    const branch = (row, kind, width, height, key) => ({ row, kind, width: horizontal ? height : width,
-      height: horizontal ? width : height, displayWidth: width, displayHeight: height, key, children: [], sessions: [] })
+  function buildLayout(data, compact) {
+    const gap = 24, cardHeight = compact ? 64 : 136
     const bots = new Map(), trees = new Map()
-    const hub = { row: data.orcaHub, kind: 'hub', key: 'hub:orca', width: 536, height: 100, x: 12, y: 10 }
+    const branch = (row, kind, width, height, key) => ({ row, kind, width, height, key, children: [], sessions: [] })
+    const hub = branch(data.orcaHub, 'hub', 568, 100, 'hub:orca')
     for (const row of data.bots) bots.set(row.id, branch(row, 'bot', 252, 88, row.id))
     for (const row of [...data.standaloneWorktrees, ...data.managedWorktrees]) trees.set(row.id, branch(row, 'worktree', 236, 78, row.id))
-    for (const tree of trees.values()) if (tree.row.parentBotId) bots.get(tree.row.parentBotId)?.children.push(tree)
+    for (const tree of trees.values()) (tree.row.parentBotId ? bots.get(tree.row.parentBotId) : hub)?.children.push(tree)
+    hub.children = [...bots.values(), ...hub.children]
     for (const row of data.sessions) trees.get(row.worktreeNodeId)?.sessions.push(row)
-    const forest = [...bots.values(), ...[...trees.values()].filter(tree => !tree.row.parentBotId)], queue = [...forest]
+    const forest = [hub], queue = [...forest]
     for (const node of queue) for (const child of node.children) queue.push(child)
     const span = children => children.reduce((sum, child) => sum + child.span + gap, -gap)
     for (let i = queue.length - 1; i >= 0; i--) {
       const node = queue[i]
       node.columns = Math.min(2, node.sessions.length)
-      node.sessionWidth = node.columns ? node.columns * (sessionCross + gap) - gap : 0
+      node.sessionWidth = node.columns ? node.columns * (296 + gap) - gap : 0
       node.span = Math.max(node.width, span(node.children) + (node.columns ? gap + node.sessionWidth : 0))
       node.status = node.row.runningCount || node.children.some(c => c.status === 'running') ? 'running'
         : node.row.waitingCount || node.children.some(c => c.status === 'waiting_idle') ? 'waiting_idle' : 'idle'
@@ -68,50 +64,55 @@
         x += child.span + gap
       }
       node.sessions.forEach((row, i) => {
-        const col = x + i % node.columns * (sessionCross + gap), line = Math.floor(i / node.columns)
-        const sessionWidth = horizontal ? cardHeight : 296, sessionHeight = sessionDepth
-        place({ kind: 'session', row, key: 'session:' + row.key, width: sessionWidth, height: sessionHeight,
-          displayWidth: 296, displayHeight: cardHeight, status: row.boardStatus }, col,
-          top + line * (sessionHeight + gap), node, line ? col + sessionCross + gap : null)
+        const col = x + i % node.columns * (296 + gap), line = Math.floor(i / node.columns)
+        place({ kind: 'session', row, key: 'session:' + row.key, width: 296, height: cardHeight, status: row.boardStatus },
+          col, top + line * (cardHeight + gap), node, line ? col + 306 : null)
       })
       if (node.columns && node.row.hiddenIdleCount) {
-        place({ kind: 'more', key: 'more:' + node.row.id, row: node.row,
-          width: horizontal ? 34 : 244, height: horizontal ? 244 : 34,
-          displayWidth: 244, displayHeight: 34 },
-          x + (node.sessionWidth - (horizontal ? 34 : 244)) / 2,
-          top + Math.ceil(node.sessions.length / node.columns) * (sessionDepth + gap))
+        place({ kind: 'more', key: 'more:' + node.row.id, row: node.row, width: 244, height: 34 },
+          x + (node.sessionWidth - 244) / 2, top + Math.ceil(node.sessions.length / node.columns) * (cardHeight + gap))
+      }
+      if (node.columns && node.row.idleCount > 6) {
+        const y = top + Math.ceil(node.sessions.length / node.columns) * (cardHeight + gap)
+        place({ kind: 'collapse', key: 'collapse:' + node.row.id, row: node.row, width: 244, height: 34 },
+          x + (node.sessionWidth - 244) / 2, y + (node.row.hiddenIdleCount ? 42 : 0))
       }
     }
-    if (horizontal) {
-      let top = Infinity
-      for (const item of output) {
-        const x = item.x; item.x = item.y; item.y = x
-        item.width = item.displayWidth; item.height = item.displayHeight
-        top = Math.min(top, item.y)
-      }
-      for (const item of output) item.y -= top
-      for (const edge of edges) edge.lane = undefined
-    }
-    const width = horizontal ? height : Math.max(0, left - gap)
-    const layoutHeight = horizontal ? Math.max(0, left - gap) : height
-    const hubNode = { kind: 'hub', key: hub.key, row: hub.row, x: 0, y: 0, width: 0, height: 0 }
-    output.push(hubNode)
-    byKey.set(hub.key, hubNode)
-    return { output, edges, width, height: layoutHeight, compact, byKey, hub }
+    const width = Math.max(0, left - gap)
+    const idle = data.counts.idle + data.counts.foldedIdle
+    if (idle && output.length) place({ kind: 'idle', key: 'idle', row: { idle }, width: 244, height: 34 }, width / 2 - 122, height + gap)
+    return { output, edges, width, height, compact, byKey }
   }
 
-  const MAX_CARDS = 80
+  const MAX_CARDS = 70
   function visibleCards(output, box, selected) {
-    const priority = [], regular = []
+    const priority = [], branches = [], idle = new Map(), hubs = []
     for (const item of output) {
-      if (item.kind === 'hub') continue
-      if (item.key === selected) { priority.unshift(item); continue }
       const dx = Math.max(box.left - item.x - item.width, item.x - box.right)
       const dy = Math.max(box.top - item.y - item.height, item.y - box.bottom)
       if (dx > 0 || dy > 0) continue
-      regular.push(item)
+      if (item.kind === 'hub') hubs.push(item)
+      else if (item.key === selected) priority.unshift(item)
+      else if (item.kind !== 'session' || item.status !== 'idle') (item.kind === 'session' ? priority : branches).push(item)
+      else {
+        const id = item.row.worktreeNodeId
+        if (!idle.has(id)) idle.set(id, [])
+        idle.get(id).push(item)
+      }
     }
-    return priority.concat(regular).slice(0, MAX_CARDS)
+    const result = hubs.concat(priority, branches).slice(0, MAX_CARDS)
+    let remaining = idle.size
+    for (const [id, group] of idle) {
+      if (result.length >= MAX_CARDS) break
+      const slots = Math.max(1, MAX_CARDS - result.length - --remaining)
+      if (group.length <= slots) result.push(...group)
+      else {
+        const first = group[slots - 1]
+        result.push(...group.slice(0, slots - 1), { ...first, kind: 'summary', key: 'summary:' + id, height: 34,
+          row: { id, count: group.length - slots + 1, target: first.key } })
+      }
+    }
+    return result
   }
 
   const motion = matchMedia('(prefers-reduced-motion: reduce)')
@@ -122,7 +123,7 @@
   const ramp=(a,b,x)=>{x=sat((x-a)/(b-a));return x*x*(3-2*x)}
   const seeds=Float32Array.from({length:816},(_,i)=>mod(sin(i*317.381+1.7)*43758.544,1))
   const grey=Array.from({length:128},(_,i)=>'rgba(220,220,220,'+i/127+')')
-  let W,H,ink,boost,skin,free,idle,dx,dy,t=0,age=1.71,cycle=0,activeFiberCenterX=0,oceanFiberCenterX=0
+  let W,H,ink,boost,skin,free,idle,dx,dy,t=0,age=1.71,cycle=0
   const color=a=>grey[Math.round(sat(a*boost)*127)]
   function line(a,w=1){g.strokeStyle=color(a);g.lineWidth=w;g.stroke()}
   function fill(c){g.fillStyle=c;g.fill()}
@@ -293,11 +294,7 @@
     glide(5,H*.81,min(174,W*.225),1,19,.73,.34)
     glide(2,H*.91,min(119,W*.183),-1,14,.26,.24)
     const d=cycle&4?-1:1,L=min(324,max(153,W*.324)),side=W<600?.277:.225
-    let x=W*(free?.18+seeds[(cycle+3)%816]*.64:d>0?side:1-side)+dx*.164
-    if (cfg?.boardOceanTempo === 'linked' && snapshot?.orcaHub?.runningCount) {
-      const bias = Math.min(.24, .08 + snapshot.orcaHub.totalActiveTps / 5000)
-      x += (oceanFiberCenterX - x) * bias
-    }
+    const x=W*(free?.18+seeds[(cycle+3)%816]*.64:d>0?side:1-side)+dx*.164
     const y=free?H*(.46+seeds[(cycle+11)%816]*.36)+dy*.164:near,q=age,a=cycle%4
     if(idle||a===1)glide(3,far+45,L*.44,-1,17,.84,.23)
     else{
@@ -306,13 +303,6 @@
       g.globalAlpha=1
     }
     horizon(far,2.4)
-    if (snapshot?.orcaHub?.runningCount && typeof hubCard !== 'undefined' && hubCard?.el.isConnected) {
-      const surfaceRect = cv.getBoundingClientRect(), hubRect = hubCard.el.getBoundingClientRect()
-      const sonarX = dockMode === 'vertical' ? hubRect.right - surfaceRect.left + 12 : hubRect.left - surfaceRect.left + hubRect.width * .5
-      const sonarY = dockMode === 'vertical' ? hubRect.top - surfaceRect.top + hubRect.height * .5 : hubRect.bottom - surfaceRect.top + 12
-      ring(sonarX, sonarY, mod(t, 2.9), Math.min(188, W * .24))
-      ring(sonarX, sonarY, mod(t + 1.28, 2.9), Math.min(148, W * .19))
-    }
     if(!idle){
       if(!a){ // Breach
         const u=(q-.62)/2.86,r=min(W*.256,L*1.13),h=min(201,y*.51,L*.81),turn=sin(PI*sat(u))
@@ -338,8 +328,6 @@
     due=(due&&now-due<period?due:now)+period
     const dt=last?min(.1,(now-last)/1000):0
     last=now
-    if (!oceanFiberCenterX) oceanFiberCenterX = activeFiberCenterX || W * .56
-    oceanFiberCenterX += (activeFiberCenterX - oceanFiberCenterX) * min(1, dt * 1.7)
     speed+=(goal-speed)*dt*2
     t+=dt*speed
     if(!idle){
@@ -383,13 +371,6 @@
   const ctx = edges.getContext('2d')
   let edgeFrame, flows = []
   function traceEdge({ parent, node, lane }) {
-    if (direction === 'lr') {
-      const x = parent.x + parent.width, y = parent.y + parent.height / 2
-      const end = node.x, targetY = node.y + node.height / 2, bend = Math.max(24, (end - x) * .48)
-      ctx.moveTo(x, y)
-      ctx.bezierCurveTo(x + bend, y, end - bend, targetY, end, targetY)
-      return
-    }
     const x = parent.x + parent.width / 2, y = parent.y + parent.height
     const end = node.x + node.width / 2, mid = y + 22, turn = lane ?? end
     const r = Math.min(8, Math.abs(turn - x) / 2), dx = Math.sign(turn - x) * r
@@ -413,83 +394,23 @@
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, edges.width, edges.height)
     ctx.setTransform(scale * ratio, 0, 0, scale * ratio, panX * ratio, panY * ratio)
+    let animated = false
     for (const edge of flows) {
+      const status = edge.node.status, active = status === 'running'
+      animated ||= active
       ctx.beginPath()
-      ctx.strokeStyle = '#333333'
-      ctx.lineWidth = 1 / scale
-      ctx.setLineDash([])
+      ctx.strokeStyle = active ? '#78c2b4' : status === 'waiting_idle' || edge.node.kind === 'bot' ? '#eab664'
+        : edge.node.kind === 'worktree' ? '#c4b69e' : '#333333'
+      ctx.lineWidth = (active ? 1.7 : 1.2) / scale
+      ctx.setLineDash(active ? [5, 7] : [])
+      ctx.lineDashOffset = motion.matches ? 0 : -time / (status === 'running' ? 52 : 104)
       traceEdge(edge)
       ctx.stroke()
     }
-    const active = (layout?.output || []).filter(item => item.kind === 'session' && item.status === 'running' && cards.has(item.key))
-    if (hubCard?.el.isConnected && active.length) {
-      const surfaceRect = canvas.getBoundingClientRect()
-      const port = hubCard.el.querySelector('.hub-fiber-port')
-      const portRect = (port || hubCard.el).getBoundingClientRect()
-      const source = { x: (portRect.left + portRect.width / 2 - surfaceRect.left - panX) / scale,
-        y: (portRect.top + portRect.height / 2 - surfaceRect.top - panY) / scale }
-      const point = (a, b, c, d, t) => {
-        const q = 1 - t
-        return { x: q*q*q*a.x + 3*q*q*t*b.x + 3*q*t*t*c.x + t*t*t*d.x,
-          y: q*q*q*a.y + 3*q*q*t*b.y + 3*q*t*t*c.y + t*t*t*d.y }
-      }
-      for (let index = 0; index < active.length; index++) {
-        const node = active[index]
-        const target = direction === 'lr' ? { x: node.x, y: node.y + node.height * .5 } : { x: node.x + node.width * .5, y: node.y }
-        const bend = direction === 'lr' ? Math.max(30, (target.x - source.x) * .48) : Math.max(30, (target.y - source.y) * .48)
-        const c1 = direction === 'lr' ? { x: source.x + bend, y: source.y } : { x: source.x, y: source.y + bend }
-        const c2 = direction === 'lr' ? { x: target.x - bend, y: target.y } : { x: target.x, y: target.y - bend }
-        ctx.beginPath(); ctx.moveTo(source.x, source.y); ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, target.x, target.y)
-        ctx.strokeStyle = 'rgba(120,194,180,0.09)'; ctx.lineWidth = 3 / scale; ctx.stroke()
-        ctx.beginPath(); ctx.moveTo(source.x, source.y); ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, target.x, target.y)
-        ctx.strokeStyle = 'rgba(120,194,180,0.28)'; ctx.lineWidth = 1.1 / scale; ctx.stroke()
-        const tps = Math.max(0, node.row?.effectiveTps || 0)
-        const progress = (time * (.00008 + Math.min(.00024, tps * .00000008)) + index * .173) % 1
-        const warm = index % 3 === 0
-        for (let tail = 5; tail >= 0; tail--) {
-          const at = Math.max(0, progress - tail * .012)
-          const pos = point(source, c1, c2, target, at), radius = (tail ? 2.25 * (1 - tail / 7) : 2.5) / scale
-          ctx.beginPath(); ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2)
-          ctx.fillStyle = tail === 0 ? (warm ? '#fae8c0' : '#d9f4ee')
-            : warm ? 'rgba(250,232,192,' + ((1 - tail / 6.5) * .62) + ')' : 'rgba(120,194,180,' + ((1 - tail / 6.5) * .68) + ')'
-          ctx.fill()
-        }
-        const waterY = (canvas.clientHeight * .77 - panY) / scale
-        let previous = point(source, c1, c2, target, 0)
-        for (let step = 1; step <= 24; step++) {
-          const next = point(source, c1, c2, target, step / 24)
-          if ((previous.y - waterY) * (next.y - waterY) <= 0) {
-            ctx.beginPath(); ctx.arc(next.x, waterY, 2 / scale, 0, Math.PI * 2)
-            ctx.fillStyle = 'rgba(232,232,232,.85)'; ctx.fill()
-            ctx.beginPath(); ctx.ellipse(next.x, waterY, 5 / scale, 1.4 / scale, 0, 0, Math.PI * 2)
-            ctx.strokeStyle = 'rgba(220,220,220,.34)'; ctx.lineWidth = .8 / scale; ctx.stroke()
-          }
-          previous = next
-        }
-      }
-    }
-    if (active.length && !boardHiddenByHost && !motion.matches && !document.hidden) edgeFrame = setTimeout(() => paintEdges(performance.now()), 50)
+    if (animated && !boardHiddenByHost && !motion.matches && !document.hidden) edgeFrame = setTimeout(() => paintEdges(performance.now()), 50)
   }
 
   const icon = kind => kind === 'bot' ? '<svg viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2m16 0h2m-13-1v2m6-2v2"/></svg>' : '<svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 9h18"/></svg>'
-  const mascot = (id, color, outfit) => {
-    const hue = color || '#8c8c8c'
-    const name = /^(H1|Q1|B1|R3|J1)$/i.test(id || '') ? id.toUpperCase() : 'H1'
-    const heads = {
-      H1: '<path fill="currentColor" d="M4 10c0-4 3-7 8-7s8 3 8 7v6c0 3-3 5-8 5s-8-2-8-5z"/>',
-      Q1: '<path fill="currentColor" d="M3 9 6 5l3 2h6l3-2 3 4v8c-3 4-15 4-18 0z"/><path fill="#101010" d="m4 9 2-2 2 2zm16 0-2-2-2 2z"/>',
-      B1: '<path fill="currentColor" d="M11 3h2v3h-2zM4 9c0-2 2-3 4-3h8c2 0 4 1 4 3v8c0 3-3 4-8 4s-8-1-8-4z"/><path fill="#101010" d="M3 11h2v5H3zm16 0h2v5h-2z"/>',
-      R3: '<path fill="currentColor" d="M4 8c2-4 5-6 8-6s6 2 8 6v8c0 4-4 6-8 6s-8-2-8-6z"/><path fill="#101010" d="M6 8c2-2 4-3 6-3s4 1 6 3z"/>',
-      J1: '<path fill="currentColor" d="m3 8 2-6 5 4h4l5-4 2 6v8c0 4-4 6-9 6s-9-2-9-6z"/><path fill="#101010" d="m4 8 2-3 3 3zm16 0-3-3-3 3z"/>'
-    }
-    const eyes = name === 'Q1' ? '<path d="M7 11h3m4 0h3" stroke="#101010" stroke-width="1.7"/>'
-      : name === 'B1' ? '<circle cx="9" cy="12" r="1.35" fill="#101010"/><circle cx="15" cy="12" r="1.35" fill="#101010"/>'
-        : name === 'R3' ? '<path d="m8 12 2-1 2 1 2-1 2 1" stroke="#101010" stroke-width="1.3"/>'
-          : name === 'J1' ? '<path d="M8 11h2m4 0h2" stroke="#101010" stroke-width="1.7"/>'
-            : '<circle cx="9" cy="11" r="1.2" fill="#101010"/><circle cx="15" cy="11" r="1.2" fill="#101010"/>'
-    const scarf = outfit ? '<path d="M5 17c3 2 7 2 10 0l4 2-1 3H7z" fill="#101010" stroke="currentColor"/><path d="m15 19 3 3" stroke="currentColor"/>' : ''
-    return '<svg viewBox="0 0 24 24" data-mascot="' + name + '" style="color:' + hue + '">' + heads[name] + '<path fill="#101010" d="M5 14h14v3c-3 2-11 2-14 0z"/>' + eyes + '<path d="M9 17h6" stroke="currentColor" fill="none"/>' + scarf + '</svg>'
-  }
   // Codex and Claude match panel-ui.js. Antigravity outline from @lobehub/icons-static-svg.
   const AGENT_BRAND_ICONS = {
     claude: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#D97757" fill-rule="nonzero" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>',
@@ -497,8 +418,8 @@
     antigravity: '<svg viewBox="0 0 24 24"><path fill="url(#agy-spectrum)" d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/></svg>'
   }
   const templates = {
-    hub: '<span class="hub-dial"><svg class="hub-arc" viewBox="0 0 78 78" aria-hidden="true"><path class="hub-track" d="M 11.3 55 A 32 32 0 1 1 66.7 55"/><path class="hub-rate-arc" d="M 11.3 55 A 32 32 0 1 1 66.7 55"/><defs><linearGradient id="hub-arc-gradient" x1="0%" y1="100%" x2="100%" y2="0%"><stop stop-color="#78c2b4"/><stop offset=".4" stop-color="#d9bd8c"/><stop offset=".72" stop-color="#eab664"/><stop offset="1" stop-color="#fae8c0"/></linearGradient></defs></svg><span class="hub-logo"></span><span class="hub-dial-rate"></span></span><span class="hub-main"><span class="hub-head"><strong class="node-title">Orca 运行中枢</strong><span class="hub-state"></span><span class="hub-mini"></span></span><span class="hub-kpis"><span><small>运行</small><b class="hub-run"></b></span><span><small>静默</small><b class="hub-wait"></b></span><span><small>空闲</small><b class="hub-idle"></b></span><span><small>吞吐</small><b class="hub-tps"></b></span></span><span class="rhythm-well" aria-hidden="true"></span></span><i class="hub-fiber-port" aria-hidden="true"></i>',
-    bot: '<span class="node-head"><span class="bot-avatar"></span><strong class="node-title"></strong><span class="node-kind">BOT</span></span><span class="node-subline"><span class="node-count"></span><span class="root-rate"></span></span>',
+    hub: '<span class="hub-dial"><svg class="hub-arc" viewBox="0 0 78 78" aria-hidden="true"><path class="hub-track" d="M 11.3 55 A 32 32 0 1 1 66.7 55"/><path class="hub-rate-arc" d="M 11.3 55 A 32 32 0 1 1 66.7 55"/><defs><linearGradient id="hub-arc-gradient" x1="0%" y1="100%" x2="100%" y2="0%"><stop stop-color="#78c2b4"/><stop offset=".4" stop-color="#d9bd8c"/><stop offset=".72" stop-color="#eab664"/><stop offset="1" stop-color="#fae8c0"/></linearGradient></defs></svg><span class="hub-logo"></span><span class="hub-dial-rate"></span></span><span class="hub-main"><span class="hub-head"><strong class="node-title">Orca 运行中枢</strong><span class="hub-mini"></span></span><span class="hub-kpis"><span><small>运行</small><b class="hub-run"></b></span><span><small>静默</small><b class="hub-wait"></b></span><span><small>空闲</small><b class="hub-idle"></b></span><span><small>吞吐</small><b class="hub-tps"></b></span></span><span class="rhythm-well" aria-hidden="true"></span></span>',
+    bot: '<span class="node-head"><span class="node-icon"></span><strong class="node-title"></strong><span class="node-kind">BOT</span></span><span class="node-subline"><span class="node-count"></span><span class="root-rate"></span></span>',
     worktree: '<span class="node-head"><span class="node-icon"></span><strong class="node-title"></strong><span class="node-kind"></span><span class="node-count"></span></span><span class="node-subline branch"></span>',
     session: `<i class="run-bar"></i><span class="node-head"><span class="agent-mark" aria-hidden="true"></span><strong class="node-title"></strong><span class="node-gear cockpit-gear"><i></i><span class="gear-label"></span><span data-board-elapsed></span></span></span>
       <span class="node-subline"><span class="model"></span><span class="precision"></span><span class="warning"></span></span>
@@ -526,10 +447,8 @@
     const { row, kind } = item
     const field = name => fields[name]
     el.dataset.boardKey = item.key
-    if (kind !== 'hub') {
-      el.style.width = item.width + 'px'
-      el.style.height = item.height + 'px'
-    }
+    el.style.width = item.width + 'px'
+    el.style.height = item.height + 'px'
     if (kind === 'session') {
       el.dataset.boardOpenSession = row.key
       if (row.boardStatus !== 'idle') clocks.set(elapsed, row)
@@ -567,7 +486,6 @@
         card.segments = field('rhythm-well').children
       }
       text(field('hub-mini'), row.botCount + ' BOT · ' + row.standaloneWorktreeCount + ' 独立区')
-      text(field('hub-state'), row.runningCount ? 'D · RUN' : row.waitingCount ? 'N · WAIT' : 'P · IDLE')
       text(field('hub-run'), row.runningCount)
       text(field('hub-wait'), row.waitingCount)
       text(field('hub-idle'), row.idleCount + row.foldedIdleCount)
@@ -579,15 +497,7 @@
       return
     }
     if (kind === 'bot') {
-      const avatar = row.avatarUrl
-        ? '<img src="' + row.avatarUrl + '" alt="" loading="lazy" onerror="this.replaceWith(this.parentNode.__fallback())">'
-        : mascot(row.mascotId, row.avatarColor, row.avatarOutfit)
-      if (card.avatarKey !== (row.avatarUrl || row.mascotId + ':' + row.avatarColor + ':' + row.avatarOutfit)) {
-        const slot = field('bot-avatar')
-        slot.innerHTML = avatar
-        slot.__fallback = () => { const node = document.createElement('span'); node.innerHTML = mascot(row.mascotId, row.avatarColor, row.avatarOutfit); return node.firstElementChild }
-        card.avatarKey = row.avatarUrl || row.mascotId + ':' + row.avatarColor + ':' + row.avatarOutfit
-      }
+      if (card.icon !== 'bot') { field('node-icon').innerHTML = icon('bot'); card.icon = 'bot' }
       attr(el, 'title', row.botName + (row.botFolder ? ' · ' + row.botFolder : ''))
       text(field('node-count'), row.managedWorktreeCount + ' 工作区 · ' + row.runningCount + ' 运行 / ' + (row.idleCount + row.foldedIdleCount) + ' 空闲')
       text(field('root-rate'), rate(row.totalActiveTps))
@@ -640,7 +550,7 @@
   }
 
   function syncRhythm() {
-    const segments = hubCard?.segments
+    const segments = cards.get('hub:orca')?.segments
     const active = segments && snapshot.orcaHub.runningCount > 0 && !document.hidden && !motion.matches && !boardHiddenByHost
     if (!active) {
       clearInterval(rhythmTimer)
@@ -699,76 +609,46 @@
     tickElapsed()
   }
 
-  function mountHub(item) {
-    if (!hubCard) {
-      hubCard = createCard(item)
-      hubLayer.appendChild(hubCard.el)
-    }
-    if (hubCard.item !== item) {
-      updateCard(hubCard, item)
-      hubCard.item = item
-    }
-    hubCard.el.classList.toggle('hub-tower', dockMode === 'vertical')
-  }
-
   let inFlight, reloadQueued = false
   function viewport() {
     if (!layout || boardHiddenByHost || document.hidden) return
     const w = canvas.clientWidth, h = canvas.clientHeight, ratio = window.devicePixelRatio || 1
-    W=w; H=h
-    const activeRows = layout.output.filter(item => item.kind === 'session' && item.status === 'running')
-    activeFiberCenterX = activeRows.length
-      ? activeRows.reduce((sum, item) => sum + panX + (item.x + item.width / 2) * scale, 0) / activeRows.length
-      : W * .56
-    mountHub(layout.hub)
-    ocean()
+    W=w; H=h; ocean()
     const box = { left: -panX / scale, top: -panY / scale, right: (w - panX) / scale, bottom: (h - panY) / scale }
     canvas.classList.toggle('is-lod-compact', layout.compact)
-    mount(visibleCards(layout.output, box, selected).slice(0, MAX_CARDS - 1))
+    mount(visibleCards(layout.output, box, selected))
     syncRhythm()
     if (!clocks.size || document.hidden) { clearInterval(timer); timer = undefined }
     else if (timer == null) timer = setInterval(tickElapsed, 1000)
     if (edges.width !== Math.round(w * ratio)) edges.width = Math.round(w * ratio)
     if (edges.height !== Math.round(h * ratio)) edges.height = Math.round(h * ratio)
-    flows = layout.edges.filter(({ parent, node }) => {
-      const left = Math.min(parent.x, node.x) - 120, right = Math.max(parent.x + parent.width, node.x + node.width) + 120
-      const top = Math.min(parent.y, node.y) - 120, bottom = Math.max(parent.y + parent.height, node.y + node.height) + 120
-      return right >= box.left && left <= box.right && bottom >= box.top && top <= box.bottom
+    flows = layout.edges.filter(({ parent, node, lane }) => {
+      const start = parent.x + parent.width / 2, end = node.x + node.width / 2
+      if (node.y < box.top || parent.y + parent.height > box.bottom || Math.min(start, end) > box.right || Math.max(start, end, lane ?? end) < box.left) return false
+      if (node.y >= box.top && node.x <= box.right && node.x + node.width >= box.left && !cards.has(node.key)) return false
+      return lane == null || node.y - 12 <= box.bottom || parent.y + parent.height + 22 >= box.top || (lane >= box.left && lane <= box.right)
     })
     paintEdges(performance.now())
     readout.value = Math.round(scale * 100) + '%'
     canvas.style.backgroundPosition = panX + 'px ' + panY + 'px'
   }
 
-  function safeInsets() {
-    if (dockMode === 'vertical') return { left: 176, top: 12 }
-    const height = hubCard?.el.offsetHeight || 94
-    return { left: 12, top: Math.max(116, height + 22) }
-  }
-
-  function fitToView(overview = false) {
+  function fitToView() {
     fitPending = true
     const w = canvas.clientWidth, h = canvas.clientHeight
     if (!snapshot?.orcaHub || !w || !h) return
-    layout = buildLayout(snapshot, cardMode === 'compact', direction)
-    mountHub(layout.hub)
-    const inset = safeInsets(), availableWidth = Math.max(1, w - inset.left - 24), availableHeight = Math.max(1, h - inset.top - 24)
-    const available = () => Math.min(availableWidth / Math.max(1, layout.width), availableHeight / Math.max(1, layout.height))
-    if (!overview && direction === 'lr') scale = Math.max(0.52, Math.min(0.92, availableWidth / Math.max(1, layout.width)))
-    else scale = Math.max(overview ? 0.34 : 0.52, Math.min(0.92, available()))
+    layout = buildLayout(snapshot, cardMode === 'compact')
+    const available = () => Math.min((w - 56) / layout.width, (h - 56) / layout.height)
+    scale = clamp(available())
     if (cardMode === 'lod' && scale < 0.78) {
-      layout = buildLayout(snapshot, true, direction)
-      mountHub(layout.hub)
-      if (!overview && direction === 'lr') scale = Math.max(0.52, Math.min(0.77, availableWidth / Math.max(1, layout.width)))
-      else scale = Math.max(overview ? 0.34 : 0.52, Math.min(0.77, available()))
+      layout = buildLayout(snapshot, true)
+      scale = clamp(Math.min(0.77, available()))
     }
-    if (direction === 'lr' && !overview) {
-      panX = inset.left + 12
-      panY = inset.top + 8
-    } else {
-      panX = inset.left + Math.max(0, (availableWidth - layout.width * scale) / 2)
-      panY = inset.top + Math.max(0, (availableHeight - layout.height * scale) / 2)
-    }
+    const target = layout.byKey.get('hub:orca')
+    panX = (w - layout.width * scale) / 2
+    panY = (h - layout.height * scale) / 2
+    if (target && panX < 0) panX = Math.min(24, Math.max(w - layout.width * scale - 24, w / 2 - (target.x + target.width / 2) * scale))
+    if (panY < 0) panY = 24
     fitPending = false
     userViewportDirty = false
     viewport()
@@ -776,7 +656,7 @@
 
   function focusCard(key) {
     scale = Math.max(0.9, scale)
-    layout = buildLayout(snapshot, compactAt(scale), direction)
+    layout = buildLayout(snapshot, compactAt(scale))
     const item = layout.byKey.get(key)
     if (!item) return fitToView()
     selected = key
@@ -790,14 +670,6 @@
   function render(next) {
     snapshot = next
     presentation(next)
-    dockMode = next.windowState?.dockMode === 'vertical' ? 'vertical' : 'horizontal'
-    directionByMode = next.windowState?.directionByMode || { horizontal: 'lr', vertical: 'lr' }
-    direction = directionByMode[dockMode] === 'tb' ? 'tb' : 'lr'
-    canvas.classList.toggle('is-vertical', dockMode === 'vertical')
-    canvas.classList.toggle('is-horizontal', dockMode === 'horizontal')
-    if (hubCard) hubCard.el.classList.toggle('hub-tower', dockMode === 'vertical')
-    for (const button of document.querySelectorAll('[data-board-dock]')) attr(button, 'aria-pressed', button.dataset.boardDock === dockMode)
-    for (const button of document.querySelectorAll('[data-board-direction]')) attr(button, 'aria-pressed', button.dataset.boardDirection === direction)
     if (boardHiddenByHost || document.hidden) syncTimer()
     notice.hidden = true
     const c = next.counts
@@ -805,8 +677,8 @@
       text(document.querySelector('[data-count="' + name + '"]'), value)
     }
     for (const button of document.querySelectorAll('[data-board-scope]')) attr(button, 'aria-pressed', button.dataset.boardScope === scope)
-    empty.hidden = next.sessions.length > 0
-    empty.querySelector('[data-board-toggle-idle]').hidden = true
+    empty.hidden = next.sessions.length > 0 || Boolean(c.foldedIdle)
+    empty.querySelector('[data-board-toggle-idle]').hidden = !c.foldedIdle
     if (focusBranch) {
       const { id, offset } = focusBranch
       focusBranch = null
@@ -814,7 +686,7 @@
       focusCard('session:' + rows[offset]?.key)
     } else if (fitPending && !userViewportDirty && next.orcaHub && canvas.clientWidth && canvas.clientHeight) fitToView()
     else {
-      layout = buildLayout(next, compactAt(scale), direction)
+      layout = buildLayout(next, compactAt(scale))
       viewport()
     }
   }
@@ -843,10 +715,9 @@
     userViewportDirty = true
     if (beforeCompact !== compactAt(scale) && snapshot) {
       const anchor = layout.output.find(item => wx >= item.x && wx <= item.x + item.width && wy >= item.y && wy <= item.y + item.height)
-    layout = buildLayout(snapshot, compactAt(scale), direction)
+      layout = buildLayout(snapshot, compactAt(scale))
       if (anchor) {
         const nextItem = layout.byKey.get(anchor.key)
-        panX = px - (nextItem.x + (wx - anchor.x) * nextItem.width / anchor.width) * scale
         panY = py - (nextItem.y + (wy - anchor.y) * nextItem.height / anchor.height) * scale
       }
     }
@@ -873,17 +744,7 @@
   })
   canvas.addEventListener('wheel', event => {
     event.preventDefault()
-    if (event.ctrlKey || event.metaKey) setZoom(scale * Math.exp(-event.deltaY * 0.0015), event.clientX, event.clientY)
-    else if (direction === 'lr') {
-      panY -= event.deltaY
-      panX -= event.deltaX
-      userViewportDirty = true
-      viewport()
-    } else {
-      panX -= Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY
-      userViewportDirty = true
-      viewport()
-    }
+    setZoom(scale * Math.exp(-event.deltaY * 0.00125), event.clientX, event.clientY)
   }, { passive: false })
   canvas.addEventListener('dblclick', event => { if (!event.target.closest('button,.board-node')) fitToView() })
   let jumping = false
@@ -891,22 +752,6 @@
     const button = event.target.closest('button')
     if (!button) return
     const data = button.dataset
-    if (data.boardDock) {
-      dockMode = data.boardDock === 'vertical' ? 'vertical' : 'horizontal'
-      direction = directionByMode[dockMode] || 'lr'
-      await plugin.request('board.setDockMode', { mode: dockMode })
-      render({ ...snapshot, windowState: { ...snapshot.windowState, dockMode, directionByMode } })
-      fitToView()
-      return
-    }
-    if (data.boardDirection) {
-      direction = data.boardDirection === 'tb' ? 'tb' : 'lr'
-      directionByMode = { ...directionByMode, [dockMode]: direction }
-      await plugin.request('board.setDirection', { direction })
-      render({ ...snapshot, windowState: { ...snapshot.windowState, directionByMode } })
-      fitToView()
-      return
-    }
     if (data.boardFocus) return focusCard(data.boardFocus)
     if (data.boardCollapse) {
       delete expandedLimits[data.boardCollapse]
@@ -932,8 +777,7 @@
       cardMode = data.boardCardMode
       for (const mode of document.querySelectorAll('[data-board-card-mode]')) attr(mode, 'aria-pressed', button === mode)
       if (snapshot) fitToView()
-    } else if (data.boardZoom === 'fit') fitToView(true)
-    else if (data.boardZoom === 'comfort') fitToView()
+    } else if (data.boardZoom === 'fit') fitToView()
     else if (data.boardZoom) {
       const rect = canvas.getBoundingClientRect()
       setZoom(scale * (data.boardZoom === 'in' ? 1.15 : 1 / 1.15), rect.left + rect.width / 2, rect.top + rect.height / 2)

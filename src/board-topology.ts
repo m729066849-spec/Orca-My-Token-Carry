@@ -4,7 +4,15 @@ type BoardWorkspace = { id?: string; name?: string; path?: string; branch?: stri
 type BoardLedgerRow = SessionRow & { workspaceId?: string | null; workspacePath?: string | null }
 export type BoardTopologyInput = BoardQuery & { ledger: BoardLedgerRow[]; workspaces?: BoardWorkspace[]; liveAgents?: unknown[]; worktreePs?: unknown; workerList?: unknown; settings?: Pick<GlobalSettings, 'tpsYellowMin' | 'tpsGreenMin' | 'tpsBlueMin' | 'tpsRainbowMin' | 'contextRedlinePct'> & { tpsGaugeMax?: number; maxContextTokens?: number; maxTurnsInterval?: number }; windowState?: BoardWindowState; generatedAt?: number }
 type Entry = Record<string, unknown>
-const DEFAULT_WINDOW: BoardWindowState = { visible: false, drawerState: 'closed', pinned: false, handleArmed: false, width: 650, bounds: null }
+const DEFAULT_WINDOW: BoardWindowState = { visible: false, drawerState: 'closed', pinned: false, handleArmed: false, width: 0, height: 0, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, bounds: null }
+function normalizeWindowState(raw: BoardWindowState | undefined): BoardWindowState {
+  const saved = raw ?? {}
+  const height = typeof saved.height === 'number' && Number.isSafeInteger(saved.height) && saved.height >= 240 && saved.height <= 100000
+    ? saved.height : 0
+  return { ...DEFAULT_WINDOW, ...saved, height: height === 420 ? 0 : height,
+    dockMode: saved.dockMode === 'vertical' ? 'vertical' : 'horizontal',
+    directionByMode: { horizontal: saved.directionByMode?.horizontal === 'tb' ? 'tb' : 'lr', vertical: saved.directionByMode?.vertical === 'tb' ? 'tb' : 'lr' } }
+}
 const entry = (value: unknown): Entry => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Entry : {}
 const stringValue = (value: unknown, fallback = ''): string => typeof value === 'string' && value.trim() ? value.trim() : fallback
 const numberValue = (value: unknown, fallback = 0): number => typeof value === 'number' && Number.isFinite(value) ? value : fallback
@@ -89,7 +97,6 @@ function addSession(counts: BoardCounts, row: BoardSessionNode, visible: boolean
 export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnapshot {
   const { settings, generatedAt = Date.now() } = input
   const lookup = boardIndex(input)
-  const idleLimit = Math.max(1, Math.floor(numberValue(input.idleLimit, 6)))
   const maxContext = Math.max(1, numberValue(settings?.maxContextTokens, 150000))
   const maxTurns = Math.max(1, numberValue(settings?.maxTurnsInterval, 40))
   const online = input.ledger.filter(row => boardOnline(row, generatedAt))
@@ -150,9 +157,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
     }
     const status = statusFor(row)
     const session = toBoardSession(row, rootId, nodeId, settings, row.effectiveRule?.maxContextTokens ?? maxContext, row.effectiveRule?.maxTurnsInterval ?? maxTurns)
-    const limit = Math.max(idleLimit, Math.floor(numberValue(input.expandedLimits?.[nodeId])))
-    const show = status !== 'idle' || (input.scope === 'all' && tree.idleCount < limit)
-    if (!show && input.scope === 'all') tree.hiddenIdleCount++
+    const show = true
     if (status !== 'idle') tree.isActive = true
     session.botName = botName
     addSession(tree, session, show)
@@ -166,7 +171,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   }
 
   for (const [id, tree] of worktrees) {
-    if (input.scope !== 'all' && !tree.isActive) { worktrees.delete(id); continue }
+    // The default board shows every online session, including idle chats.
     const bot = bots.get(tree.rootId)
     if (bot) {
       bot.managedWorktreeCount++
@@ -182,7 +187,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   const hub: BoardHubNode = { id: 'hub:orca', title: 'Orca 运行中枢', ...counts, botCount: bots.size,
     standaloneWorktreeCount: standaloneWorktrees.length, managedWorktreeCount: managedWorktrees.length,
     loadRatio: Math.max(0, Math.min(1, counts.totalActiveTps / Math.max(1, gaugeMax))) }
-  return { generatedAt, windowState: { ...DEFAULT_WINDOW, ...input.windowState }, sessions, counts: {
+  return { generatedAt, windowState: normalizeWindowState(input.windowState), sessions, counts: {
     running: counts.runningCount, waiting: counts.waitingCount, idle: counts.idleCount, foldedIdle: counts.foldedIdleCount, totalActiveTps: counts.totalActiveTps
   }, orcaHub: hub, bots: [...bots.values()].sort((a, b) => b.runningCount - a.runningCount || b.waitingCount - a.waitingCount || a.botName.localeCompare(b.botName)),
     standaloneWorktrees, managedWorktrees }

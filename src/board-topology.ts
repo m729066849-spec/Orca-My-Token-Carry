@@ -133,6 +133,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   const sessions: BoardSessionNode[] = []
   const counts = emptyCounts()
   const sortRank = { running: 0, waiting_idle: 1, idle: 2 }
+  const activityByWorktree = new Map<string, number>(), activityByBot = new Map<string, number>()
   const ordered = [...online].sort((a, b) => sortRank[statusFor(a)] - sortRank[statusFor(b)] || b.updatedAt - a.updatedAt)
   for (const row of ordered) {
     const info = infos.get(row)!
@@ -156,6 +157,9 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
       bots.set(rootId, bot)
     }
     const status = statusFor(row)
+    const activityAt = numberValue(row.updatedAt)
+    activityByWorktree.set(nodeId, Math.max(activityByWorktree.get(nodeId) ?? 0, activityAt))
+    if (botName) activityByBot.set(botName, Math.max(activityByBot.get(botName) ?? 0, activityAt))
     const session = toBoardSession(row, rootId, nodeId, settings, row.effectiveRule?.maxContextTokens ?? maxContext, row.effectiveRule?.maxTurnsInterval ?? maxTurns)
     const show = true
     if (status !== 'idle') tree.isActive = true
@@ -179,16 +183,21 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
     }
   }
   for (const [id, bot] of bots) if (!bot.managedWorktreeCount) bots.delete(id)
-  const standaloneWorktrees = [...worktrees.values()].filter(tree => tree.isStandalone)
-    .sort((a, b) => a.repoName.localeCompare(b.repoName) || a.branchLabel.localeCompare(b.branchLabel))
+  const nodeRank = (node: BoardWorktreeNode): number => node.runningCount > 0 ? 0 : node.waitingCount > 0 ? 1 : 2
+  const compareWorktrees = (a: BoardWorktreeNode, b: BoardWorktreeNode): number =>
+    nodeRank(a) - nodeRank(b) || (activityByWorktree.get(b.id) ?? 0) - (activityByWorktree.get(a.id) ?? 0) ||
+    a.repoName.localeCompare(b.repoName) || a.branchLabel.localeCompare(b.branchLabel)
+  const standaloneWorktrees = [...worktrees.values()].filter(tree => tree.isStandalone).sort(compareWorktrees)
   const managedWorktrees = [...worktrees.values()].filter(tree => !tree.isStandalone)
-    .sort((a, b) => a.parentBotId!.localeCompare(b.parentBotId!) || Number(b.isActive) - Number(a.isActive) || a.repoName.localeCompare(b.repoName) || a.branchLabel.localeCompare(b.branchLabel))
+    .sort((a, b) => a.parentBotId!.localeCompare(b.parentBotId!) || compareWorktrees(a, b))
   const gaugeMax = numberValue(settings?.tpsGaugeMax, 480)
   const hub: BoardHubNode = { id: 'hub:orca', title: 'Orca 运行中枢', ...counts, botCount: bots.size,
     standaloneWorktreeCount: standaloneWorktrees.length, managedWorktreeCount: managedWorktrees.length,
     loadRatio: Math.max(0, Math.min(1, counts.totalActiveTps / Math.max(1, gaugeMax))) }
   return { generatedAt, windowState: normalizeWindowState(input.windowState), sessions, counts: {
     running: counts.runningCount, waiting: counts.waitingCount, idle: counts.idleCount, foldedIdle: counts.foldedIdleCount, totalActiveTps: counts.totalActiveTps
-  }, orcaHub: hub, bots: [...bots.values()].sort((a, b) => b.runningCount - a.runningCount || b.waitingCount - a.waitingCount || a.botName.localeCompare(b.botName)),
+  }, orcaHub: hub, bots: [...bots.values()].sort((a, b) =>
+    (a.runningCount > 0 ? 0 : a.waitingCount > 0 ? 1 : 2) - (b.runningCount > 0 ? 0 : b.waitingCount > 0 ? 1 : 2) ||
+    (activityByBot.get(b.botName) ?? 0) - (activityByBot.get(a.botName) ?? 0) || a.botName.localeCompare(b.botName)),
     standaloneWorktrees, managedWorktrees }
 }

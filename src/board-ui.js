@@ -35,6 +35,11 @@
     for (const tree of trees.values()) if (tree.row.parentBotId) bots.get(tree.row.parentBotId)?.children.push(tree)
     for (const row of data.sessions) trees.get(row.worktreeNodeId)?.sessions.push(row)
     const forest = [...bots.values(), ...[...trees.values()].filter(tree => !tree.row.parentBotId)], queue = [...forest]
+    const activityAt = new Map()
+    for (const row of data.sessions) {
+      const activity = Number(row.updatedAt) || 0
+      for (const key of [row.worktreeNodeId, row.rootId]) if (key) activityAt.set(key, Math.max(activityAt.get(key) || 0, activity))
+    }
     for (const node of queue) for (const child of node.children) queue.push(child)
     const span = children => children.reduce((sum, child) => sum + child.span + gap, -gap)
     for (let i = queue.length - 1; i >= 0; i--) {
@@ -45,6 +50,16 @@
       node.status = node.row.runningCount || node.children.some(c => c.status === 'running') ? 'running'
         : node.row.waitingCount || node.children.some(c => c.status === 'waiting_idle') ? 'waiting_idle' : 'idle'
     }
+    const rootRank = node => node.status === 'running' ? 0 : node.status === 'waiting_idle' ? 1 : 2
+    const rootBefore = (a, b) => rootRank(a) - rootRank(b) || (activityAt.get(b.key) || 0) - (activityAt.get(a.key) || 0) ||
+      String(a.row.botName || a.row.repoName || '').localeCompare(String(b.row.botName || b.row.repoName || ''))
+    const orderedRoots = []
+    for (const root of forest) {
+      let index = orderedRoots.length
+      while (index > 0 && rootBefore(root, orderedRoots[index - 1]) < 0) index--
+      orderedRoots.splice(index, 0, root)
+    }
+    forest.splice(0, forest.length, ...orderedRoots)
     const output = [], edges = [], byKey = new Map()
     let height = 0, left = 0
     function place(node, x, y, parent, lane) {
@@ -70,9 +85,10 @@
       node.sessions.forEach((row, i) => {
         const col = x + i % node.columns * (sessionCross + gap), line = Math.floor(i / node.columns)
         const sessionWidth = horizontal ? cardHeight : 296, sessionHeight = sessionDepth
-        place({ kind: 'session', row, key: 'session:' + row.key, width: sessionWidth, height: sessionHeight,
-          displayWidth: 296, displayHeight: cardHeight, status: row.boardStatus }, col,
-          top + line * (sessionHeight + gap), node, line ? col + sessionCross + gap : null)
+        const session = { kind: 'session', row, key: 'session:' + row.key, width: sessionWidth, height: sessionHeight,
+          displayWidth: 296, displayHeight: cardHeight, status: row.boardStatus }
+        place(session, col, top + line * (sessionHeight + gap), node, line ? col + sessionCross + gap : null)
+        if (!node.firstSession) node.firstSession = session
       })
       if (node.columns && node.row.hiddenIdleCount) {
         place({ kind: 'more', key: 'more:' + node.row.id, row: node.row,
@@ -83,6 +99,11 @@
       }
     }
     if (horizontal) {
+      for (let i = queue.length - 1; i >= 0; i--) {
+        const node = queue[i]
+        const anchor = node.kind === 'worktree' ? node.firstSession : node.children[0] || node.firstSession
+        if (anchor) node.x = anchor.x
+      }
       let top = Infinity
       for (const item of output) {
         const x = item.x; item.x = item.y; item.y = x
@@ -739,9 +760,19 @@
   }
 
   function safeInsets() {
-    if (dockMode === 'vertical') return { left: 176, top: 12 }
+    if (dockMode === 'vertical') return { left: 176, top: 20 }
     const height = hubCard?.el.offsetHeight || 94
     return { left: 12, top: Math.max(116, height + 22) }
+  }
+
+  function focusComfortView(inset, availableWidth, availableHeight, overview = false) {
+    if (direction === 'lr' && !overview) {
+      panX = dockMode === 'vertical' ? inset.left : inset.left + 12
+      panY = dockMode === 'vertical' ? inset.top : inset.top + 8
+      return
+    }
+    panX = inset.left + Math.max(0, (availableWidth - layout.width * scale) / 2)
+    panY = inset.top + Math.max(0, (availableHeight - layout.height * scale) / 2)
   }
 
   function fitToView(overview = false) {
@@ -752,15 +783,10 @@
     mountHub(layout.hub)
     const inset = safeInsets(), availableWidth = Math.max(1, w - inset.left - 24), availableHeight = Math.max(1, h - inset.top - 24)
     const available = () => Math.min(availableWidth / Math.max(1, layout.width), availableHeight / Math.max(1, layout.height))
-    if (!overview && direction === 'lr') scale = Math.max(0.78, Math.min(1, availableWidth / Math.max(1, layout.width)))
+    const comfortMin = dockMode === 'vertical' ? 0.85 : 0.82
+    if (!overview && direction === 'lr') scale = Math.max(comfortMin, Math.min(1, availableWidth / Math.max(1, layout.width)))
     else scale = Math.max(overview ? 0.34 : 0.78, Math.min(1, available()))
-    if (direction === 'lr' && !overview) {
-      panX = inset.left + 12
-      panY = inset.top + 8
-    } else {
-      panX = inset.left + Math.max(0, (availableWidth - layout.width * scale) / 2)
-      panY = inset.top + Math.max(0, (availableHeight - layout.height * scale) / 2)
-    }
+    focusComfortView(inset, availableWidth, availableHeight, overview)
     fitPending = false
     userViewportDirty = false
     viewport()

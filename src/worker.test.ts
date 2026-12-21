@@ -517,7 +517,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.9.5')
+  assert.equal(manifest.version, '0.9.6')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.300')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -1821,10 +1821,12 @@ test('remote metadata keeps host-qualified workspace identity and placement stat
   assert.equal(parsed[0]?.placementCount, 1)
 
   const remoteWorkspaces = [workspaces[0], { id: 'remote-ws', hostId: 'ssh:prod', path: '/srv/project', kind: 'folder', branch: 'main', name: 'prod-ssh' } as Workspace]
+  const board = fakeBoardWindowController()
   const { worker, host } = await createFixture({
     workspaces: remoteWorkspaces,
     liveAgents: [{ orcaSessionId: 'remote-live', kind: 'terminal', agent: 'claude', state: 'working', worktreeId: 'remote-ws', workspaceId: 'remote-ws', hostId: 'ssh:prod', workspace: 'prod-ssh', paneKey: 'remote-pane', terminalId: 'remote-terminal', title: '远程终端', updatedAt: 2000 }],
-    results: { 'terminal.focus': { focused: true } }
+    results: { 'terminal.focus': { focused: true } },
+    boardWindow: board.controller
   })
   try {
     const page = await worker.request('dispatch.get')
@@ -1834,7 +1836,8 @@ test('remote metadata keeps host-qualified workspace identity and placement stat
     assert.equal(row?.workspace, 'prod-ssh')
     assert.equal(row?.targetable, true)
     assert.equal((await worker.request('dispatch.openSession', { key: row.key })).mode, 'focused_terminal')
-    assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'remote-terminal' }])
+    assert.equal((await worker.request('board.openNode', { kind: 'session', key: row.key })).mode, 'focused_terminal')
+    assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'remote-terminal' }, { terminalId: 'remote-terminal' }])
   } finally {
     await worker.deactivate()
   }
@@ -1853,6 +1856,26 @@ test('remote Chat with empty placement is visible but cannot claim a workspace j
     const opened = await worker.request('dispatch.openSession', { key: row.key })
     assert.equal(opened.ok, false)
     assert.equal(opened.reason, 'unavailable')
+    assert.equal(host.callsOf('workspace.open').length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('terminal focus reports success only when Host API confirms focused', async () => {
+  const remoteWorkspaces = [workspaces[0], { id: 'remote-ws-failed', hostId: 'ssh:prod', path: '/srv/failed', kind: 'folder', branch: 'main', name: 'prod-failed' } as Workspace]
+  const { worker, host } = await createFixture({
+    workspaces: remoteWorkspaces,
+    liveAgents: [{ orcaSessionId: 'remote-terminal-failed', kind: 'terminal', agent: 'claude', state: 'working', worktreeId: 'remote-ws-failed', workspaceId: 'remote-ws-failed', hostId: 'ssh:prod', workspace: 'prod-failed', paneKey: 'remote-pane-failed', terminalId: 'remote-terminal-failed', title: '聚焦失败终端', updatedAt: 2000 }],
+    results: { 'terminal.focus': { focused: false } }
+  })
+  try {
+    const page = await worker.request('dispatch.get')
+    const row = page.sessions.find((item: any) => item.orcaSessionId === 'remote-terminal-failed')
+    const opened = await worker.request('dispatch.openSession', { key: row.key })
+    assert.equal(opened.ok, false)
+    assert.equal(opened.reason, 'target_unavailable')
+    assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'remote-terminal-failed' }])
     assert.equal(host.callsOf('workspace.open').length, 0)
   } finally {
     await worker.deactivate()

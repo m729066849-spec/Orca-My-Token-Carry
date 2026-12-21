@@ -602,6 +602,7 @@ export function createMcpHubServer(options = {}) {
 
   let actualPort = requestedPort
   let closed = false
+  let closing = false
   let closingPromise = null
   let workerGraceTimer = null
   let sentinelTimer = null
@@ -611,6 +612,7 @@ export function createMcpHubServer(options = {}) {
 
   /** @type {Map<string, any>} */
   const pool = new Map()
+  const children = new Set()
   const sockets = new Set()
 
   function createEntry(spec) {
@@ -869,7 +871,6 @@ export function createMcpHubServer(options = {}) {
 
   function killAllChildrenSync() {
     for (const entry of pool.values()) {
-      const child = entry.child
       entry.child = null
       entry.pid = null
       entry.initPromise = null
@@ -877,10 +878,39 @@ export function createMcpHubServer(options = {}) {
       entry.toolsCache = null
       entry.state = 'shared_hibernated'
       rejectAllPending(entry, -32000, 'MCP 共享中枢已停止')
-      if (child) {
-        try { child.kill('SIGKILL') } catch {}
-      }
     }
+    // Include children detached from pool entries by hibernation or removal.
+    for (const child of children) {
+      try { child.kill('SIGKILL') } catch {}
+    }
+  }
+
+  function waitForChildren() {
+    if (!children.size) return Promise.resolve()
+    return new Promise(resolveChildren => {
+      const listeners = new Map()
+      const finish = () => {
+        clearTimeout(timer)
+        for (const [child, listener] of listeners) {
+          child.off('close', listener)
+          child.stdin?.destroy()
+          child.stdout?.destroy()
+          child.stderr?.destroy()
+          child.unref()
+        }
+        listeners.clear()
+        resolveChildren()
+      }
+      const timer = setTimeout(finish, 1800)
+      for (const child of children) {
+        const onClose = () => {
+          listeners.delete(child)
+          if (!listeners.size) finish()
+        }
+        listeners.set(child, onClose)
+        child.once('close', onClose)
+      }
+    })
   }
 
   async function hibernateEntry(entry, _reason = 'manual') {
@@ -959,6 +989,8 @@ export function createMcpHubServer(options = {}) {
       cwd: entry.cwd,
       windowsHide: true
     })
+    children.add(child)
+    child.once('close', () => children.delete(child))
 
     entry.child = child
     entry.pid = child.pid ?? null
@@ -974,11 +1006,13 @@ export function createMcpHubServer(options = {}) {
     captureHubStderr(child.stderr, message => log(message), `upstream ${entry.id}`)
 
     child.on('error', err => {
+      if (closing) return
       log(`upstream ${entry.id} process error: ${err.stack ?? err.message}`)
       handleChildCrash(entry, child, `MCP 子进程启动失败: ${err.message}`)
     })
 
     child.on('exit', (code, sig) => {
+      if (closing) return
       log(`upstream ${entry.id} exited (code=${code}, signal=${sig})`)
       handleChildCrash(entry, child, `MCP 子进程异常退出 (code=${code ?? 'null'}, signal=${sig ?? 'none'})`)
     })
@@ -1246,9 +1280,10 @@ export function createMcpHubServer(options = {}) {
     }
 
     if (pathname === '/internal/worker-attached') {
-      if (typeof body?.ledgerPath === 'string' && typeof body?.lockPath === 'string' && typeof body?.logPath === 'string') {
+      if (!closing && typeof body?.ledgerPath === 'string' && typeof body?.lockPath === 'string' && typeof body?.logPath === 'string') {
         ledgerPath = body.ledgerPath
         lockPath = body.lockPath
+        log.close()
         log = createHubLogger(body.logPath, [capabilityToken, adminToken])
       }
       if (workerGraceTimer) {
@@ -1537,6 +1572,8 @@ export function createMcpHubServer(options = {}) {
 
   async function close() {
     if (closingPromise) return closingPromise
+    closing = true
+    log.close()
     closingPromise = (async () => {
       closed = true
       stopTimers()
@@ -1547,14 +1584,15 @@ export function createMcpHubServer(options = {}) {
         }
         entry.sseClients.clear()
       }
+      const childrenClosed = waitForChildren()
       killAllChildrenSync()
       for (const socket of sockets) {
         try { socket.destroy() } catch {}
       }
       sockets.clear()
-      await new Promise(resolveClose => {
+      await Promise.all([childrenClosed, new Promise(resolveClose => {
         server.close(() => resolveClose())
-      })
+      })])
     })()
     return closingPromise
   }

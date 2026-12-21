@@ -2261,7 +2261,7 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
       restoreMcpHubLedgerSync(ledgerPath)
     }
     const baseLedger = readLedger()
-    const preservedEntries = [...baseLedger.entries]
+    const preservedEntries = baseLedger.entries.map(entry => ({ ...entry }))
 
     type PendingFilePatch = {
       format: 'json' | 'toml'
@@ -2276,17 +2276,8 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
     for (const group of groups) {
       if (group.classification !== 'poolable' || !group.enabled) continue
       for (const src of group.sources) {
-        const expectedUrl = `http://127.0.0.1:${daemon.port}/mcp/${currentDaemon.token}/${group.id}`
-        const currentUrl = src.def.url?.trim() ?? ''
-        const alreadyTargetsDaemon = src.patchedByHub && currentUrl === expectedUrl &&
-          baseLedger.entries.some(e =>
-            normalizePathCompare(e.configPath) === normalizePathCompare(src.configPath) &&
-            e.serverKey === src.serverKey &&
-            (e.jsonContainer ?? 'root') === (src.jsonContainer ?? 'root') &&
-            (e.projectKey ?? null) === (src.projectKey ?? null)
-          )
-        if (alreadyTargetsDaemon) continue
-
+        // src.def can be the ledger's native stdio backup. Compare the fully
+        // rendered target with fresh disk bytes below, including auth and route.
         const fileBucket = patchesByFile.get(src.configPath) ?? {
           format: src.format,
           sources: []
@@ -2379,6 +2370,65 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
     }
 
     const combinedEntries = [...preservedEntries, ...newLedgerEntries]
+    const pendingWrites = new Map<string, Buffer>()
+    for (const [configPath, patchSpec] of patchesByFile) {
+      const cached = fileCache.get(configPath)!
+      let nextText: string
+      if (patchSpec.format === 'toml') {
+        let working = cached.rawText
+        const bom = working.startsWith('\uFEFF') ? '\uFEFF' : ''
+        const eol = detectEol(working.slice(bom.length))
+        for (const { group, src } of patchSpec.sources) {
+          const url = `http://127.0.0.1:${daemon.port}/mcp/${currentDaemon.token}/${group.id}`
+          const block = buildCodexPatchedTomlBlock(src.serverKey, url, currentDaemon.token, eol)
+          working = patchCodexMcpServerInToml(working, src.serverKey, block)
+        }
+        nextText = working
+      } else {
+        const bom = cached.rawText.startsWith('\uFEFF') ? '\uFEFF' : ''
+        const body = cached.rawText.slice(bom.length)
+        const eol = detectEol(body)
+        const indent = detectJsonIndent(body)
+        const trailing = body.endsWith('\n') ? eol : ''
+        const doc = (body.trim() ? JSON.parse(body) : {}) as Record<string, unknown>
+
+        for (const { group, src } of patchSpec.sources) {
+          const url = `http://127.0.0.1:${daemon.port}/mcp/${currentDaemon.token}/${group.id}`
+          const payload = src.client === 'claude'
+            ? { type: 'http', url, headers: { Authorization: `Bearer ${currentDaemon.token}` } }
+            : { url, headers: { Authorization: `Bearer ${currentDaemon.token}` } }
+
+          if (src.jsonContainer === 'project' && src.projectKey) {
+            if (!isRecord(doc.projects)) doc.projects = {}
+            const projects = doc.projects as Record<string, unknown>
+            if (!isRecord(projects[src.projectKey])) projects[src.projectKey] = {}
+            const proj = projects[src.projectKey] as Record<string, unknown>
+            if (!isRecord(proj.mcpServers)) proj.mcpServers = {}
+            ;(proj.mcpServers as Record<string, unknown>)[src.serverKey] = payload
+          } else {
+            if (!isRecord(doc.mcpServers)) doc.mcpServers = {}
+            ;(doc.mcpServers as Record<string, unknown>)[src.serverKey] = payload
+          }
+        }
+        nextText = bom + JSON.stringify(doc, null, indent).replace(/\n/g, eol) + trailing
+      }
+
+      const nextBytes = Buffer.from(nextText, 'utf8')
+      const nextHash = sha256Hex(nextBytes)
+      if (!nextBytes.equals(cached.rawBytes)) pendingWrites.set(configPath, nextBytes)
+      for (const entry of combinedEntries) {
+        if (normalizePathCompare(entry.configPath) === normalizePathCompare(configPath) && entry.patchedSha256 !== nextHash) {
+          entry.patchedSha256 = nextHash
+          entry.updatedAt = now()
+        }
+      }
+    }
+
+    if (!pendingWrites.size && baseLedger.state === 'applied' && baseLedger.port === daemon.port &&
+      JSON.stringify(combinedEntries) === JSON.stringify(baseLedger.entries)) {
+      return 0
+    }
+
     writeLedgerSync({
       version: 1,
       state: 'applying',
@@ -2387,61 +2437,11 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
       entries: combinedEntries
     })
 
-    let modifiedCount = 0
     try {
-      for (const [configPath, patchSpec] of patchesByFile) {
+      for (const [configPath, nextBytes] of pendingWrites) {
         const cached = fileCache.get(configPath)!
-        let nextText: string
-        if (patchSpec.format === 'toml') {
-          let working = cached.rawText
-          const bom = working.startsWith('\uFEFF') ? '\uFEFF' : ''
-          const eol = detectEol(working.slice(bom.length))
-          for (const { group, src } of patchSpec.sources) {
-            const url = `http://127.0.0.1:${daemon.port}/mcp/${currentDaemon.token}/${group.id}`
-            const block = buildCodexPatchedTomlBlock(src.serverKey, url, currentDaemon.token, eol)
-            working = patchCodexMcpServerInToml(working, src.serverKey, block)
-          }
-          nextText = working
-        } else {
-          const bom = cached.rawText.startsWith('\uFEFF') ? '\uFEFF' : ''
-          const body = cached.rawText.slice(bom.length)
-          const eol = detectEol(body)
-          const indent = detectJsonIndent(body)
-          const trailing = body.endsWith('\n') ? eol : ''
-          const doc = (body.trim() ? JSON.parse(body) : {}) as Record<string, unknown>
-
-          for (const { group, src } of patchSpec.sources) {
-            const url = `http://127.0.0.1:${daemon.port}/mcp/${currentDaemon.token}/${group.id}`
-            const payload = src.client === 'claude'
-              ? { type: 'http', url, headers: { Authorization: `Bearer ${currentDaemon.token}` } }
-              : { url, headers: { Authorization: `Bearer ${currentDaemon.token}` } }
-
-            if (src.jsonContainer === 'project' && src.projectKey) {
-              if (!isRecord(doc.projects)) doc.projects = {}
-              const projects = doc.projects as Record<string, unknown>
-              if (!isRecord(projects[src.projectKey])) projects[src.projectKey] = {}
-              const proj = projects[src.projectKey] as Record<string, unknown>
-              if (!isRecord(proj.mcpServers)) proj.mcpServers = {}
-              ;(proj.mcpServers as Record<string, unknown>)[src.serverKey] = payload
-            } else {
-              if (!isRecord(doc.mcpServers)) doc.mcpServers = {}
-              ;(doc.mcpServers as Record<string, unknown>)[src.serverKey] = payload
-            }
-          }
-          nextText = bom + JSON.stringify(doc, null, indent).replace(/\n/g, eol) + trailing
-        }
-
-        const nextBytes = Buffer.from(nextText, 'utf8')
-        const nextHash = sha256Hex(nextBytes)
-        selfWrittenHashes.set(normalizePathCompare(configPath), nextHash)
+        selfWrittenHashes.set(normalizePathCompare(configPath), sha256Hex(nextBytes))
         await writeFileAtomicAsync(configPath, nextBytes, cached.rawBytes, cached.mode)
-        for (const entry of combinedEntries) {
-          if (normalizePathCompare(entry.configPath) === normalizePathCompare(configPath)) {
-            entry.patchedSha256 = nextHash
-            entry.updatedAt = now()
-          }
-        }
-        modifiedCount++
       }
 
       writeLedgerSync({
@@ -2451,7 +2451,7 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
         updatedAt: now(),
         entries: combinedEntries
       })
-      return modifiedCount
+      return pendingWrites.size
     } catch (error) {
       restoreMcpHubLedgerSync(ledgerPath)
       throw error

@@ -1,5 +1,5 @@
 import { createHook } from 'node:async_hooks'
-import { readdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
+import { readdirSync, readFileSync, utimesSync, watch, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { link, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
@@ -7824,10 +7824,18 @@ test('v0.8.0 mcp-hub-manager 3-client scan/patch, smart exemptions, WAL surgical
       assert.equal(state.ledgerState, 'applied')
       assert.equal(state.summary.daemonOnline, true)
       assert.ok(state.summary.ledgerBackedUpCount >= 4)
-      const clientBeforeRepeat = await readFile(claudePath)
-      const repeatedState = await mgr.rescan({ applyTakeover: true })
-      assert.equal(repeatedState.ledgerState, 'applied')
-      assert.deepEqual(await readFile(claudePath), clientBeforeRepeat)
+      const trackedPaths = [claudePath, codexPath, agyPath, ledgerPath]
+      const beforeRepeat = await Promise.all(trackedPaths.map(path => readFile(path)))
+      const t0 = new Date('2001-01-01T00:00:00.000Z')
+      for (const path of trackedPaths) utimesSync(path, t0, t0)
+      for (let scan = 0; scan < 4; scan++) {
+        const repeatedState = await mgr.rescan({ applyTakeover: true })
+        assert.equal(repeatedState.ledgerState, 'applied')
+        for (const [index, path] of trackedPaths.entries()) {
+          assert.deepEqual(await readFile(path), beforeRepeat[index])
+          assert.equal((await stat(path)).mtimeMs, t0.getTime(), `Unnecessary write to ${path}`)
+        }
+      }
       assert.match((JSON.parse(await readFile(claudePath, 'utf8')).mcpServers['shared-ssh'] as { url: string }).url, new RegExp(`/mcp/${mockToken}/`))
 
       // Zero secret leakage in UI preview fields
@@ -7899,6 +7907,144 @@ test('v0.8.0 mcp-hub-manager 3-client scan/patch, smart exemptions, WAL surgical
     }
   } finally {
     await rm(sandboxDir, { recursive: true, force: true })
+  }
+})
+
+test('MCP WAL takeover preserves every config and ledger mtime across scans and a real Hub restart, and repairs drift precisely', async () => {
+  type TestHub = {
+    start(): Promise<{ port: number; token: string; adminToken: string }>
+    close(): Promise<void>
+  }
+  const hubModuleUrl = pathToFileURL(join(process.cwd(), 'mcp', 'omtc-mcp-hub.mjs')).href
+  const { createMcpHubServer } = await import(hubModuleUrl) as {
+    createMcpHubServer(options: Record<string, unknown>): TestHub
+  }
+  const root = await mkdtemp(join(tmpdir(), 'omtc-hub-wal-mtime-'))
+  const dataDir = join(root, 'canonical')
+  const ledgerPath = join(dataDir, 'mcp-hub-backup-ledger.json')
+  const claudePath = join(root, 'claude.json')
+  const codexPath = join(root, 'config.toml')
+  const agyPath = join(root, 'agy.json')
+  const configPaths = [claudePath, codexPath, agyPath]
+  const trackedPaths = [...configPaths, ledgerPath]
+  const native = { command: 'npx', args: ['-y', '@fixture/shared-mcp'] }
+  const t0 = new Date('2001-01-01T00:00:00.000Z')
+  let hub: TestHub | null = null
+  let port = 0
+  const spawnedTokens: string[] = []
+  const makeManager = () => createMcpHubManager({
+    settings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, mcpHubEnabled: true, mcpHubAutoTakeover: true, mcpHubPort: port }),
+    enableBackground: false,
+    dataDir,
+    claudeConfigPath: claudePath,
+    codexConfigPath: codexPath,
+    codexAccountsDir: null,
+    agyConfigPath: agyPath,
+    agyPluginsDir: null,
+    workspaceRoots: () => [],
+    processSnapshot: async () => [],
+    resolveOrcaPid: async () => process.pid,
+    spawnDaemon: async spec => {
+      hub = createMcpHubServer({
+        port, dataDir, token: spec.env.OMTC_HUB_TOKEN, adminToken: spec.env.OMTC_HUB_ADMIN_TOKEN,
+        idleCheckIntervalMs: 600000
+      })
+      const started = await hub.start()
+      port = started.port
+      spawnedTokens.push(started.token)
+      return { pid: process.pid, ...started }
+    }
+  })
+  const markTimes = () => {
+    for (const path of trackedPaths) utimesSync(path, t0, t0)
+  }
+  const assertTimes = async (changedPaths: string[] = []) => {
+    for (const path of trackedPaths) {
+      const mtime = (await stat(path)).mtimeMs
+      if (changedPaths.includes(path)) assert.ok(mtime > t0.getTime(), `Expected write to ${path}`)
+      else assert.equal(mtime, t0.getTime(), `Unnecessary write to ${path}`)
+    }
+  }
+  let mgr = makeManager()
+  try {
+    await writeFile(claudePath, JSON.stringify({ mcpServers: { shared: native }, projects: { fixture: { mcpServers: { project: native } } } }, null, 2) + '\n')
+    await writeFile(codexPath, ['# fixture', '[mcp_servers.shared]', 'command = ' + JSON.stringify(native.command), 'args = ' + JSON.stringify(native.args), ''].join('\r\n'))
+    await writeFile(agyPath, JSON.stringify({ mcpServers: { shared: native }, theme: 'fixture' }, null, 2) + '\n')
+    assert.equal((await mgr.rescan({ applyTakeover: true })).ledgerState, 'applied')
+    const expectedConfigs = await Promise.all(configPaths.map(path => readFile(path, 'utf8')))
+    const expectedLedger = await readFile(ledgerPath)
+    markTimes()
+    for (let scan = 0; scan < 4; scan++) {
+      await mgr.rescan({ applyTakeover: true })
+      await assertTimes()
+      assert.deepEqual(await readFile(ledgerPath), expectedLedger)
+    }
+
+    mgr.dispose()
+    await hub!.close()
+    hub = null
+    mgr = makeManager()
+    for (let scan = 0; scan < 4; scan++) {
+      await mgr.rescan({ applyTakeover: true })
+      await assertTimes()
+      assert.deepEqual(await readFile(ledgerPath), expectedLedger)
+    }
+    assert.equal(spawnedTokens.length, 2)
+    assert.equal(spawnedTokens[1], spawnedTokens[0])
+    // Let real fs.watch debounce callbacks run as well as explicit rescans.
+    await delay(2200)
+    await mgr.rescan({ applyTakeover: true })
+    await assertTimes()
+
+    const driftedClaude = JSON.parse(expectedConfigs[0])
+    driftedClaude.mcpServers.shared.url = `http://127.0.0.1:1/mcp/${'d'.repeat(48)}/wrong-route`
+    const wrongAuthClaude = JSON.parse(expectedConfigs[0])
+    wrongAuthClaude.projects.fixture.mcpServers.project.headers.Authorization = 'Bearer stale'
+    const nativeAgy = JSON.parse(expectedConfigs[2])
+    nativeAgy.mcpServers.shared = native
+    const driftCases = [
+      { path: claudePath, text: JSON.stringify(driftedClaude, null, 2) + '\n' },
+      { path: claudePath, text: JSON.stringify(wrongAuthClaude, null, 2) + '\n' },
+      { path: codexPath, text: expectedConfigs[1].replace(`Bearer ${spawnedTokens[0]}`, 'Bearer stale') },
+      { path: agyPath, text: JSON.stringify(nativeAgy, null, 2) + '\n' }
+    ]
+    for (const drift of driftCases) {
+      await writeFile(drift.path, drift.text)
+      markTimes()
+      assert.equal((await mgr.rescan({ applyTakeover: true })).ledgerState, 'applied')
+      await assertTimes([drift.path, ledgerPath])
+      for (const [index, path] of configPaths.entries()) {
+        assert.equal(await readFile(path, 'utf8'), expectedConfigs[index])
+      }
+      const ledger = JSON.parse(await readFile(ledgerPath, 'utf8'))
+      for (const entry of ledger.entries) {
+        assert.equal(entry.patchedSha256, createHash('sha256').update(await readFile(entry.configPath)).digest('hex'))
+      }
+      markTimes()
+      await mgr.rescan({ applyTakeover: true })
+      await assertTimes()
+    }
+
+    // A stale hash or non-applied ledger requires only ledger writes.
+    for (const field of ['hash', 'state']) {
+      const ledger = JSON.parse(await readFile(ledgerPath, 'utf8'))
+      if (field === 'hash') ledger.entries[0].patchedSha256 = 'stale-hash'
+      else ledger.state = 'native'
+      await writeFile(ledgerPath, JSON.stringify(ledger, null, 2) + '\n')
+      markTimes()
+      await mgr.rescan({ applyTakeover: true })
+      await assertTimes([ledgerPath])
+      const repaired = JSON.parse(await readFile(ledgerPath, 'utf8'))
+      assert.equal(repaired.state, 'applied')
+      assert.notEqual(repaired.entries[0].patchedSha256, 'stale-hash')
+      markTimes()
+      await mgr.rescan({ applyTakeover: true })
+      await assertTimes()
+    }
+  } finally {
+    mgr.dispose()
+    await hub?.close()
+    await rm(root, { recursive: true, force: true })
   }
 })
 

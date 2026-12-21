@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Readable } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { resolvePluginDataPaths } from './plugin-data-paths.mjs'
 import { isHubToken, loadHubToken, migrateHubLedger } from './mcp-hub-state.mjs'
@@ -141,6 +143,33 @@ test('public health is minimal and preserves origin and preflight rejection', as
   } finally { await hub.close() }
 })
 
+test('closed logger ignores late stderr and never recreates its removed directory', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'omtc-hub-log-close-'))
+  const logPath = join(root, 'canonical', 'mcp-hub.log')
+  const stderr = new PassThrough()
+  const log = createHubLogger(logPath)
+  try {
+    log('before close')
+    captureHubStderr(stderr, log, 'fixture')
+    stderr.write('buffered before close')
+    log.close()
+    log.close()
+    await rm(join(root, 'canonical'), { recursive: true })
+    // A closed logger must return before even coercing its argument.
+    log({ toString() { throw new Error('closed logger evaluated a message') } })
+    const ended = once(stderr, 'end')
+    stderr.end(' and flushed after close\nlast partial line')
+    await ended
+    await delay(20)
+    assert.equal(existsSync(join(root, 'canonical')), false)
+  } finally {
+    log.close()
+    stderr.destroy()
+    await rm(root, { recursive: true, force: true })
+  }
+  assert.equal(existsSync(root), false)
+})
+
 test('a client URL remains valid across a clean Hub restart', async () => {
   const { createMcpHubServer } = await import('../mcp/omtc-mcp-hub.mjs')
   const root = await mkdtemp(join(tmpdir(), 'omtc-hub-restart-'))
@@ -148,6 +177,7 @@ test('a client URL remains valid across a clean Hub restart', async () => {
   const script = join(root, 'mock-server.mjs')
   const scriptBody = [
     "import { createInterface } from 'node:readline'",
+    "setInterval(() => process.stderr.write('fixture active' + String.fromCharCode(10)), 5)",
     "createInterface({ input: process.stdin }).on('line', line => {",
     "  const message = JSON.parse(line)",
     "  if (message.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 'mock', version: '1' } } }) + String.fromCharCode(10))",
@@ -164,6 +194,7 @@ test('a client URL remains valid across a clean Hub restart', async () => {
     const makeHub = () => createMcpHubServer({ port, dataDir, adminToken: 'c'.repeat(48), servers: [{ id: 'remote', command: process.execPath, args: [script], enabled: true }], idleCheckIntervalMs: 600000 })
     for (let run = 0; run < 2; run++) {
       const hub = makeHub()
+      let childPid
       try {
         await hub.start()
         const get = await fetch(savedUrl)
@@ -174,8 +205,15 @@ test('a client URL remains valid across a clean Hub restart', async () => {
           body: JSON.stringify({ jsonrpc: '2.0', id: run + 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } } })
         })
         assert.equal(post.status, 200)
+        childPid = hub.getSnapshot().servers[0].pid
+        assert.ok(childPid > 0)
+        // Removal detaches a child from the pool before its asynchronous exit.
+        if (run === 1) hub.syncPool([])
       } finally { await hub.close() }
+      assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' })
     }
     assert.equal(loadHubToken(dataDir), stable)
   } finally { await rm(root, { recursive: true, force: true }) }
+  await delay(50)
+  assert.equal(existsSync(root), false)
 })

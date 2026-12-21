@@ -29,8 +29,9 @@ export function prepareHubLog(path, incomingBytes = 8192) {
 }
 
 export function createHubLogger(path, secrets = []) {
-  return message => {
-    if (!path) return
+  let closed = false
+  const log = message => {
+    if (closed || !path) return
     // Redact the complete message before imposing a byte/line bound.
     const line = Buffer.from(new Date().toISOString() + ' ' + redactHubLog(message, secrets).replace(/\r/g, '') + '\n')
     const boundedLine = line.length > HUB_LOG_MAX_BYTES ? line.subarray(0, HUB_LOG_MAX_BYTES) : line
@@ -39,6 +40,8 @@ export function createHubLogger(path, secrets = []) {
       appendFileSync(path, boundedLine, { mode: 0o600 })
     } catch {}
   }
+  log.close = () => { closed = true }
+  return log
 }
 
 export function captureHubStderr(stream, log, label) {

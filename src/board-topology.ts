@@ -1,6 +1,6 @@
 import type { BoardBotNode, BoardCounts, BoardHubNode, BoardQuery, BoardSessionNode, BoardTopologySnapshot, BoardWindowState, BoardWorktreeNode, GlobalSettings, SessionRow } from './protocol'
 
-type BoardWorkspace = { id?: string; name?: string; path?: string; branch?: string | null; kind?: string; project?: string | null; botName?: string | null; botFolder?: string | null; isBotHome?: boolean; parentWorktreeId?: string | null }
+type BoardWorkspace = { id?: string; name?: string; path?: string; branch?: string | null; kind?: string; project?: string | null; botName?: string | null; botFolder?: string | null; isBotHome?: boolean; parentWorktreeId?: string | null; hostId?: string | null }
 type BoardLedgerRow = SessionRow & { workspaceId?: string | null; workspacePath?: string | null }
 export type BoardTopologyInput = BoardQuery & { ledger: BoardLedgerRow[]; workspaces?: BoardWorkspace[]; liveAgents?: unknown[]; worktreePs?: unknown; workerList?: unknown; settings?: Pick<GlobalSettings, 'tpsYellowMin' | 'tpsGreenMin' | 'tpsBlueMin' | 'tpsRainbowMin' | 'contextRedlinePct'> & { tpsGaugeMax?: number; maxContextTokens?: number; maxTurnsInterval?: number }; windowState?: BoardWindowState; generatedAt?: number }
 type Entry = Record<string, unknown>
@@ -18,8 +18,25 @@ const stringValue = (value: unknown, fallback = ''): string => typeof value === 
 const numberValue = (value: unknown, fallback = 0): number => typeof value === 'number' && Number.isFinite(value) ? value : fallback
 const nullableNumber = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null
 const nullableString = (value: unknown): string | null => typeof value === 'string' && value.trim() ? value.trim() : null
-const records = (value: unknown): Entry[] => { if (Array.isArray(value)) return value.map(entry); const root = entry(entry(value).result ?? value); for (const key of ['items', 'worktrees', 'workers']) if (Array.isArray(root[key])) return root[key]!.map(entry); return [] }
+const records = (value: unknown): Entry[] => {
+  if (Array.isArray(value)) return value.map(entry)
+  const root = entry(entry(value).result ?? value)
+  for (const key of ['items', 'worktrees', 'workers']) if (Array.isArray(root[key])) {
+    return root[key]!.map(item => ({
+      ...entry(item),
+      ...(root.hostId !== undefined && entry(item).hostId === undefined ? { hostId: root.hostId } : {}),
+      ...(root.workspaceId !== undefined && entry(item).workspaceId === undefined ? { workspaceId: root.workspaceId } : {}),
+      ...(root.workspace !== undefined && entry(item).workspace === undefined ? { workspace: root.workspace } : {})
+    }))
+  }
+  return []
+}
 const normalizedPath = (value: string | null): string => value ? value.replace(/\\/g, '/').replace(/\/$/, '').toLowerCase() : ''
+const normalizedHost = (value: unknown): string => stringValue(value).toLowerCase()
+const qualifiedId = (hostId: unknown, id: string): string => {
+  const host = normalizedHost(hostId)
+  return host && host !== 'local' ? `${host}:${id}` : id
+}
 function repoName(workspace: BoardWorkspace | undefined, path: string | null, label: string): string { const fromWorkspace = stringValue(workspace?.project) || stringValue(workspace?.name); if (fromWorkspace) return fromWorkspace; return (path?.replace(/\\/g, '/').replace(/\/$/, '').split('/').filter(Boolean).at(-1)) || label || 'workspace' }
 function agentName(value: unknown): 'antigravity' | 'codex' | 'claude' { const normalized = stringValue(value).toLowerCase(); if (normalized.includes('claude')) return 'claude'; if (normalized.includes('antigravity') || normalized.includes('agy')) return 'antigravity'; return 'codex' }
 export function boardOnline(row: SessionRow, now: number): boolean {
@@ -36,29 +53,34 @@ function indexBy<T>(items: T[], key: (row: T) => string) {
   return result
 }
 
-type WorktreeInfo = { id: string; path: string | null; repo: string; botName: string | null; parentId: string; branch: string; main: boolean; botFolder: string | null; isBotHome: boolean }
+type WorktreeInfo = { id: string; path: string | null; repo: string; botName: string | null; parentId: string; branch: string; main: boolean; botFolder: string | null; isBotHome: boolean; hostId: string | null; workspaceId: string | null }
 export function boardIndex(input: Pick<BoardTopologyInput, 'workspaces' | 'worktreePs' | 'workerList'>) {
   const workspaces = input.workspaces ?? []
   const metadata = [...records(input.worktreePs), ...records(input.workerList)]
-  const workspaceIds = indexBy(workspaces, w => stringValue(w.id))
-  const workspacePaths = indexBy(workspaces, w => normalizedPath(w.path ?? null))
-  const metaId = (m: Entry) => stringValue(m.worktreeId || m.workspaceId || m.id)
+  const workspaceIds = indexBy(workspaces, w => qualifiedId(w.hostId, stringValue(w.id)))
+  const workspacePaths = indexBy(workspaces, w => `${normalizedHost(w.hostId)}|${normalizedPath(w.path ?? null)}`)
+  const metaId = (m: Entry) => qualifiedId(m.hostId, stringValue(m.worktreeId || m.workspaceId || m.id))
   const metaIds = indexBy(metadata, metaId)
-  const metaPaths = indexBy(metadata, m => normalizedPath(stringValue(m.path || m.workspacePath)))
+  const metaPaths = indexBy(metadata, m => `${normalizedHost(m.hostId)}|${normalizedPath(stringValue(m.path || m.workspacePath))}`)
   return (row: BoardLedgerRow): WorktreeInfo => {
     const raw = entry(row)
     const path = nullableString(row.workspacePath) || nullableString(row.workspace)
-    const key = normalizedPath(path), workspaceId = stringValue(row.workspaceId)
-    const workspace = workspaceIds.get(workspaceId) ?? workspacePaths.get(key)
-    const meta = metaIds.get(workspaceId) ?? metaPaths.get(key) ?? {}
-    const id = workspaceId || metaId(meta) || workspace?.id || 'path:' + (key || row.key)
+    const workspaceId = stringValue(row.workspaceId)
+    const sameId = workspaces.filter(item => stringValue(item.id) === workspaceId)
+    const hostId = nullableString(row.hostId) || (sameId.length === 1 ? nullableString(sameId[0].hostId) : null)
+    const key = normalizedPath(path)
+    const workspace = workspaceIds.get(qualifiedId(hostId, workspaceId)) ?? workspacePaths.get(`${normalizedHost(hostId)}|${key}`)
+    const qualifiedWorkspaceId = qualifiedId(hostId, workspaceId)
+    const meta = metaIds.get(qualifiedWorkspaceId) ?? metaPaths.get(`${normalizedHost(hostId)}|${key}`) ?? {}
+    const rawMetaId = stringValue(meta.worktreeId || meta.workspaceId || meta.id)
+    const id = qualifiedWorkspaceId || qualifiedId(hostId, rawMetaId) || qualifiedId(hostId, workspace?.id || 'path:' + (key || row.key))
     const lineage = entry(raw.workspaceLineage)
     const parentId = stringValue(raw.parentWorktreeId || raw.parentWorkspaceKey || lineage.parentWorktreeId || lineage.parentWorkspaceKey || meta.parentWorktreeId || workspace?.parentWorktreeId)
     const repo = repoName(workspace, path, row.workspace)
     const botName = nullableString(meta.bot) || nullableString(meta.botName) || nullableString(workspace?.botName) || nullableString(row.botName)
     const botFolder = nullableString(meta.botFolder) || nullableString(workspace?.botFolder)
     const botHomePath = path?.replace(/\\/g, '/').match(/\/\.orca\/bots\/[^/]+\/?$/i)
-    return { id, path, repo, botName, parentId,
+    return { id, path, repo, botName, parentId: qualifiedId(hostId, parentId), hostId: hostId || null, workspaceId: workspaceId || null,
       branch: stringValue(workspace?.branch) || stringValue(meta.branch || meta.branchLabel) || 'workspace',
       main: workspace?.kind === 'folder' || meta.isMainWorktree === true || stringValue(meta.kind) === 'main',
       botFolder: botFolder || (botHomePath ? path : null),
@@ -73,7 +95,8 @@ function toBoardSession(row: SessionRow, rootId: string, worktreeNodeId: string,
   const redlinePct = numberValue(settings?.contextRedlinePct, 85)
   const currentPct = currentContext === null || maxContext <= 0 ? null : Math.round(currentContext / maxContext * 1000) / 10
   const peakPct = peakContext === null || maxContext <= 0 ? null : Math.round(peakContext / maxContext * 1000) / 10
-  return { key: row.key, sessionId: row.sessionId, orcaSessionId: row.orcaSessionId ?? null, terminalId: row.terminalId ?? null,
+  return { key: row.key, sessionId: row.sessionId, orcaSessionId: row.orcaSessionId ?? null, hostId: row.hostId ?? null,
+    workspaceId: row.workspaceId ?? null, targetable: row.targetable, targetReason: row.targetReason ?? null, terminalId: row.terminalId ?? null,
     chatTabId: row.chatTabId ?? null, dispatchId: nullableString(entry(row as unknown).dispatchId), rootId, worktreeNodeId,
     agent: agentName(row.agent), model: row.model ?? null, title: row.title, workspace: row.workspace, botName: row.botName ?? null,
     liveKind: row.liveKind, boardStatus: status, gearLabel: gearFor(row, status), liveState: row.liveState,
@@ -117,7 +140,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   }
   // Homes without a live chat still identify their managed repositories and jump targets.
   for (const m of [...records(input.worktreePs), ...records(input.workerList), ...records(input.workspaces)]) {
-    register(stringValue(m.worktreeId || m.workspaceId || m.id), stringValue(m.parentWorktreeId),
+    register(qualifiedId(m.hostId, stringValue(m.worktreeId || m.workspaceId || m.id)), qualifiedId(m.hostId, stringValue(m.parentWorktreeId)),
       nullableString(m.bot || m.botName), m.botHome === true || m.isBotHome === true, nullableString(m.path || m.workspacePath))
   }
   for (const row of online) {
@@ -151,7 +174,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
     let tree = worktrees.get(nodeId)
     if (!tree) {
       tree = { id: nodeId, rootId, parentBotId, isStandalone: !botName, botName,
-        parentWorktreeId: info.parentId ? 'worktree:' + info.parentId : null, worktreeId: info.id, workspacePath: info.path,
+        parentWorktreeId: info.parentId ? 'worktree:' + info.parentId : null, worktreeId: info.workspaceId, hostId: info.hostId, workspacePath: info.path,
         repoName: info.repo, branchLabel: info.branch, isMainWorktree: info.main, ...emptyCounts(), hiddenIdleCount: 0,
         isActive: false, hasRedlineAlert: false }
       worktrees.set(nodeId, tree)
@@ -159,7 +182,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
     let bot = bots.get(rootId)
     if (botName && !bot) {
       const home = homes.get(botName)
-      bot = { id: rootId, botName, ...emptyCounts(), managedWorktreeCount: 0,
+      bot = { id: rootId, hostId: info.hostId, botName, ...emptyCounts(), managedWorktreeCount: 0,
         homeWorktreeId: home?.id ?? null, botFolder: home?.path ?? info.botFolder, hasRedlineAlert: false }
       bots.set(rootId, bot)
     }

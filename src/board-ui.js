@@ -627,6 +627,7 @@
     worktree: '<span class="node-head"><span class="node-icon"></span><strong class="node-title"></strong><span class="node-kind"></span><span class="node-count"></span></span><span class="node-subline branch"></span>',
     session: `<i class="run-bar"></i><span class="node-head"><span class="agent-mark" aria-hidden="true"></span><strong class="node-title"></strong><span class="node-gear cockpit-gear"><i></i><span class="gear-label"></span><span data-board-elapsed></span></span></span>
       <span class="node-subline"><span class="model"></span><span class="precision"></span><span class="warning"></span></span>
+      <span class="node-context"></span>
       <span class="node-telemetry">
         <span class="telemetry-line"><span class="telemetry-label">TPS</span><span class="telemetry-value speed"></span><span class="meter"><span class="meter-fill tps"></span><i class="meter-mark average"></i></span></span>
         <span class="telemetry-line"><span class="telemetry-label">CTX</span><span class="telemetry-value context"></span><span class="meter"><span class="meter-fill ctx"></span><i class="meter-mark redline"></i><i class="meter-mark peak"></i></span></span>
@@ -741,6 +742,10 @@
     attr(el, 'data-zone', row.tpsZone)
     text(field('gear-label'), row.boardStatus === 'running' ? 'D · RUN' : row.gearLabel)
     text(field('model'), row.agent + ' · ' + (row.model?.split('/').at(-1) || '未知模型'))
+    const host = row.hostId && row.hostId !== 'local' ? row.hostId : 'local'
+    const sessionId = row.orcaSessionId || row.sessionId || row.key
+    text(field('node-context'), `${host} · ${row.workspace || '未关联工作区'} · ${row.agent} · ${sessionId.slice(0, 12)} · ${row.liveKind === 'terminal' ? 'terminal' : row.liveKind === 'chat' ? 'chat' : 'history'}`)
+    attr(el, 'title', `${row.title} · ${host} · ${row.workspace || '未关联工作区'} · ${row.liveKind || 'history'} · ${row.boardStatus}`)
     text(field('precision'), row.tpsPrecision === 'estimated' ? '~EST' : 'MS')
     text(field('warning'), row.liveState === 'blocked' ? '待确认' : row.needsCompact ? '待压缩' : '')
     const hop = ' · #' + (row.activeHopIndex ?? row.tpsHopCount)

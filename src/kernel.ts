@@ -12,7 +12,7 @@ export type KernelBridge = {
   resolveCli(): string
   readLocalCatalogFast(cached: KernelCatalog | null, sessions: ObservedModel[]): Promise<KernelCatalog>
   fetchCatalog(base: KernelCatalog, signal?: AbortSignal, onProgress?: (partial: KernelCatalog) => void): Promise<KernelCatalog>
-  listLiveAgents(signal?: AbortSignal): Promise<LiveAgentInfo[]>
+  listLiveAgents(signal?: AbortSignal, environment?: string): Promise<LiveAgentInfo[]>
   listBotChats(signal?: AbortSignal): Promise<Map<string, BotChatInfo>>
   readInjectionScopeIndex(orcaDataDir?: string, options?: { force?: boolean }): InjectionScopeIndex
   lookupTerminalIdentitySync(terminalId: string, orcaDataDir?: string): TerminalIdentity
@@ -54,6 +54,8 @@ export type BotAvatarMetadata = {
   outfit: string
   revision?: string | number
 }
+
+export type WorktreeAgentInfo = LiveAgentInfo & { hostId: string | null; workspaceId: string | null }
 
 export async function readBotAvatarCatalog(botsDir: string): Promise<{ knownFolders: Set<string>; byFolder: Map<string, BotAvatarMetadata> }> {
   const entries = await readdir(botsDir, { withFileTypes: true }).catch(() => [])
@@ -299,6 +301,48 @@ export function runOrcaJson(cli: string, args: string[], timeoutMs = 12_000, sig
 
 function asRecord(v: unknown): Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {}
+}
+
+export function parseWorktreePsAgents(payload: unknown): WorktreeAgentInfo[] {
+  const root = asRecord(asRecord(payload).result ?? payload)
+  const records = Array.isArray(root.items) ? root.items : Array.isArray(root.worktrees) ? root.worktrees : Array.isArray(root.agents) ? [root] : []
+  const output: WorktreeAgentInfo[] = []
+  for (const item of records) {
+    const worktree = asRecord(item)
+    const workspace = asRecord(worktree.workspace)
+    const workspaceLabel = typeof worktree.workspace === 'string' ? worktree.workspace : (typeof workspace.name === 'string' ? workspace.name : null)
+    const hostId = typeof worktree.hostId === 'string' ? worktree.hostId : (typeof workspace.hostId === 'string' ? workspace.hostId : null)
+    const workspaceId = typeof worktree.workspaceId === 'string' ? worktree.workspaceId
+      : typeof worktree.worktreeId === 'string' ? worktree.worktreeId
+        : typeof workspace.id === 'string' ? workspace.id : null
+    const agents = Array.isArray(worktree.agents) ? worktree.agents : []
+    for (const raw of agents) {
+      const agent = asRecord(raw)
+      const orcaSessionId = typeof agent.orcaSessionId === 'string' ? agent.orcaSessionId.trim()
+        : typeof agent.sessionId === 'string' ? agent.sessionId.trim() : ''
+      if (!orcaSessionId) continue
+      const rawState = typeof agent.state === 'string' ? agent.state : 'done'
+      const state = rawState === 'working' || rawState === 'blocked' || rawState === 'waiting' || rawState === 'done' ? rawState : 'done'
+      const places = Array.isArray(agent.places) ? agent.places : Array.isArray(worktree.places) ? worktree.places : undefined
+      output.push({
+        orcaSessionId,
+        nativeId: typeof agent.nativeId === 'string' ? agent.nativeId : undefined,
+        hostId,
+        workspaceId,
+        kind: agent.kind === 'terminal' ? 'terminal' : 'chat',
+        agent: typeof agent.agent === 'string' ? agent.agent : 'unknown',
+        state,
+        worktreeId: workspaceId,
+        workspace: typeof agent.workspace === 'string' ? agent.workspace : workspaceLabel,
+        paneKey: typeof agent.paneKey === 'string' ? agent.paneKey : (typeof worktree.paneKey === 'string' ? worktree.paneKey : null),
+        terminalId: typeof agent.terminalId === 'string' ? agent.terminalId : null,
+        title: typeof agent.title === 'string' ? agent.title : null,
+        updatedAt: typeof agent.updatedAt === 'number' && Number.isFinite(agent.updatedAt) ? agent.updatedAt : 0,
+        ...(places ? { placementCount: places.length } : {})
+      })
+    }
+  }
+  return output
 }
 
 function parseEfforts(raw: unknown): KernelEffort[] {
@@ -607,6 +651,8 @@ export function parseLiveAgentsPayload(payload: unknown): LiveAgentInfo[] {
     const rawKind = typeof obj.kind === 'string' ? obj.kind : 'chat'
     out.push({
       orcaSessionId,
+      hostId: typeof obj.hostId === 'string' ? obj.hostId : null,
+      workspaceId: typeof obj.workspaceId === 'string' ? obj.workspaceId : (typeof obj.worktreeId === 'string' ? obj.worktreeId : null),
       kind: rawKind === 'terminal' ? 'terminal' : 'chat',
       agent: typeof obj.agent === 'string' ? obj.agent : 'unknown',
       state,
@@ -615,7 +661,8 @@ export function parseLiveAgentsPayload(payload: unknown): LiveAgentInfo[] {
       paneKey: typeof obj.paneKey === 'string' ? obj.paneKey : null,
       terminalId: typeof obj.terminalId === 'string' ? obj.terminalId : null,
       title: typeof obj.title === 'string' ? obj.title : null,
-      updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0
+      updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
+      ...(Array.isArray(obj.places) ? { placementCount: obj.places.length } : {})
     })
   }
   return out
@@ -723,10 +770,10 @@ export function createKernelBridge(deps: KernelDeps = {}): KernelBridge {
       }
       return snapshot(true)
     },
-    async listLiveAgents(signal?: AbortSignal): Promise<LiveAgentInfo[]> {
+    async listLiveAgents(signal?: AbortSignal, environment = 'local'): Promise<LiveAgentInfo[]> {
       const cli = resolveOrcaCli()
       try {
-        const payload = await runOrcaJson(cli, ['agent', 'list', '--environment', 'local', '--json'], 8_000, signal)
+        const payload = await runOrcaJson(cli, ['agent', 'list', '--environment', environment, '--json'], 8_000, signal)
         return parseLiveAgentsPayload(payload)
       } catch {
         return []

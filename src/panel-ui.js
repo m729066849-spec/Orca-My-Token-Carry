@@ -684,6 +684,7 @@ function renderSessionMorphBadges(row, opts = {}) {
 }
 
 function getOpenSessionLabel(row) {
+  if (row?.hostId && row.hostId !== 'local' && row?.liveKind === 'chat' && row.targetable === false) return '无法定位'
   if (row?.botName && !row.botChatClosed) return '打开 Bot 对话'
   if (!row?.botName && row?.liveKind === 'terminal' && row?.running && row?.terminalId) return '聚焦终端'
   return '打开所属窗口'
@@ -1452,7 +1453,7 @@ function computeCockpitBodySig(row, mode, idx) {
   const isWaitingIdle = row?.compactStatus === 'waiting_idle'
   const stableStatusDetail = isWaitingIdle ? '' : (row?.compactStatusDetail ?? '')
   return JSON.stringify([
-    mode, idx, row?.key, row?.title, row?.agent, row?.model, row?.workspace,
+    mode, idx, row?.key, row?.title, row?.agent, row?.model, row?.workspace, row?.hostId, row?.targetable, row?.targetReason,
     row?.botName, row?.botChatClosed, row?.liveKind, row?.liveState, row?.running, row?.isActivelyRunning,
     row?.depthTier, row?.taskCategory, row?.dominantOccupancy, domItem?.share ?? '', row?.topConsumers?.[0]?.label ?? '', occSig,
     row?.effectiveTps, row?.lastHopTps, row?.tpsPrecision, row?.tpsHopCount, row?.activeHopStartedAt, row?.activeHopIndex,
@@ -1526,7 +1527,7 @@ function renderCockpitCardParts(row, mode = 'overview', idx = 0) {
       <div class="session-tags">
         ${renderSessionMorphBadges(row, { compact: true })}
         <span class="pill pill-compact pill-muted mono">${esc(row.agent || 'unknown')} · ${esc(modelShort)}</span>
-        <span class="pill pill-compact pill-muted" title="工作区">${esc(row.workspace || '—')}</span>
+        <span class="pill pill-compact pill-muted" title="主机 · 工作区">${esc(row.hostId || 'local')} · ${esc(row.workspace || '—')}</span>
         <span class="pill pill-compact pill-neutral">${iconSvg(task.icon)}<span>${esc(task.label)}</span></span>
         <span class="pill pill-compact pill-${depth.tone}" title="${esc(depth.label)}">${esc(depth.short)}</span>
         ${row.needsCompact ? '<span class="pill pill-compact pill-danger">待压缩</span>' : ''}
@@ -1565,7 +1566,7 @@ function renderCockpitCardParts(row, mode = 'overview', idx = 0) {
       </div>
       <div class="session-tags">
         <span class="pill pill-compact pill-muted mono">${esc(row.agent || 'unknown')} · ${esc(modelShort)}</span>
-        <span class="pill pill-compact pill-muted" title="工作区">${esc(row.workspace || '—')}</span>
+        <span class="pill pill-compact pill-muted" title="主机 · 工作区">${esc(row.hostId || 'local')} · ${esc(row.workspace || '—')}</span>
       </div>
     `
     footerHtml = `

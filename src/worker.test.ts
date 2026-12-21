@@ -34,6 +34,7 @@ import {
   parseAgentModelsPayload,
   parseInstalledAgents,
   parseLiveAgentsPayload,
+  parseWorktreePsAgents,
   normalizeCatalog,
   runOrcaJson,
   type BotChatInfo,
@@ -105,7 +106,7 @@ import {
 } from './floating-window'
 import { readSessionLinks, type SessionLink } from './session-links'
 import * as main from './worker'
-import { assembleLedger, evaluateCompactNeed } from './audit'
+import { assembleLedger, evaluateCompactNeed, workspaceLookup } from './audit'
 import { createFileAudit, discoverAgy } from './audit-files'
 import { compileRoutingMatrix, normalizeInjections } from './orchestration.mjs'
 import { compactAgent, normalizeCompactRules, validateCompactPatch, waterlineTone, type CompactAgent } from './compact-rules'
@@ -348,6 +349,7 @@ async function createFixture(options?: {
   fetchCatalog?: KernelBridge['fetchCatalog']
   now?: () => number
   onScan?: () => Measurement[] | Promise<Measurement[]>
+  workspaces?: Workspace[]
   results?: Record<string, unknown>
   storage?: Record<string, JsonValue>
   settings?: Record<string, JsonValue>
@@ -381,7 +383,7 @@ async function createFixture(options?: {
   const host = mockHost({
     storage: options?.storage,
     results: {
-      'workspace.list': { workspaces, truncated: false },
+      'workspace.list': { workspaces: options?.workspaces ?? workspaces, truncated: false },
       'workspace.readContext': context,
       'agents.list': { agents },
       'agent.listSessions': { sessions: historyRows, truncated: false },
@@ -1800,6 +1802,60 @@ test('links native transcript and Orca Chat through the session-domain WAL witho
   } finally {
     db.close()
     await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('remote metadata keeps host-qualified workspace identity and placement state', async () => {
+  const remoteA = { id: 'same-workspace', hostId: 'ssh:a', path: '/repo', kind: 'folder', branch: 'main', name: 'repo-a' } as Workspace
+  const remoteB = { ...remoteA, hostId: 'ssh:b', name: 'repo-b' } as Workspace
+  const lookup = workspaceLookup([remoteA, remoteB])
+  assert.equal(lookup(['same-workspace'], null, 'ssh:a')?.name, 'repo-a')
+  assert.equal(lookup(['same-workspace'], '/repo', 'ssh:b')?.name, 'repo-b')
+  assert.equal(lookup(['same-workspace'], '/repo'), undefined)
+
+  const parsed = parseWorktreePsAgents({ result: { hostId: 'runtime:paired', workspace: { id: 'remote-ws', name: 'xingqiu' }, agents: [{
+    orcaSessionId: 'remote-live', kind: 'terminal', agent: 'claude', state: 'working', terminalId: 'remote-terminal', paneKey: 'remote-pane', places: ['remote-terminal']
+  }] } })
+  assert.equal(parsed[0]?.hostId, 'runtime:paired')
+  assert.equal(parsed[0]?.workspaceId, 'remote-ws')
+  assert.equal(parsed[0]?.placementCount, 1)
+
+  const remoteWorkspaces = [workspaces[0], { id: 'remote-ws', hostId: 'ssh:prod', path: '/srv/project', kind: 'folder', branch: 'main', name: 'prod-ssh' } as Workspace]
+  const { worker, host } = await createFixture({
+    workspaces: remoteWorkspaces,
+    liveAgents: [{ orcaSessionId: 'remote-live', kind: 'terminal', agent: 'claude', state: 'working', worktreeId: 'remote-ws', workspaceId: 'remote-ws', hostId: 'ssh:prod', workspace: 'prod-ssh', paneKey: 'remote-pane', terminalId: 'remote-terminal', title: '远程终端', updatedAt: 2000 }],
+    results: { 'terminal.focus': { focused: true } }
+  })
+  try {
+    const page = await worker.request('dispatch.get')
+    const row = page.sessions.find((item: any) => item.orcaSessionId === 'remote-live')
+    assert.equal(row?.hostId, 'ssh:prod')
+    assert.equal(row?.workspaceId, 'remote-ws')
+    assert.equal(row?.workspace, 'prod-ssh')
+    assert.equal(row?.targetable, true)
+    assert.equal((await worker.request('dispatch.openSession', { key: row.key })).mode, 'focused_terminal')
+    assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'remote-terminal' }])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('remote Chat with empty placement is visible but cannot claim a workspace jump', async () => {
+  const remoteWorkspaces = [workspaces[0], { id: 'runtime-ws', hostId: 'runtime:paired', path: '/home/jsxq/xingqiu', kind: 'folder', branch: 'main', name: 'xingqiu' } as Workspace]
+  const { worker, host } = await createFixture({
+    workspaces: remoteWorkspaces,
+    liveAgents: [{ orcaSessionId: 'remote-chat', kind: 'chat', agent: 'claude', state: 'done', worktreeId: 'runtime-ws', workspaceId: 'runtime-ws', hostId: 'runtime:paired', workspace: 'xingqiu', paneKey: null, terminalId: null, title: '远程 Chat', placementCount: 0, updatedAt: 2000 }]
+  })
+  try {
+    const page = await worker.request('dispatch.get')
+    const row = page.sessions.find((item: any) => item.orcaSessionId === 'remote-chat')
+    assert.equal(row?.targetable, false)
+    const opened = await worker.request('dispatch.openSession', { key: row.key })
+    assert.equal(opened.ok, false)
+    assert.equal(opened.reason, 'unavailable')
+    assert.equal(host.callsOf('workspace.open').length, 0)
+  } finally {
+    await worker.deactivate()
   }
 })
 

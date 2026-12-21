@@ -812,6 +812,11 @@ export type SessionRow = {
   key: string
   sessionId: string
   orcaSessionId: string | null
+  hostId?: string | null
+  workspaceId?: string | null
+  workspacePath?: string | null
+  targetable?: boolean
+  targetReason?: string | null
   botName?: string | null
   botChatClosed?: boolean
   chatTabId?: string | null
@@ -1020,6 +1025,7 @@ export type BoardHubNode = BoardCounts & {
 
 export type BoardBotNode = BoardCounts & {
   id: string
+  hostId?: string | null
   botName: string
   managedWorktreeCount: number
   homeWorktreeId: string | null
@@ -1040,6 +1046,7 @@ export type BoardWorktreeNode = BoardCounts & {
   botName: string | null
   parentWorktreeId: string | null
   worktreeId: string | null
+  hostId?: string | null
   workspacePath: string | null
   repoName: string
   branchLabel: string
@@ -1053,6 +1060,10 @@ export type BoardSessionNode = {
   key: string
   sessionId: string
   orcaSessionId: string | null
+  hostId?: string | null
+  workspaceId?: string | null
+  targetable?: boolean
+  targetReason?: string | null
   terminalId: string | null
   chatTabId: string | null
   dispatchId: string | null

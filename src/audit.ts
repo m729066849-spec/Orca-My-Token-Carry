@@ -26,6 +26,9 @@ export type Workspace = HostResult<'workspace.list'>['workspaces'][number]
 export type LiveAgentInfo = {
   orcaSessionId: string | null
   nativeId?: string
+  hostId?: string | null
+  workspaceId?: string | null
+  placementCount?: number
   kind: 'chat' | 'terminal'
   agent: string
   state: 'working' | 'blocked' | 'waiting' | 'done'
@@ -95,8 +98,11 @@ export type Measurement = TpsMetrics & {
 }
 
 export type LedgerSession = Omit<SessionRow, 'compactCapability' | 'compactStatus' | 'compactStatusDetail'> & {
+  hostId: string | null
   workspaceId: string | null
   workspacePath: string | null
+  targetable: boolean
+  targetReason: string | null
   paneKey: string | null
   durationMs: number | null
   toolCalls: number | null
@@ -1363,6 +1369,15 @@ export function sessionKey(agent: string, id: string): string {
   return `${agent}:${id.toLowerCase()}`
 }
 
+export function qualifiedSessionKey(agent: string, id: string, hostId?: string | null): string {
+  const host = typeof hostId === 'string' && hostId.trim() && hostId !== 'local' ? hostId.trim().toLowerCase() : ''
+  return host ? `${host}:${sessionKey(agent, id)}` : sessionKey(agent, id)
+}
+
+function hostKey(hostId?: string | null): string {
+  return typeof hostId === 'string' && hostId.trim() ? hostId.trim().toLowerCase() : ''
+}
+
 export function localWorkspace(workspace: Workspace): boolean {
   const path = workspace.path.replaceAll('\\', '/')
   return (workspace.hostId === null || workspace.hostId === 'local') &&
@@ -1376,28 +1391,50 @@ export function workspacePath(path: string): string {
 }
 
 export function workspaceLookup(workspaces: Workspace[]) {
-  const exactIds = new Map(workspaces.map(workspace => [workspace.id, workspace]))
+  const exactIds = new Map<string, Workspace | null>()
   const windowsIds = new Map<string, Workspace | null>()
   const paths = new Map<string, Workspace | null>()
   const index = (map: Map<string, Workspace | null>, key: string, workspace: Workspace) => {
     map.set(key, map.has(key) ? null : workspace)
   }
   for (const workspace of workspaces) {
-    if (/(?:^|::)[a-z]:[\\/]/i.test(workspace.id)) index(windowsIds, workspacePath(workspace.id), workspace)
-    if (localWorkspace(workspace)) index(paths, workspacePath(workspace.path), workspace)
+    const host = hostKey(workspace.hostId)
+    const idKey = `${host}|${workspace.id}`
+    exactIds.set(idKey, exactIds.has(idKey) ? null : workspace)
+    if (/(?:^|::)[a-z]:[\\/]/i.test(workspace.id)) index(windowsIds, `${host}|${workspacePath(workspace.id)}`, workspace)
+    if (workspace.path) index(paths, `${host}|${workspacePath(workspace.path)}`, workspace)
   }
-  return (ids: (string | null | undefined)[], cwd?: string | null): Workspace | undefined => {
+  return (ids: (string | null | undefined)[], cwd?: string | null, hostId?: string | null): Workspace | undefined => {
+    const requestedHost = hostKey(hostId)
+    const findExact = (id: string, host: string): Workspace | undefined => {
+      const value = exactIds.get(`${host}|${id}`)
+      return value ?? undefined
+    }
     for (const id of ids) {
       if (!id) continue
-      const exact = exactIds.get(id)
+      const exact = findExact(id, requestedHost)
       if (exact) return exact
+      if (!requestedHost) {
+        const matches = workspaces.filter(workspace => workspace.id === id)
+        if (matches.length === 1) return matches[0]
+      }
       if (/(?:^|::)[a-z]:[\\/]/i.test(id)) {
         const normalized = workspacePath(id)
-        const windows = windowsIds.has(normalized) ? windowsIds.get(normalized) : paths.get(normalized)
+        const windows = windowsIds.has(`${requestedHost}|${normalized}`)
+          ? windowsIds.get(`${requestedHost}|${normalized}`)
+          : paths.get(`${requestedHost}|${normalized}`)
         if (windows) return windows
       }
     }
-    return cwd ? paths.get(workspacePath(cwd)) ?? undefined : undefined
+    if (!cwd) return undefined
+    const normalized = `${requestedHost}|${workspacePath(cwd)}`
+    const direct = paths.get(normalized)
+    if (direct) return direct
+    if (!requestedHost) {
+      const matches = workspaces.filter(workspace => workspace.path && workspacePath(workspace.path) === workspacePath(cwd))
+      if (matches.length === 1) return matches[0]
+    }
+    return undefined
   }
 }
 
@@ -1461,12 +1498,12 @@ export function assembleLedger(
   const botsById = new Map(Array.from(botChats ?? [], ([id, chat]) => [id.toLowerCase(), { id, chat }] as const))
 
   for (const row of history) {
-    sessions.set(sessionKey(row.agent, row.sessionId), { history: row })
+    sessions.set(qualifiedSessionKey(row.agent, row.sessionId, row.hostId), { history: row })
   }
   const codexRollouts = new Map<string, Measurement[]>()
   for (const [field, rows] of [['raw', measured], ['index', indexes]] as const) {
     for (const row of rows) {
-      const key = sessionKey(row.agent, row.id)
+      const key = qualifiedSessionKey(row.agent, row.id)
       if (field === 'raw' && row.agent === 'codex') {
         const rollouts = codexRollouts.get(key)
         if (rollouts) rollouts.push(row)
@@ -1496,7 +1533,7 @@ export function assembleLedger(
     const link = links?.get(id.toLowerCase()) ?? linksByOrcaId.get(id.toLowerCase())
     if (!link) continue
     entry.link = link
-    const orcaKey = sessionKey(agent, link.orcaSessionId)
+    const orcaKey = qualifiedSessionKey(agent, link.orcaSessionId, link.hostId)
     const priorKey = nativeKeys.get(orcaKey)
     if (!priorKey) {
       nativeKeys.set(orcaKey, key)
@@ -1516,7 +1553,7 @@ export function assembleLedger(
     const orcaId = live.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live.paneKey)
     const id = orcaId ?? live.nativeId ?? live.terminalId
     if (!id) continue
-    const liveKey = sessionKey(live.agent, id)
+    const liveKey = qualifiedSessionKey(live.agent, id, live.hostId)
     const key = nativeKeys.get(liveKey) ?? liveKey
     const entry = sessions.get(key) ?? {}
     entry.live = live
@@ -1545,9 +1582,10 @@ export function assembleLedger(
     const measurement = nativeHistory ? raw : undefined
     const aggregate = nativeHistory ? index : undefined
     const cwd = measurement?.cwd ?? aggregate?.cwd
-    const workspaceIds = [link?.workspaceId, hist?.workspaceId, live?.worktreeId, measurement?.workspaceId, aggregate?.workspaceId]
+    const hostId = link?.hostId ?? live?.hostId ?? hist?.hostId ?? null
+    const workspaceIds = [link?.workspaceId, hist?.workspaceId, live?.workspaceId, live?.worktreeId, measurement?.workspaceId, aggregate?.workspaceId]
     const sessionWorkspacePath = bot?.chat.workspacePath ?? cwd ?? live?.workspace ?? null
-    const workspaceObj = findWorkspace([link?.workspaceId], bot?.chat.workspacePath) ?? findWorkspace(workspaceIds, sessionWorkspacePath)
+    const workspaceObj = findWorkspace([link?.workspaceId], bot?.chat.workspacePath, hostId) ?? findWorkspace(workspaceIds, sessionWorkspacePath, hostId)
     const workspaceId = workspaceObj?.id ?? workspaceIds.find(Boolean) ?? null
     const workspace = (workspaceObj?.name ?? live?.workspace ?? aggregate?.workspaceLabel ?? cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? '未关联工作区').slice(0, 120)
 
@@ -1613,6 +1651,13 @@ export function assembleLedger(
     const safePoint = pendingToolCalls === 0 && !awaitingAgentReply && liveState !== 'working' && liveState !== 'blocked' && !isActivelyRunning
     const startedAt = hist?.createdAt ?? measurement?.createdAt ?? aggregate?.createdAt
     const finishedAt = Math.max(hist?.updatedAt ?? 0, measurement?.updatedAt ?? 0, aggregate?.updatedAt ?? 0)
+    const placementCount = live?.placementCount ?? link?.placementCount
+    const targetable = liveKind === 'terminal'
+      ? Boolean(live?.terminalId && (placementCount === undefined || placementCount > 0))
+      : liveKind === 'chat'
+        ? Boolean((live?.paneKey || link?.tabId) && (placementCount === undefined || placementCount > 0))
+        : false
+    const targetReason = targetable ? null : liveKind === 'chat' ? '当前 Chat 没有可用 placement' : liveKind === 'terminal' ? '当前终端没有可用窗格' : '当前会话没有可用定位目标'
 
     ledger.push({
       key,
@@ -1621,6 +1666,7 @@ export function assembleLedger(
       waterlineTone: waterlineTone(compactEval.waterlineRatio, compactEval.needsCompact),
       sessionId,
       orcaSessionId,
+      hostId: workspaceObj?.hostId ?? hostId,
       terminalId: liveKind === 'terminal' ? live?.terminalId ?? null : null,
       ...(bot ? { botName: bot.chat.botName, botChatClosed: bot.chat.closed } : {}),
       ...(link ? { chatTabId: link.tabId } : {}),
@@ -1635,6 +1681,8 @@ export function assembleLedger(
       running,
       workspaceId,
       workspacePath: sessionWorkspacePath,
+      targetable,
+      targetReason,
       paneKey: live?.paneKey ?? null,
       durationMs: startedAt && finishedAt >= startedAt ? finishedAt - startedAt : null,
       toolCalls: measurement?.toolCalls ?? null,

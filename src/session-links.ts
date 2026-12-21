@@ -6,10 +6,12 @@ export type SessionLink = {
   orcaSessionId: string
   kind: 'chat' | 'terminal'
   nativeIds: string[]
+  hostId?: string | null
   workspaceId: string | null
   workspaceKind: 'folder' | 'git-worktree' | null
   title: string | null
   tabId: string | null
+  placementCount?: number
 }
 
 const stringOrNull = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : null
@@ -48,15 +50,18 @@ export async function readSessionLinks(
         })
         const location = object(record.location)
         const workspaceKind = location.workspaceKind
+        const places = Array.isArray(record.places) ? record.places : Array.isArray(location.places) ? location.places : undefined
         const link: SessionLink = {
           orcaSessionId: row.session_id,
           // The current Orca session-domain records belong to structured Chat.
           kind: record.kind === 'terminal' ? 'terminal' : 'chat',
           nativeIds: [...new Set(idsByHandle.flat())],
+          ...(stringOrNull(location.hostId ?? record.hostId) ? { hostId: stringOrNull(location.hostId ?? record.hostId) } : {}),
           workspaceId: stringOrNull(location.workspaceId),
           workspaceKind: workspaceKind === 'folder' || workspaceKind === 'git-worktree' ? workspaceKind : null,
           title: stringOrNull(record.conversationName),
-          tabId: tabs.get(row.session_id) ?? null
+          tabId: tabs.get(row.session_id) ?? null,
+          ...(places ? { placementCount: places.length } : {})
         }
         const currentIds = new Set(idsByHandle.at(-1)?.map(id => id.toLowerCase()))
         const updatedAt = typeof record.updatedAt === 'number' ? record.updatedAt : 0

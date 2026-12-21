@@ -7566,6 +7566,14 @@ rl.on('line', line => {
     assert.ok(port > 0)
     const baseUrl = `http://127.0.0.1:${port}`
     const mcpUrl = `${baseUrl}/mcp/${token}/mock-mcp`
+    const healthResponse = await fetch(`${baseUrl}/health`)
+    assert.equal(healthResponse.status, 200)
+    assert.match(healthResponse.headers.get('content-type') ?? '', /application\/json/i)
+    assert.deepEqual(await healthResponse.json(), { ok: true, pid: process.pid, port })
+    const healthOrigin = await fetch(`${baseUrl}/health`, { headers: { Origin: 'http://evil.example' } })
+    assert.equal(healthOrigin.status, 403)
+    const healthOptions = await fetch(`${baseUrl}/health`, { method: 'OPTIONS' })
+    assert.equal(healthOptions.status, 403)
 
     // Security gates: OPTIONS, Origin, Sec-Fetch-Site, invalid Host -> 403; bad/missing token -> 401
     const optRes = await fetch(mcpUrl, { method: 'OPTIONS' })
@@ -7764,8 +7772,8 @@ test('v0.8.0 mcp-hub-manager 3-client scan/patch, smart exemptions, WAL surgical
     await writeFile(agyPath, JSON.stringify(originalAgy, null, 2) + '\n', 'utf8')
 
     let daemonOnline = false
-    const mockToken = 'tok-sandbox-987654321'
-    const mockAdmin = 'adm-sandbox-123456789'
+    const mockToken = 'a'.repeat(48)
+    const mockAdmin = 'b'.repeat(48)
     let syncedServers: Array<{ id: string; enabled: boolean }> = []
     const mgr = createMcpHubManager({
       settings: () => ({ ...DEFAULT_GLOBAL_SETTINGS, mcpHubEnabled: true, mcpHubAutoTakeover: true, mcpHubPort: 18971 }),
@@ -7816,6 +7824,11 @@ test('v0.8.0 mcp-hub-manager 3-client scan/patch, smart exemptions, WAL surgical
       assert.equal(state.ledgerState, 'applied')
       assert.equal(state.summary.daemonOnline, true)
       assert.ok(state.summary.ledgerBackedUpCount >= 4)
+      const clientBeforeRepeat = await readFile(claudePath)
+      const repeatedState = await mgr.rescan({ applyTakeover: true })
+      assert.equal(repeatedState.ledgerState, 'applied')
+      assert.deepEqual(await readFile(claudePath), clientBeforeRepeat)
+      assert.match((JSON.parse(await readFile(claudePath, 'utf8')).mcpServers['shared-ssh'] as { url: string }).url, new RegExp(`/mcp/${mockToken}/`))
 
       // Zero secret leakage in UI preview fields
       const serializedState = JSON.stringify(state)

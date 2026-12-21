@@ -15,6 +15,8 @@ import { createServer } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
+import { loadHubToken } from '../src/mcp-hub-state.mjs'
+import { createHubLogger, captureHubStderr, redactHubLog } from '../src/mcp-hub-log.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -562,12 +564,14 @@ function cloneResultWithClientProtocol(cachedResult, requestedVersion) {
 }
 
 export function createMcpHubServer(options = {}) {
-  const host = options.host || DEFAULT_HOST
+  const host = DEFAULT_HOST
   const requestedPort = Number.isInteger(options.port) ? options.port : 18971
-  const capabilityToken = options.token || randomBytes(24).toString('hex')
+  const dataDir = options.dataDir || (options.lockPath ? dirname(options.lockPath) : options.ledgerPath ? dirname(options.ledgerPath) : null)
+  const capabilityToken = options.token || (dataDir ? loadHubToken(dataDir, options.legacyDir, options.ledgerPath, options.lockPath) : randomBytes(24).toString('hex'))
   const adminToken = options.adminToken || randomBytes(24).toString('hex')
-  const ledgerPath = options.ledgerPath || null
-  const lockPath = options.lockPath || null
+  let ledgerPath = options.ledgerPath || null
+  let lockPath = options.lockPath || null
+  let log = createHubLogger(options.logPath || (dataDir ? join(dataDir, 'mcp-hub.log') : null), [capabilityToken, adminToken])
   const orcaPid = Number.isSafeInteger(options.orcaPid) && options.orcaPid > 0 ? options.orcaPid : null
   const now = options.now || (() => Date.now())
   const isPidAlive = options.isPidAlive || isPidAliveDefault
@@ -967,15 +971,15 @@ export function createMcpHubServer(options = {}) {
       drainStdoutBuffer(entry, child)
     })
 
-    child.stderr.on('data', () => {
-      // Drain stderr to prevent pipe backpressure deadlock.
-    })
+    captureHubStderr(child.stderr, message => log(message), `upstream ${entry.id}`)
 
     child.on('error', err => {
+      log(`upstream ${entry.id} process error: ${err.stack ?? err.message}`)
       handleChildCrash(entry, child, `MCP 子进程启动失败: ${err.message}`)
     })
 
     child.on('exit', (code, sig) => {
+      log(`upstream ${entry.id} exited (code=${code}, signal=${sig})`)
       handleChildCrash(entry, child, `MCP 子进程异常退出 (code=${code ?? 'null'}, signal=${sig ?? 'none'})`)
     })
 
@@ -1242,6 +1246,11 @@ export function createMcpHubServer(options = {}) {
     }
 
     if (pathname === '/internal/worker-attached') {
+      if (typeof body?.ledgerPath === 'string' && typeof body?.lockPath === 'string' && typeof body?.logPath === 'string') {
+        ledgerPath = body.ledgerPath
+        lockPath = body.lockPath
+        log = createHubLogger(body.logPath, [capabilityToken, adminToken])
+      }
       if (workerGraceTimer) {
         clearTimeout(workerGraceTimer)
         workerGraceTimer = null
@@ -1427,14 +1436,20 @@ export function createMcpHubServer(options = {}) {
       return
     }
     const { pathname } = url
+    if (req.method === 'GET' && pathname === '/health') {
+      sendJson(res, 200, { ok: true, pid: process.pid, port: actualPort })
+      return
+    }
     if (pathname.startsWith('/internal/')) {
-      void handleInternalRoute(req, res, pathname).catch(() => {
+      void handleInternalRoute(req, res, pathname).catch(error => {
+        log(`internal route failed: ${error?.stack ?? error}`)
         sendJson(res, 500, { error: 'internal_error' })
       })
       return
     }
     if (pathname.startsWith('/mcp/')) {
-      void handleMcpRoute(req, res, pathname).catch(() => {
+      void handleMcpRoute(req, res, pathname).catch(error => {
+        log(`MCP route failed: ${error?.stack ?? error}`)
         sendJson(res, 500, { error: 'internal_error' })
       })
       return
@@ -1579,7 +1594,8 @@ async function runCli() {
   const ledgerPath = args.ledger || process.env.OMTC_HUB_LEDGER || null
   const lockPath = args.lock || process.env.OMTC_HUB_LOCK || null
   const idleMinutes = Number(args['idle-minutes'] || process.env.OMTC_HUB_IDLE_MINUTES || 15)
-  const token = process.env.OMTC_HUB_TOKEN || randomBytes(24).toString('hex')
+  const dataDir = lockPath ? dirname(lockPath) : ledgerPath ? dirname(ledgerPath) : null
+  const token = process.env.OMTC_HUB_TOKEN || (dataDir ? loadHubToken(dataDir, null, ledgerPath || undefined, lockPath || undefined) : randomBytes(24).toString('hex'))
   const adminToken = process.env.OMTC_HUB_ADMIN_TOKEN || randomBytes(24).toString('hex')
 
   let initialServers = []
@@ -1598,6 +1614,7 @@ async function runCli() {
     orcaPid,
     ledgerPath,
     lockPath,
+    logPath: process.env.OMTC_HUB_LOG,
     idleMinutes,
     servers: initialServers,
     exitOnShutdown: true
@@ -1633,7 +1650,24 @@ const isDirectEntry = Boolean(
   process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url
 )
 if (isDirectEntry) {
-  runCli().catch(() => {
+  const args = parseCliArgs(process.argv.slice(2))
+  const lockPath = args.lock || process.env.OMTC_HUB_LOCK
+  const ledgerPath = args.ledger || process.env.OMTC_HUB_LEDGER
+  const logPath = process.env.OMTC_HUB_LOG || ((lockPath || ledgerPath) ? join(dirname(lockPath || ledgerPath), 'mcp-hub.log') : null)
+  const secrets = [process.env.OMTC_HUB_TOKEN, process.env.OMTC_HUB_ADMIN_TOKEN].filter(Boolean)
+  const log = createHubLogger(logPath, secrets)
+  const stderrWrite = process.stderr.write.bind(process.stderr)
+  // All direct-entry stderr goes through the same bounded, redacted sink.
+  process.stderr.write = (chunk, encoding, callback) => {
+    const text = redactHubLog(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk, secrets)
+    log(text)
+    stderrWrite(text)
+    const done = typeof encoding === 'function' ? encoding : callback
+    done?.()
+    return true
+  }
+  runCli().catch(error => {
+    process.stderr.write(`MCP Hub fatal error: ${error?.stack ?? error}\n`)
     process.exit(1)
   })
 }

@@ -1,18 +1,14 @@
 import { existsSync, readFileSync, realpathSync, watchFile, unwatchFile } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { normalizeInjections, normalizePrompts } from '../src/orchestration.mjs'
+import { resolvePluginDataPaths } from '../src/plugin-data-paths.mjs'
 
 const { version } = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8'))
 const orcaDataDir = process.env.ORCA_USER_DATA_PATH || (process.env.APPDATA && join(process.env.APPDATA, 'orca'))
-const pluginKey = process.env.ORCA_PLUGIN_KEY || (() => {
-  const moduleRoot = dirname(new URL(import.meta.url).pathname)
-  const parent = dirname(moduleRoot)
-  return existsSync(join(parent, 'orca-plugin.json')) ? JSON.parse(readFileSync(join(parent, 'orca-plugin.json'), 'utf8')).id : dirname(parent).split(/[\/]/).at(-1)
-})()
-const storagePath = process.env.OMCZ_STORAGE_PATH || join(
-  orcaDataDir || 'orca',
-  'plugins-data', pluginKey, 'storage.json'
-)
+const { storagePath } = resolvePluginDataPaths({
+  modulePath: new URL(import.meta.url),
+  storagePath: process.env.OMCZ_STORAGE_PATH?.trim() || undefined
+})
 
 function readPolicy() {
   let storage

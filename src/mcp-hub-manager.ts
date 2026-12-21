@@ -22,6 +22,9 @@ import { env, execPath, pid as currentProcessPid, platform, ppid as parentProces
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { resolvePluginDataPaths } from './plugin-data-paths.mjs'
+import { loadHubToken, migrateHubLedger, isHubToken, writeHubFileAtomic } from './mcp-hub-state.mjs'
+import { createHubLogger, redactHubLog, captureHubStderr } from './mcp-hub-log.mjs'
 import {
   DEFAULT_GLOBAL_SETTINGS,
   normalizeMcpHubStorage,
@@ -1180,13 +1183,15 @@ export function resolveLightNodeExecutable(explicitNode?: string): {
   }
 }
 
-function resolveDefaultHubScriptPath(explicitPath?: string): string {
+function resolveDefaultHubScriptPath(explicitPath?: string, isolatedDir?: string): string {
   if (explicitPath && explicitPath.trim()) return explicitPath.trim()
   const moduleDir = dirname(fileURLToPath(import.meta.url))
   const adjacent = resolve(moduleDir, '..', 'mcp', 'omtc-mcp-hub.mjs')
   if (existsSync(adjacent)) return adjacent
 
-  const data = env.ORCA_USER_DATA_PATH || (env.APPDATA && join(env.APPDATA, 'orca'))
+  const data = isolatedDir
+    ? (basename(dirname(isolatedDir)) === 'plugins-data' ? dirname(dirname(isolatedDir)) : undefined)
+    : env.ORCA_USER_DATA_PATH || (env.APPDATA && join(env.APPDATA, 'orca'))
   if (data) {
     const pluginId = (() => { try { return JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'orca-plugin.json'), 'utf8')).id } catch { return '' } })()
     const pluginRoot = (() => { try { for (const entry of readdirSync(join(data, 'plugins'), { withFileTypes: true })) { if (!entry.isDirectory()) continue; const root = join(data, 'plugins', entry.name); try { const hash = readFileSync(join(root, 'current'), 'utf8').trim(); const manifest = JSON.parse(readFileSync(join(root, hash, 'orca-plugin.json'), 'utf8')); if (manifest.id === pluginId || entry.name.endsWith('.' + pluginId)) return root } catch {} } } catch {} return '' })()
@@ -1201,13 +1206,6 @@ function resolveDefaultHubScriptPath(explicitPath?: string): string {
   }
 
   return join(process.cwd(), 'mcp', 'omtc-mcp-hub.mjs')
-}
-
-function resolveDefaultDataDir(explicitDir?: string): string {
-  if (explicitDir && explicitDir.trim()) return explicitDir.trim()
-  const base = env.ORCA_USER_DATA_PATH?.trim() || join(env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'orca')
-  const pluginId = (() => { try { return JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'orca-plugin.json'), 'utf8')).id } catch { return basename(dirname(fileURLToPath(import.meta.url))) } })()
-  return join(base, 'plugins-data', env.ORCA_PLUGIN_KEY?.trim() || pluginId)
 }
 
 async function defaultProcessSnapshot(signal?: AbortSignal): Promise<McpProcessRow[]> {
@@ -1462,10 +1460,22 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
     deps.lockPath !== undefined
   )
   const allowHostFiles = enableBackground || hasInjectedSources
-  const dataDir = resolveDefaultDataDir(deps.dataDir)
+  const { dataDir, legacyDir } = resolvePluginDataPaths({
+    modulePath: fileURLToPath(import.meta.url),
+    dataDir: deps.dataDir ?? (deps.ledgerPath ? dirname(deps.ledgerPath) : deps.lockPath ? dirname(deps.lockPath) : undefined),
+    scan: allowHostFiles
+  })
   const ledgerPath = deps.ledgerPath ?? join(dataDir, 'mcp-hub-backup-ledger.json')
   const lockPath = deps.lockPath ?? join(dataDir, 'mcp-hub.lock.json')
-  const hubScriptPath = resolveDefaultHubScriptPath(deps.hubScriptPath)
+  const logPath = join(dataDir, 'mcp-hub.log')
+  const logSecrets: string[] = []
+  const logToDisk = createHubLogger(logPath, logSecrets)
+  const logDiagnostic = (message: unknown): void => {
+    logToDisk(message)
+    deps.log?.(redactHubLog(message, logSecrets))
+  }
+  if (allowHostFiles) migrateHubLedger(dataDir, legacyDir, ledgerPath)
+  const hubScriptPath = resolveDefaultHubScriptPath(deps.hubScriptPath, hasInjectedSources ? dataDir : undefined)
   const daemonRequest = deps.daemonRequest ?? defaultDaemonRequest
   const processSnapshot = deps.processSnapshot ?? (enableBackground ? defaultProcessSnapshot : async () => [])
 
@@ -2009,25 +2019,41 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
 
   async function probeDaemon(): Promise<McpHubDaemonStatus | null> {
     if (!allowHostFiles && !deps.daemonRequest) return null
-    if (allowHostFiles && !currentDaemon.token && existsSync(lockPath)) {
-      try {
-        const lockRaw = JSON.parse(readFileSync(lockPath, 'utf8')) as Record<string, unknown>
-        if (
-          typeof lockRaw.pid === 'number' &&
-          typeof lockRaw.port === 'number' &&
-          typeof lockRaw.token === 'string' &&
-          typeof lockRaw.adminToken === 'string'
-        ) {
-          currentDaemon = {
-            pid: lockRaw.pid,
-            port: lockRaw.port,
-            token: lockRaw.token,
-            adminToken: lockRaw.adminToken,
-            orcaPid: typeof lockRaw.orcaPid === 'number' ? lockRaw.orcaPid : null,
-            online: false
+    if (allowHostFiles && !currentDaemon.token) {
+      const candidates = [...new Set([lockPath, ...(legacyDir ? [join(legacyDir, 'mcp-hub.lock.json')] : [])])]
+      for (const candidate of candidates) {
+        try {
+          const lockRaw = JSON.parse(readFileSync(candidate, 'utf8')) as Record<string, unknown>
+          if (
+            typeof lockRaw.pid === 'number' &&
+            typeof lockRaw.port === 'number' &&
+            isHubToken(lockRaw.token) &&
+            typeof lockRaw.adminToken === 'string'
+          ) {
+            const stableToken = loadHubToken(dataDir, legacyDir, ledgerPath, lockPath)
+            if (lockRaw.token !== stableToken) continue
+            const health = await daemonRequest(
+              'GET',
+              `http://127.0.0.1:${lockRaw.port}/internal/health`,
+              { 'x-omtc-admin-token': lockRaw.adminToken },
+              undefined,
+              1500
+            )
+            if (health.status !== 200 || !isRecord(health.body) || health.body.ok !== true) continue
+            logSecrets.push(lockRaw.token, lockRaw.adminToken)
+            if (candidate !== lockPath) writeHubFileAtomic(lockPath, JSON.stringify(lockRaw) + '\n')
+            currentDaemon = {
+              pid: lockRaw.pid,
+              port: lockRaw.port,
+              token: lockRaw.token,
+              adminToken: lockRaw.adminToken,
+              orcaPid: typeof lockRaw.orcaPid === 'number' ? lockRaw.orcaPid : null,
+              online: false
+            }
+            break
           }
-        }
-      } catch {}
+        } catch {}
+      }
     }
 
     if (!currentDaemon.adminToken || !currentDaemon.port) return null
@@ -2074,7 +2100,7 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
         'POST',
         `http://127.0.0.1:${existing.port}/internal/worker-attached`,
         { 'x-omtc-admin-token': currentDaemon.adminToken },
-        {},
+        { ledgerPath, lockPath, logPath },
         1500
       ).catch(() => {})
       const synced = await daemonRequest(
@@ -2103,8 +2129,9 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
     }
 
     const orcaPid = await resolveOrcaRootPid()
-    const token = randomBytes(24).toString('hex')
+    const token = loadHubToken(dataDir, legacyDir, ledgerPath, lockPath)
     const adminToken = randomBytes(24).toString('hex')
+    logSecrets.push(token, adminToken)
     const port = cur.mcpHubPort
 
     if (deps.spawnDaemon) {
@@ -2127,6 +2154,7 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
           ...nodeSpec.extraEnv,
           OMTC_HUB_TOKEN: token,
           OMTC_HUB_ADMIN_TOKEN: adminToken,
+          OMTC_HUB_LOG: logPath,
           OMTC_HUB_INITIAL_SERVERS: JSON.stringify(poolPayload)
         }
       })
@@ -2163,33 +2191,47 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
       ...nodeSpec.extraEnv,
       OMTC_HUB_TOKEN: token,
       OMTC_HUB_ADMIN_TOKEN: adminToken,
+      OMTC_HUB_LOG: logPath,
       OMTC_HUB_INITIAL_SERVERS: JSON.stringify(poolPayload)
     }
     if (!nodeSpec.extraEnv.ELECTRON_RUN_AS_NODE) {
       delete spawnEnv.ELECTRON_RUN_AS_NODE
     }
 
-    const child = spawn(
-      nodeSpec.command,
-      [
-        hubScriptPath,
-        '--port',
-        String(port),
-        ...(orcaPid ? ['--orca-pid', String(orcaPid)] : []),
-        '--ledger',
-        ledgerPath,
-        '--lock',
-        lockPath,
-        '--idle-minutes',
-        String(cur.mcpHubIdleMinutes)
-      ],
-      {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-        env: spawnEnv
-      }
-    )
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(
+        nodeSpec.command,
+        [
+          hubScriptPath,
+          '--port',
+          String(port),
+          ...(orcaPid ? ['--orca-pid', String(orcaPid)] : []),
+          '--ledger',
+          ledgerPath,
+          '--lock',
+          lockPath,
+          '--idle-minutes',
+          String(cur.mcpHubIdleMinutes)
+        ],
+        {
+          detached: true,
+          stdio: ['ignore', 'ignore', 'pipe'],
+          windowsHide: true,
+          env: spawnEnv
+        }
+      )
+    } catch (error) {
+      logDiagnostic(`MCP Hub spawn failed: ${String(error)}`)
+      throw error
+    }
+    if (child.stderr) captureHubStderr(child.stderr, logDiagnostic, 'MCP Hub')
+    let startupError: Error | undefined
+    child.on('error', error => {
+      startupError = error
+      logDiagnostic(`MCP Hub process error: ${error.stack ?? error.message}`)
+    })
+    child.on('exit', (code, signal) => logDiagnostic(`MCP Hub exited (code=${code}, signal=${signal})`))
     child.unref()
 
     currentDaemon = {
@@ -2203,11 +2245,13 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
 
     for (let attempt = 0; attempt < 40; attempt++) {
       await delay(75)
+      if (startupError) throw startupError
       const status = await probeDaemon()
       if (status?.online) {
         return status
       }
     }
+    logDiagnostic(`MCP Hub startup timed out (port=${port}, pid=${child.pid ?? 'unknown'})`)
     throw new Error(`MCP 共享中枢守护进程启动超时 (port=${port})`)
   }
 
@@ -2543,7 +2587,12 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
 
     let eventNote = options.note ?? null
     if (shouldApplyTakeover) {
-      daemonStatus = await ensureDaemonRunning(groups)
+      try {
+        daemonStatus = await ensureDaemonRunning(groups)
+      } catch (error) {
+        logDiagnostic(`MCP Hub startup failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
+        throw error
+      }
       const modified = await applyWalTakeover(groups, daemonStatus)
       ledger = readLedger()
       if (modified > 0) {

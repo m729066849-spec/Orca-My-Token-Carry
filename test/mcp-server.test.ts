@@ -6,9 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 
-const repo = process.cwd()
+const repo = fileURLToPath(new URL('..', import.meta.url))
 const server = 'mcp/omtc-orchestration.mjs'
 type Format = 'line' | 'length'
 type McpCall = (method: string, params?: unknown, errorCode?: number) => Promise<any>
@@ -163,9 +164,10 @@ test('manifest MCP command locates installed files from an unrelated workspace w
   const storageDir = join(dataDir, 'plugins-data', plugin)
   try {
     await Promise.all(['mcp', 'src'].map(dir => mkdir(join(install, dir), { recursive: true })))
+    await mkdir(join(temp, 'src'), { recursive: true })
     await mkdir(storageDir, { recursive: true })
     await Promise.all([
-      ...['orca-plugin.json', server, 'src/orchestration.mjs'].map(path => copyFile(join(repo, path), join(install, path))),
+      ...['orca-plugin.json', server, 'src/orchestration.mjs', 'src/plugin-data-paths.mjs'].map(path => copyFile(join(repo, path), join(install, path))),
       writeFile(join(root, 'current'), hash),
       writeFile(join(storageDir, 'storage.json'), policy())
     ])

@@ -153,6 +153,7 @@ let revision = 1
 const boardStarted = Date.now()
 let boardWindow = { width: 650, height: 420, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, visible: true, drawerState: 'expanded', pinned: false, handleArmed: false, bounds: null }
 let boardSize = 4
+let longBoardContext = false
 let idleOnly = false
 let boardRevision = 0
 const presentation = () => ({ windowState: boardWindow, globalSettings, boardPresentation: { visible: boardWindow.visible, dockMode: boardWindow.dockMode, pinned: boardWindow.pinned },
@@ -175,7 +176,9 @@ function boardState(scope, query = {}) {
     return {
       key: 'session:' + id, sessionId: id, agent, title: ['运行会话', '静默等待会话', '在线空闲会话', 'UI worktree change', '待确认操作'][index] + (i >= 5 ? ' ' + i : ''),
       workspaceId: boardSize > 200 ? 'stress-' + Math.floor(i / 20) : repo ? (index === 4 ? 'sub' : 'feature') : 'main', parentWorktreeId: boardSize <= 200 && index === 4 ? 'feature' : null,
-      workspace: repo ? 'omtc-global-board' : 'research', botName: repo ? null : boardSize > 200 ? 'Research Bot ' + Math.floor(group / 3) : 'Research Bot',
+      workspace: longBoardContext ? (index === 0 ? '全局看板长中文工作区名称用于检查单行省略与上下边界完整显示' : 'omtc-global-board-very-long-hyphenated-workspace-for-context-overflow-verification') : repo ? 'omtc-global-board' : 'research',
+      hostId: longBoardContext && index === 3 ? 'ssh:board-fixture.example.internal:2222' : null,
+      botName: repo ? null : boardSize > 200 ? 'Research Bot ' + Math.floor(group / 3) : 'Research Bot',
       liveKind: repo ? 'terminal' : 'chat', orcaSessionId: repo ? null : 'chat-' + id, terminalId: repo ? 'term-' + id : null,
       model: { codex: 'auto/gpt-6.3-astra', claude: 'claude-opus', antigravity: 'gemini' }[agent],
       running: true, isActivelyRunning: active, liveState: active ? (index === 4 ? 'blocked' : 'working') : 'done',
@@ -1307,6 +1310,7 @@ const server = createServer(async (req, res) => {
     if (path === '/board' || path === '/board/') {
       boardSize = parsedUrl.searchParams.has('stress') ? clampGlobalInt(Number(parsedUrl.searchParams.get('stress')), 1500, 1, 10000) : 4
       idleOnly = parsedUrl.searchParams.get('idle') === '1'
+      longBoardContext = parsedUrl.searchParams.get('context') === 'long'
       windowVisible = parsedUrl.searchParams.get('hostHidden') !== '1'
       boardWindow = { ...boardWindow, visible: true, drawerState: 'expanded', handleArmed: true }
     }

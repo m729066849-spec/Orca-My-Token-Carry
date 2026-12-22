@@ -131,6 +131,7 @@ button { color: var(--text); font: inherit; cursor: pointer; }
 .node-kind, .node-gear, .node-count { flex: 0 0 auto; padding: 2px 6px; border: 1px solid var(--line); border-radius: 3px; background: var(--track); color: var(--muted); font-size: 10px; white-space: nowrap; }
 .node-count { background: var(--count); color: var(--text); font-family: var(--font-mono); }
 .node-subline, .node-foot { margin-top: 6px; color: var(--muted); font-size: 10px; white-space: nowrap; }
+.node-context { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 100%; flex: 0 0 auto; color: var(--muted); font-size: 10px; line-height: 12px; }
 .node-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .agent-mark svg { display: block; width: 15px; height: 15px; }
 .agent-mark[data-brand-agent="claude"], .agent-mark[data-brand-agent="codex"] { background: transparent; }
@@ -174,16 +175,26 @@ button { color: var(--text); font: inherit; cursor: pointer; }
 .cockpit-card.is-idle .meter, .cockpit-card.is-idle .meter-fill, .cockpit-card.is-idle .meter-mark, .cockpit-card.is-idle .cockpit-odo-bar i, .cockpit-odo-bar.unknown i, .cockpit-card.is-idle .ctx-waterline { background: #252525; }
 .is-lod-compact .cockpit-odo-bar { display: none; }
 .node-compact-data { justify-content: space-between; }
-.board-node-session .node-subline { min-height: 15px; }
+.board-node-session { padding-top: 6px; padding-bottom: 6px; gap: 2px; }
+.board-node-session > .node-head, .board-node-session > .node-subline, .board-node-session > .node-context, .board-node-session > .node-telemetry, .board-node-session > .cockpit-odo-bar, .board-node-session > .node-foot, .board-node-session > .node-compact-data { flex-shrink: 0; }
+.board-node-session .node-head { line-height: 18px; }
+.board-node-session .node-title { font-size: 13px; line-height: 18px; }
+.board-node-session .node-gear { line-height: 12px; }
+.board-node-session .node-subline { min-height: 15px; margin-top: 0; line-height: 13px; }
+.board-node-session .node-telemetry { margin-top: 0; padding: 4px 6px; gap: 4px; }
+.board-node-session .telemetry-label, .board-node-session .telemetry-value { line-height: 12px; }
+.board-node-session .cockpit-odo-bar { margin-top: 0; }
+.board-node-session .node-foot { margin-top: 0; line-height: 13px; }
 .board-node-session .precision { color: var(--weak); }
 .board-node-session .ctx-waterline { display: none; }
 .is-lod-compact .ctx-waterline { display: block; }
 .is-lod-compact .board-node-session .node-subline, .is-lod-compact .board-node-session .node-foot { display: none; }
-.is-lod-compact .board-node-session { font-size: 14px; }
+.is-lod-compact .board-node-session { padding-top: 5px; padding-bottom: 5px; gap: 2px; }
+.is-lod-compact .board-node-session .node-title { font-size: 12.5px; line-height: 17px; }
+.is-lod-compact .board-node-session .node-context { font-size: 10.5px; line-height: 13px; }
 .node-compact-data { display: none; }
 .is-lod-compact .node-telemetry { display: none; }
-.is-lod-compact .node-compact-data { display: flex; gap: 8px; margin-top: 8px; color: var(--text); font: 11px var(--font-mono); white-space: nowrap; }
-.is-lod-compact .board-node-session { min-height: 57px; padding-top: 7px; padding-bottom: 7px; }
+.is-lod-compact .node-compact-data { display: flex; gap: 8px; margin-top: 0; color: var(--text); font: 11px/13px var(--font-mono); white-space: nowrap; }
 .board-notice:not([hidden]) { position: absolute; right: 12px; bottom: 12px; padding: 7px 10px; background: #242424; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; }
 .is-lod-compact .node-head { gap: 4px; }
 .board-idle-toggle { position: absolute; width: 286px; padding: 8px 10px; border: 1px dashed #737373; border-radius: 5px; background: #1e1e1e; color: var(--muted); text-align: center; }

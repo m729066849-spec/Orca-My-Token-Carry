@@ -743,9 +743,10 @@
     text(field('gear-label'), row.boardStatus === 'running' ? 'D · RUN' : row.gearLabel)
     text(field('model'), row.agent + ' · ' + (row.model?.split('/').at(-1) || '未知模型'))
     const host = row.hostId && row.hostId !== 'local' ? row.hostId : 'local'
-    const sessionId = row.orcaSessionId || row.sessionId || row.key
-    text(field('node-context'), `${host} · ${row.workspace || '未关联工作区'} · ${row.agent} · ${sessionId.slice(0, 12)} · ${row.liveKind === 'terminal' ? 'terminal' : row.liveKind === 'chat' ? 'chat' : 'history'}`)
-    attr(el, 'title', `${row.title} · ${host} · ${row.workspace || '未关联工作区'} · ${row.liveKind || 'history'} · ${row.boardStatus}`)
+    const sessionId = String(row.orcaSessionId || row.sessionId || row.key || '')
+    const sessionKind = row.liveKind === 'terminal' ? 'terminal' : row.liveKind === 'chat' ? 'chat' : 'history'
+    text(field('node-context'), [host !== 'local' ? host : '', row.workspace, sessionId.slice(0, 8), sessionKind].filter(Boolean).join(' · '))
+    attr(el, 'title', [row.title, host, row.workspace, row.agent, sessionId, sessionKind, row.boardStatus].filter(Boolean).join(' · '))
     text(field('precision'), row.tpsPrecision === 'estimated' ? '~EST' : 'MS')
     text(field('warning'), row.liveState === 'blocked' ? '待确认' : row.needsCompact ? '待压缩' : '')
     const hop = ' · #' + (row.activeHopIndex ?? row.tpsHopCount)
@@ -890,13 +891,21 @@
     fitPending = true
     const w = canvas.clientWidth, h = canvas.clientHeight
     if (!snapshot?.orcaHub || !w || !h) return
-    layout = buildLayout(snapshot, cardMode === 'compact', direction)
+    layout = buildLayout(snapshot, compactAt(1), direction)
     mountHub(layout.hub)
     const inset = safeInsets(), availableWidth = Math.max(1, w - inset.left - 24), availableHeight = Math.max(1, h - inset.top - 24)
     const available = () => Math.min(availableWidth / Math.max(1, layout.width), availableHeight / Math.max(1, layout.height))
     const comfortMin = 0.88
-    if (!overview && direction === 'lr') scale = Math.max(comfortMin, Math.min(1, availableWidth / Math.max(1, layout.width)))
-    else scale = Math.max(overview ? 0.42 : 0.88, Math.min(1, available()))
+    const fitScale = () => !overview && direction === 'lr'
+      ? Math.max(comfortMin, Math.min(1, availableWidth / Math.max(1, layout.width)))
+      : Math.max(overview ? 0.42 : comfortMin, Math.min(1, available()))
+    scale = fitScale()
+    if (layout.compact !== compactAt(scale)) {
+      layout = buildLayout(snapshot, compactAt(scale), direction)
+      const refinedScale = fitScale()
+      // Keep the first safe fit if the smaller layout would cross back over the LOD threshold.
+      if (layout.compact === compactAt(refinedScale)) scale = refinedScale
+    }
     focusComfortView(inset, availableWidth, availableHeight, overview)
     fitPending = false
     userViewportDirty = false

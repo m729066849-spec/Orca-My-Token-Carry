@@ -9391,6 +9391,121 @@ test('board controls default to active and LR sessions occupy two rows across co
   assert.ok(next.output.find((item: any) => item.key === 'bot:b').y > bot.y + 136)
 })
 
+test('board context stays single-line and both fixed-height session modes reserve unshrunk rows', () => {
+  const css = readFileSync('src/board.css', 'utf8')
+  const context = css.match(/\.node-context \{([^}]+)\}/)![1]
+  for (const rule of ['display: block', 'white-space: nowrap', 'overflow: hidden', 'text-overflow: ellipsis',
+    'min-width: 0', 'max-width: 100%', 'flex: 0 0 auto', 'font-size: 10px', 'line-height: 12px']) assert.ok(context.includes(rule), rule)
+  const unshrunk = css.match(/([^{}]+)\{ flex-shrink: 0; \}/)![1]
+  for (const name of ['node-head', 'node-subline', 'node-context', 'node-telemetry', 'cockpit-odo-bar', 'node-foot', 'node-compact-data']) {
+    assert.ok(unshrunk.includes('.board-node-session > .' + name), name)
+  }
+  assert.match(css, /\.board-node-session \{ padding-top: 6px; padding-bottom: 6px; gap: 2px;/)
+  assert.match(css, /\.board-node-session \.node-head \{ line-height: 18px;/)
+  assert.match(css, /\.board-node-session \.node-title \{ font-size: 13px; line-height: 18px;/)
+  assert.match(css, /\.board-node-session \.node-gear \{ line-height: 12px;/)
+  assert.match(css, /\.board-node-session \.node-subline \{ min-height: 15px; margin-top: 0; line-height: 13px;/)
+  assert.match(css, /\.board-node-session \.node-telemetry \{ margin-top: 0; padding: 4px 6px; gap: 4px;/)
+  assert.match(css, /\.board-node-session \.cockpit-odo-bar \{ margin-top: 0;/)
+  assert.match(css, /\.board-node-session \.node-foot \{ margin-top: 0; line-height: 13px;/)
+  assert.match(css, /\.is-lod-compact \.board-node-session \{ padding-top: 5px; padding-bottom: 5px; gap: 2px;/)
+  assert.match(css, /\.is-lod-compact \.board-node-session \.node-title \{ font-size: 12\.5px; line-height: 17px;/)
+  assert.match(css, /\.is-lod-compact \.board-node-session \.node-context \{ font-size: 10\.5px; line-height: 13px;/)
+  assert.match(css, /\.is-lod-compact \.node-compact-data \{[^}]*margin-top: 0;[^}]*font: 11px\/13px/)
+})
+
+test('board session context abbreviates local and remote rows while its tooltip preserves every field', () => {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const helpers = "const pct = value => Math.max(0, Math.min(100, Number(value) || 0)) + '%'\n" + source.slice(source.indexOf('const tokens ='), source.indexOf('function buildHorizontalLayout'))
+  const update = source.slice(source.indexOf('function updateCard'), source.indexOf('function syncRhythm'))
+  const { updateCard } = runInNewContext(helpers + update + '\n;({ updateCard })', {
+    clocks: new Map(), AGENT_BRAND_ICONS: {}, snapshot: { tpsGaugeMax: 480 }
+  })
+  const base = { title: 'Session title', workspace: '全局看板长中文工作区', agent: 'codex', sessionId: 'terminal-1234567890',
+    orcaSessionId: 'chat-1234567890abcdef', key: 'session-key-1234567890', liveKind: 'chat', boardStatus: 'running',
+    cachedInputTokens: 100, freshInputTokens: 20, totalOutputTokens: 10, refetchMultiplier: 1.2 }
+  const cases = [
+    { row: base, context: '全局看板长中文工作区 · chat-123 · chat',
+      tooltip: 'Session title · local · 全局看板长中文工作区 · codex · chat-1234567890abcdef · chat · running' },
+    { row: { ...base, hostId: 'local' }, context: '全局看板长中文工作区 · chat-123 · chat',
+      tooltip: 'Session title · local · 全局看板长中文工作区 · codex · chat-1234567890abcdef · chat · running' },
+    { row: { ...base, hostId: 'ssh:board.example:2222', workspace: 'long-hyphenated-workspace-name', orcaSessionId: null, liveKind: 'terminal' },
+      context: 'ssh:board.example:2222 · long-hyphenated-workspace-name · terminal · terminal',
+      tooltip: 'Session title · ssh:board.example:2222 · long-hyphenated-workspace-name · codex · terminal-1234567890 · terminal · running' },
+    { row: { ...base, workspace: '', orcaSessionId: null, sessionId: null, liveKind: null }, context: 'session- · history',
+      tooltip: 'Session title · local · codex · session-key-1234567890 · history · running' },
+    { row: { ...base, workspace: null, orcaSessionId: null, sessionId: null, key: null, liveKind: null }, context: 'history',
+      tooltip: 'Session title · local · codex · history · running' }
+  ]
+  for (const { row, context, tooltip } of cases) {
+    const fields: any = new Proxy({}, { get(target: any, name) {
+      return target[name] ??= { textContent: '', dataset: {}, style: {}, children: Array.from({ length: 3 }, () => ({ style: {} })), classList: { toggle() {} } }
+    } })
+    const attributes: Record<string, string> = {}
+    const el = { dataset: {}, style: {}, classList: { toggle() {} },
+      getAttribute: (name: string) => attributes[name], setAttribute: (name: string, value: string) => { attributes[name] = value } }
+    updateCard({ el, fields, elapsed: {} }, { row, kind: 'session', key: row.key, width: 296, height: 64 })
+    assert.equal(fields['node-context'].textContent, context)
+    assert.equal(attributes.title, tooltip)
+    assert.equal(context.includes(' ·  · '), false)
+    assert.equal(context.includes('undefined'), false)
+  }
+})
+
+test('board auto LOD fit converges before its first viewport and bounds threshold reversal to two layouts', () => {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('const MAX_CARDS'))
+  const compact = source.slice(source.indexOf('const compactAt ='), source.indexOf('const clamp ='))
+  const fit = source.slice(source.indexOf('function safeInsets'), source.indexOf('function focusCard'))
+  const api = runInNewContext(`
+    let snapshot, layout, scale, cardMode, direction, fitPending, userViewportDirty, panX, panY
+    let builds, frames
+    const dockMode = 'horizontal', hubCard = null, canvas = { clientWidth: 0, clientHeight: 0 }
+    ${compact}
+    ${math}
+    const originalBuildLayout = buildLayout
+    buildLayout = (...args) => { builds++; return originalBuildLayout(...args) }
+    function mountHub() {}
+    function viewport() { frames.push({ compact: layout.compact, expected: compactAt(scale), scale }) }
+    ${fit}
+    ({ run(data, mode, axis, width, height, overview, initialScale = 1) {
+      snapshot = data; cardMode = mode; direction = axis; scale = initialScale; builds = 0; frames = []
+      canvas.clientWidth = width; canvas.clientHeight = height
+      fitToView(overview)
+      return { layout, scale, builds, frames, fitPending, userViewportDirty }
+    } })
+  `)
+  const data = (count: number) => ({ orcaHub: {}, bots: [], managedWorktrees: [], standaloneWorktrees: [{ id: 'w' }],
+    sessions: Array.from({ length: count }, (_, i) => ({ key: String(i), worktreeNodeId: 'w', boardStatus: 'running' })) })
+  const runs = [
+    api.run(data(40), 'lod', 'lr', 900, 420, true),
+    api.run(data(2), 'lod', 'tb', 1500, 260, true),
+    api.run(data(2), 'lod', 'tb', 1500, 309, true),
+    api.run(data(40), 'lod', 'lr', 900, 420, false, 0.5),
+    api.run(data(2), 'full', 'tb', 1500, 260, true),
+    api.run(data(2), 'compact', 'tb', 1500, 309, true)
+  ]
+  for (const result of runs) {
+    assert.equal(result.frames.length, 1)
+    assert.equal(result.frames[0].compact, result.frames[0].expected)
+    assert.equal(result.fitPending, false)
+    assert.equal(result.userViewportDirty, false)
+    assert.ok(result.builds <= 2)
+    assert.ok(result.layout.output.filter((item: any) => item.kind === 'session').every((item: any) => item.displayWidth === 296 && item.displayHeight === (result.layout.compact ? 64 : 136)))
+    for (const edge of result.layout.edges) assert.equal(result.layout.byKey.get(edge.node.key), edge.node)
+  }
+  for (const result of runs.slice(0, 3)) {
+    assert.ok(result.scale < 0.75)
+    assert.equal(result.layout.compact, true)
+    assert.equal(result.builds, 2)
+  }
+  assert.ok(runs[1].scale > 120 / 260)
+  assert.equal(runs[2].scale, 169 / 260)
+  assert.equal(runs[3].layout.compact, false)
+  assert.equal(runs[4].layout.compact, false)
+  assert.equal(runs[5].layout.compact, true)
+})
+
 test('board RPC persists pin, focuses terminals and idle worktrees and tucks only after successful unpinned jumps', async () => {
   const board = fakeBoardWindowController()
   const { worker, host, runtime } = await createFixture({

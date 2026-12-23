@@ -37,13 +37,15 @@
   const BOT_WIDTH = 276, BOT_HEAD_H = 68, WS_LIST_PAD_Y = 12, WS_ROW_H = 28, WS_ROW_GAP = 4, WS_COLLAPSE_LIMIT = 6, WS_TOGGLE_H = 24
   const compareBoardText = (a, b) => String(a ?? '').localeCompare(String(b ?? ''), undefined, { numeric: true, sensitivity: 'base' })
   const worktreeTotals = tree => (Number(tree?.runningCount) || 0) + (Number(tree?.waitingCount) || 0) + (Number(tree?.idleCount) || 0) + (Number(tree?.foldedIdleCount) || 0)
+  // homeWorktreeId is a bare workspace id while tree.id is prefixed; tree.worktreeId carries the bare id.
+  const isBotHomeTree = (tree, bot) => tree.isMainWorktree === true || (bot?.homeWorktreeId != null && (tree.id === bot.homeWorktreeId || tree.worktreeId === bot.homeWorktreeId))
   // Five-level deterministic jump target inside a merged repo group.
   function resolvePrimaryWorktree(group, bot) {
     const list = group.worktrees.slice()
     const tier = tree => {
       const running = Number(tree.runningCount) || 0
       if (running > 0) return 0
-      if (tree.isMainWorktree === true || tree.id === bot?.homeWorktreeId) return 1
+      if (isBotHomeTree(tree, bot)) return 1
       if ((Number(tree.waitingCount) || 0) > 0) return 2
       return 3
     }
@@ -69,7 +71,7 @@
       }
       group.matchWorktreeIds.push(tree.id)
       group.worktrees.push(tree)
-      if (tree.id === bot.homeWorktreeId || tree.isMainWorktree === true) group.isHome = true
+      if (isBotHomeTree(tree, bot)) group.isHome = true
       if (tree.hasRedlineAlert === true) group.hasRedlineAlert = true
       group.runningCount += Number(tree.runningCount) || 0
       group.waitingCount += Number(tree.waitingCount) || 0

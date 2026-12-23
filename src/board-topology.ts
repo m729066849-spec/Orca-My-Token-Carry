@@ -254,7 +254,8 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   const gaugeMax = numberValue(settings?.tpsGaugeMax, 480)
   const hub: BoardHubNode = { id: 'hub:orca', title: 'Orca 运行中枢', ...counts, botCount: bots.size,
     standaloneWorktreeCount: standaloneWorktrees.length, managedWorktreeCount: managedWorktrees.length,
-    loadRatio: Math.max(0, Math.min(1, counts.totalActiveTps / Math.max(1, gaugeMax))) }
+    loadRatio: Math.max(0, Math.min(1, counts.totalActiveTps / Math.max(1, gaugeMax))),
+    hasRedlineAlert: [...bots.values()].some(bot => bot.hasRedlineAlert) || [...worktrees.values()].some(tree => tree.hasRedlineAlert) }
   return { generatedAt, windowState: normalizeWindowState(input.windowState), sessions, counts: {
     running: counts.runningCount, waiting: counts.waitingCount, idle: counts.idleCount, foldedIdle: counts.foldedIdleCount, totalActiveTps: counts.totalActiveTps
   }, orcaHub: hub, bots: [...bots.values()].sort((a, b) =>

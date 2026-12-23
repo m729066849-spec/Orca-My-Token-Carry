@@ -9276,6 +9276,37 @@ test('board topology: active folds only online idle and keeps L1 siblings and te
   assert.equal(buildBoardTopology({ ...input, windowState: { height: 646 } as BoardWindowState }).windowState.height, 646)
 })
 
+test('board topology: hub redline alert mirrors bot, managed and standalone session redlines', () => {
+  const base = assembleLedger([history('sample')], workspaces, [measured('sample')], [], [], configDefaults)[0]
+  const row = { ...base, running: true, isActivelyRunning: false, liveKind: 'chat' as const, liveState: 'done' as const,
+    currentContext: 50000, peakContext: 60000, effectiveRule: null, lastHopTps: null,
+    compactCapability: 'auto_supported' as const, compactStatus: 'waterline_ok' as const }
+  const ledger = [
+    { ...row, key: 'run', workspaceId: 'home', botName: 'review-bot', liveState: 'working' as const },
+    { ...row, key: 'solo', workspaceId: 'solo', liveState: 'working' as const, currentContext: 175000 }
+  ]
+  const input = { ledger, generatedAt: 5000, settings: { ...DEFAULT_GLOBAL_SETTINGS, maxContextTokens: 200000, contextRedlinePct: 85 } }
+  // 175000 / 200000 = 87.5% >= 85% redline on a standalone worktree.
+  const soloRed = buildBoardTopology(input)
+  assert.equal(soloRed.standaloneWorktrees[0].hasRedlineAlert, true)
+  assert.equal(soloRed.orcaHub.hasRedlineAlert, true)
+  // Managed bot session at 85% threshold drives the hub flag through the bot aggregate.
+  const botRed = buildBoardTopology({ ...input, ledger: [ledger[0], { ...row, key: 'ok', workspaceId: 'home', botName: 'review-bot', liveState: 'working' as const }].map(item => item.key === 'run' ? { ...item, currentContext: 170000 } : item) })
+  assert.equal(botRed.bots[0].hasRedlineAlert, true)
+  assert.equal(botRed.managedWorktrees[0].hasRedlineAlert, true)
+  assert.equal(botRed.orcaHub.hasRedlineAlert, true)
+  // needsCompact marks the session redline even when context is unknown.
+  const compactRed = buildBoardTopology({ ...input, ledger: [{ ...row, key: 'n', workspaceId: 'solo', liveState: 'working' as const, currentContext: null, peakContext: null, needsCompact: true }] })
+  assert.equal(compactRed.orcaHub.hasRedlineAlert, true)
+  // Below threshold stays false.
+  const calm = buildBoardTopology({ ...input, ledger: [{ ...row, key: 'c', workspaceId: 'solo', liveState: 'working' as const }] })
+  assert.equal(calm.orcaHub.hasRedlineAlert, false)
+  // UI reads orcaHub.hasRedlineAlert for the is-err sonar state.
+  const ui = readFileSync('src/board-ui.js', 'utf8')
+  assert.match(ui, /row\.hasRedlineAlert \? 'is-err'/)
+  assert.match(ui, /orcaHub/)
+})
+
 test('board topology: live refreshes keep deterministic status-first ordering', () => {
   const base = assembleLedger([history('sample')], workspaces, [measured('sample')], [], [], configDefaults)[0]
   const row = { ...base, liveKind: 'chat' as const, compactCapability: 'auto_supported' as const, compactStatus: 'waterline_ok' as const }
@@ -9775,39 +9806,48 @@ test('board bot inline worktrees: repo merge, deterministic order and five-level
   const source = readFileSync('src/board-ui.js', 'utf8')
   const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('// Local spine coordinates'))
   const api = runInNewContext(math + '\n;({ groupBotWorktrees, resolvePrimaryWorktree, botPanelHeight, expandedBotWs, BOT_HEAD_H, WS_LIST_PAD_Y, WS_ROW_H, WS_ROW_GAP, WS_TOGGLE_H })')
-  const bot = { id: 'bot:alpha', homeWorktreeId: 'wt:home' }
+  const bot = { id: 'bot:alpha', homeWorktreeId: 'home' }
   const trees = [
-    { id: 'wt:idle', parentBotId: 'bot:alpha', repoName: 'zeta', branchLabel: 'feature/z', runningCount: 0, waitingCount: 0, idleCount: 2, foldedIdleCount: 1, totalActiveTps: 0, hasRedlineAlert: false },
-    { id: 'wt:home', parentBotId: 'bot:alpha', repoName: 'alpha', branchLabel: 'main', isMainWorktree: true, runningCount: 0, waitingCount: 0, idleCount: 1, foldedIdleCount: 0, totalActiveTps: 0, hasRedlineAlert: false },
-    { id: 'wt:run2', parentBotId: 'bot:alpha', repoName: 'alpha', branchLabel: 'feature/a', runningCount: 1, waitingCount: 0, idleCount: 0, foldedIdleCount: 0, totalActiveTps: 40, hasRedlineAlert: true },
-    { id: 'wt:run1', parentBotId: 'bot:alpha', repoName: 'alpha', branchLabel: 'feature/b', runningCount: 1, waitingCount: 0, idleCount: 0, foldedIdleCount: 0, totalActiveTps: 120, hasRedlineAlert: false },
-    { id: 'wt:wait', parentBotId: 'bot:alpha', repoName: 'beta', branchLabel: 'feature/w', runningCount: 0, waitingCount: 2, idleCount: 3, foldedIdleCount: 0, totalActiveTps: 0, hasRedlineAlert: false },
-    { id: 'wt:other', parentBotId: 'bot:beta', repoName: 'alpha', branchLabel: 'main', runningCount: 5, waitingCount: 0, idleCount: 0, foldedIdleCount: 0, totalActiveTps: 999, hasRedlineAlert: false }
+    { id: 'worktree:idle', worktreeId: 'idle', parentBotId: 'bot:alpha', repoName: 'zeta', branchLabel: 'feature/z', runningCount: 0, waitingCount: 0, idleCount: 2, foldedIdleCount: 1, totalActiveTps: 0, hasRedlineAlert: false },
+    { id: 'worktree:home', worktreeId: 'home', parentBotId: 'bot:alpha', repoName: 'alpha', branchLabel: 'main', isMainWorktree: false, runningCount: 0, waitingCount: 0, idleCount: 1, foldedIdleCount: 0, totalActiveTps: 0, hasRedlineAlert: false },
+    { id: 'worktree:run2', worktreeId: 'run2', parentBotId: 'bot:alpha', repoName: 'alpha', branchLabel: 'feature/a', runningCount: 1, waitingCount: 0, idleCount: 0, foldedIdleCount: 0, totalActiveTps: 40, hasRedlineAlert: true },
+    { id: 'worktree:run1', worktreeId: 'run1', parentBotId: 'bot:alpha', repoName: 'alpha', branchLabel: 'feature/b', runningCount: 1, waitingCount: 0, idleCount: 0, foldedIdleCount: 0, totalActiveTps: 120, hasRedlineAlert: false },
+    { id: 'worktree:wait', worktreeId: 'wait', parentBotId: 'bot:alpha', repoName: 'beta', branchLabel: 'feature/w', runningCount: 0, waitingCount: 2, idleCount: 3, foldedIdleCount: 0, totalActiveTps: 0, hasRedlineAlert: false },
+    { id: 'worktree:other', worktreeId: 'other', parentBotId: 'bot:beta', repoName: 'alpha', branchLabel: 'main', runningCount: 5, waitingCount: 0, idleCount: 0, foldedIdleCount: 0, totalActiveTps: 999, hasRedlineAlert: false }
   ]
   const groups = api.groupBotWorktrees(bot, trees)
   assert.deepEqual(Array.from(groups, (g: any) => g.groupKey), ['bot:alpha::repo::alpha', 'bot:alpha::repo::beta', 'bot:alpha::repo::zeta'])
   const alpha = groups[0]
-  assert.deepEqual(Array.from(alpha.matchWorktreeIds), ['wt:home', 'wt:run2', 'wt:run1'])
+  assert.deepEqual(Array.from(alpha.matchWorktreeIds), ['worktree:home', 'worktree:run2', 'worktree:run1'])
   assert.equal(alpha.worktreeCount, 3)
   assert.equal(alpha.totalSessions, 3)
   assert.equal(alpha.runningCount, 2)
   assert.equal(alpha.totalActiveTps, 160)
+  // Folder Bot home has no isMainWorktree flag: bare worktreeId matches homeWorktreeId.
   assert.equal(alpha.isHome, true)
   assert.equal(alpha.hasRedlineAlert, true)
   // Level 1: running member with highest TPS wins over the home/worktree main branch.
-  assert.equal(api.resolvePrimaryWorktree(alpha, bot), 'wt:run1')
-  // Level 2: no running members -> main worktree or bot home.
-  assert.equal(api.resolvePrimaryWorktree(groups[1], bot), 'wt:wait')
-  const noRun = api.groupBotWorktrees({ id: 'bot:alpha', homeWorktreeId: 'wt:feature' }, [
-    { ...trees[1], id: 'wt:main', isMainWorktree: false, idleCount: 0 },
-    { ...trees[1], id: 'wt:feature', isMainWorktree: false, idleCount: 5 }
+  assert.equal(api.resolvePrimaryWorktree(alpha, bot), 'worktree:run1')
+  // Level 2: no running members -> main worktree or bot home (isMainWorktree fallback).
+  assert.equal(api.resolvePrimaryWorktree(groups[1], bot), 'worktree:wait')
+  const noRun = api.groupBotWorktrees({ id: 'bot:alpha', homeWorktreeId: 'feature' }, [
+    { ...trees[1], id: 'worktree:main', worktreeId: 'main', isMainWorktree: false, idleCount: 0 },
+    { ...trees[1], id: 'worktree:feature', worktreeId: 'feature', isMainWorktree: false, idleCount: 5 }
   ])[0]
-  assert.equal(api.resolvePrimaryWorktree(noRun, { id: 'bot:alpha', homeWorktreeId: 'wt:feature' }), 'wt:feature')
-  const idleOnly = api.groupBotWorktrees({ id: 'bot:alpha', homeWorktreeId: 'wt:h' }, [
-    { ...trees[0], id: 'wt:b', repoName: 'r', branchLabel: 'b' },
-    { ...trees[0], id: 'wt:a', repoName: 'r', branchLabel: 'a' }
+  assert.equal(noRun.isHome, true)
+  assert.equal(api.resolvePrimaryWorktree(noRun, { id: 'bot:alpha', homeWorktreeId: 'feature' }), 'worktree:feature')
+  const mainFallback = api.groupBotWorktrees({ id: 'bot:alpha', homeWorktreeId: 'gone' }, [
+    { ...trees[1], id: 'worktree:main', worktreeId: 'main', isMainWorktree: true, idleCount: 0 },
+    { ...trees[1], id: 'worktree:feature', worktreeId: 'feature', isMainWorktree: false, idleCount: 5 }
   ])[0]
-  assert.equal(api.resolvePrimaryWorktree(idleOnly, { id: 'bot:alpha', homeWorktreeId: 'wt:h' }), 'wt:a')
+  assert.equal(mainFallback.isHome, true)
+  assert.equal(api.resolvePrimaryWorktree(mainFallback, { id: 'bot:alpha', homeWorktreeId: 'gone' }), 'worktree:main')
+  const idleOnly = api.groupBotWorktrees({ id: 'bot:alpha', homeWorktreeId: 'h' }, [
+    { ...trees[0], id: 'worktree:b', worktreeId: 'b', repoName: 'r', branchLabel: 'b' },
+    { ...trees[0], id: 'worktree:a', worktreeId: 'a', repoName: 'r', branchLabel: 'a' }
+  ])[0]
+  assert.equal(idleOnly.isHome, false)
+  assert.equal(api.resolvePrimaryWorktree(idleOnly, { id: 'bot:alpha', homeWorktreeId: 'h' }), 'worktree:a')
   // Default fold: 6 rows + toggle height; 7th row expands purely mathematically.
   assert.equal(api.botPanelHeight('bot:a', 0), 68)
   assert.equal(api.botPanelHeight('bot:a', 3), 68 + 12 + 3 * 28 + 2 * 4)
@@ -9876,6 +9916,9 @@ test('board bot container has no nested buttons and hover linkage keeps session 
   for (const token of ['.node-bot-head', '.node-ws-list', '.node-ws-item', '.node-ws-toggle', '.is-ws-highlight', '.is-ws-dim']) {
     assert.ok(css.includes(token), token)
   }
+  // Bot card class is `board-node board-node-bot`; the panel reset selector must match it.
+  assert.match(css, /\.board-node\.board-node-bot \{ padding: 0; gap: 0; justify-content: flex-start; overflow: hidden; \}/)
+  assert.equal(css.includes('.board-node.node-bot'), false)
   // Hover rules only add stroke/shadow/opacity to the new state classes; old cockpit rules remain untouched.
   assert.match(source, /const anyHit = Boolean\(hovered\) && sessionCards\.some/)
   assert.match(css, /\.board-node-session\.is-ws-highlight \{ border-color: #78c2b4; box-shadow:/)

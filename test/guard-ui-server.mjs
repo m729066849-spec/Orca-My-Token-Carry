@@ -199,7 +199,7 @@ function boardState(scope, query = {}) {
 function inlineWsBoardState(scope, query, now) {
   const group = (i, repo, branch, running, waiting, idle, extra = {}) => ({
     key: 'session:' + repo + '-' + branch, sessionId: repo + '-' + branch, agent: 'codex', title: repo + ' ' + branch,
-    workspaceId: 'feature', workspace: repo, botName: 'Research Bot', liveKind: 'chat', orcaSessionId: 'chat-' + repo + '-' + branch,
+    workspaceId: 'ws-' + i, workspace: repo, botName: 'Research Bot', liveKind: 'chat', orcaSessionId: 'chat-' + repo + '-' + branch,
     model: 'auto/gpt-6.3-astra', running: true, isActivelyRunning: running, liveState: running ? 'working' : 'done',
     compactStatus: waiting ? 'waiting_idle' : 'waterline_ok', needsCompact: false, activeHopStartedAt: running ? boardStarted - 8000 : null,
     idleRequiredMs: 300000, idleMs: now - boardStarted + 12000, updatedAt: now - i,
@@ -222,7 +222,7 @@ function inlineWsBoardState(scope, query, now) {
     group(11, 'research', 'main', true, false, false, { botName: null }),
     group(12, 'games', 'main', true, false, false, { botName: null })
   ]
-  const workspaces = ledger.map(row => ({ id: 'feature', name: row.workspace, project: row.workspace, branch: row.workspaceId, botName: row.botName, isBotHome: row.workspaceId === 'main' && row.workspace === 'offerpai_backend' }))
+  const workspaces = ledger.map(row => ({ id: row.workspaceId, name: row.workspace, project: row.workspace, branch: row.workspaceId, botName: row.botName, botFolder: row.botName ? 'C:/bots/' + row.botName.toLowerCase().replace(/ /g, '-') : null, isBotHome: row.workspaceId === 'ws-0' }))
   return { ...buildBoardTopology({ ledger, workspaces, scope, idleLimit: query.idleLimit, expandedLimits: query.expandedLimits, windowState: boardWindow, generatedAt: now,
     settings: { ...globalSettings, maxContextTokens: 200000, maxTurnsInterval: 40 } }), ...presentation() }
 }

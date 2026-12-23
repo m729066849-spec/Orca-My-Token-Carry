@@ -204,7 +204,7 @@ button { color: var(--text); font: inherit; cursor: pointer; }
 @media (max-width: 930px) { .board-toolbar { gap: 4px; padding-inline: 5px; } .board-summary { gap: 6px; font-size: 10px; } .board-controls { gap: 3px; } .board-segment button, .board-zoom button { padding-inline: 4px; font-size: 10px; } }
 
 /* Bot inline managed-worktree list (v2.2 §4-§5) */
-.board-node.node-bot { padding: 0; gap: 0; justify-content: flex-start; overflow: hidden; }
+.board-node.board-node-bot { padding: 0; gap: 0; justify-content: flex-start; overflow: hidden; }
 .node-bot-head { flex: 0 0 68px; height: 68px; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 4px; padding: 6px 10px; overflow: hidden; cursor: pointer; }
 .node-bot-head .node-subline { margin-top: 0; }
 .node-bot-head:focus-visible { outline: 1px solid var(--weak); outline-offset: -2px; border-radius: 6px; }

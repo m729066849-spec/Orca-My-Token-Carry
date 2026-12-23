@@ -3369,6 +3369,32 @@ html, body {
   gap: 6px;
 }
 
+.bot-share-field, .bot-share-status {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.bot-share-field .input, .bot-share-actions .input { min-width: 0; }
+
+.bot-share-actions, .bot-share-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 6px;
+}
+
+.bot-share-actions .input, .bot-share-link .bot-share-field { flex: 1 1 140px; }
+.bot-share-status { border-top: 1px solid var(--border); padding-top: 8px; }
+.bot-share-status p, .bot-share-status dd { margin: 0; overflow-wrap: anywhere; }
+.bot-share-status dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 10px; margin: 0; }
+.bot-share-status dt { color: var(--muted-foreground); }
+.bot-share-error { color: var(--destructive); }
+.bot-share-link { padding: 6px; background: var(--secondary); border-radius: var(--radius-sm); }
+.bot-share-visitors { width: 100%; border-collapse: collapse; }
+.bot-share-visitors :is(th, td) { padding: 4px; border-bottom: 1px solid var(--border); text-align: left; overflow-wrap: anywhere; }
+.bot-share-visitors th { color: var(--muted-foreground); }
+
 .settings-presets {
   display: flex;
   flex-wrap: wrap;

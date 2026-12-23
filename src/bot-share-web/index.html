@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Bot 外部共享</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/share/app.css" crossorigin="anonymous">
+  <script type="module" src="/share/app.js"></script>
+</head>
+<body>
+  <main id="login" class="login" hidden>
+    <form id="login-form" class="login-card">
+      <span class="avatar" data-icon="shield"></span>
+      <h1>Bot 外部共享</h1>
+      <p id="login-status" class="muted" role="status">请输入访客 Token 以访问共享会话。</p>
+      <label class="field">访客 Token
+        <input id="token" type="password" required autocomplete="off" spellcheck="false" maxlength="512">
+      </label>
+      <button id="login-submit" class="button primary" type="submit" data-icon="arrow-right">登录</button>
+    </form>
+  </main>
+  <div id="workspace" class="workspace" hidden>
+    <header class="topbar">
+      <button id="sessions-toggle" type="button" class="button icon-button mobile-only" aria-label="会话列表" aria-controls="sessions-panel" aria-expanded="false" data-icon="menu"></button>
+      <span class="avatar" data-icon="bot"></span>
+      <div class="identity">
+        <h1 id="bot-name">Bot 外部共享</h1>
+        <span id="connection" class="connection" role="status">连接中</span>
+      </div>
+      <span id="session-title" class="session-title">访客会话</span>
+      <div class="top-actions">
+        <button id="refresh" type="button" class="button" data-icon="refresh"><span>刷新</span></button>
+        <button id="drawer-toggle" type="button" class="button" aria-controls="drawer" aria-expanded="false" data-icon="panel"><span>详情</span></button>
+        <button id="logout" type="button" class="button" data-icon="logout"><span>退出登录</span></button>
+      </div>
+    </header>
+    <div id="layout" class="layout">
+      <aside id="sessions-panel" class="sessions" aria-label="会话列表">
+        <div class="aside-head"><h2>会话</h2><button id="new-session" type="button" class="button icon-button" aria-label="新建会话" title="新建会话" data-icon="plus"></button></div>
+        <div id="sessions" class="session-list"></div>
+      </aside>
+      <main class="chat" aria-label="会话消息">
+        <div id="scroller" class="scroller" tabindex="0" aria-label="消息历史">
+          <div class="timeline">
+            <div class="history-actions"><button id="older" type="button" class="button" data-icon="up" hidden>加载更早消息</button></div>
+            <p id="chat-empty" class="empty" role="status">正在加载会话…</p>
+            <div id="messages" class="messages"></div>
+          </div>
+        </div>
+        <form id="composer" class="composer" hidden>
+          <div class="composer-card">
+            <div id="attachments" class="attachments" hidden></div>
+            <textarea id="message" rows="3" aria-label="消息" placeholder="输入消息，Enter 发送，Shift + Enter 换行"></textarea>
+            <div class="composer-bar">
+              <button id="attach" type="button" class="button icon-button" aria-label="添加图片" title="添加图片" data-icon="paperclip"></button>
+              <input id="file-picker" type="file" accept="image/*" multiple hidden>
+              <div id="options" class="options" hidden>
+                <select id="model" aria-label="模型"></select>
+                <select id="effort" aria-label="推理强度"></select>
+              </div>
+              <span id="options-hint" class="muted" hidden>模型选项暂不可用</span>
+              <label class="queue" title="运行中时排队"><input id="queue" type="checkbox"> 排队</label>
+              <button id="cancel" type="button" class="button" data-icon="square" hidden>打断</button>
+              <button id="send" type="submit" class="button primary" data-icon="send">发送</button>
+            </div>
+          </div>
+        </form>
+      </main>
+      <button id="backdrop" type="button" aria-label="关闭侧栏" class="backdrop" hidden></button>
+      <aside id="drawer" class="drawer" aria-label="会话详情" hidden>
+        <div class="aside-head"><h2>会话详情</h2><button id="drawer-close" type="button" class="button icon-button" aria-label="收起详情" data-icon="x"></button></div>
+        <div class="drawer-scroll">
+          <section class="drawer-section"><h3>Items</h3><div id="items"></div><div id="item-detail"></div></section>
+          <section class="drawer-section"><h3>Workers</h3><div id="workers"></div></section>
+        </div>
+      </aside>
+    </div>
+  </div>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <noscript>请启用 JavaScript 以使用 Bot 外部共享。</noscript>
+</body>
+</html>

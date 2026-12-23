@@ -153,6 +153,22 @@ invalidTargets.forEach((target, index) => {
 })
 let globalSettings = { ...DEFAULT_GLOBAL_SETTINGS }
 let globalSettingsRevision = 1
+let botSharePaired = false
+const botShareVisitors = []
+const botShareKeys = ['botShareEnabled', 'botShareBotId', 'botSharePort', 'botShareLanEnabled', 'botSharePublicOrigin']
+
+function botShareStatus() {
+  const { botShareEnabled: enabled, botShareBotId: botId, botShareLanEnabled: lan, botSharePort, botSharePublicOrigin } = globalSettings
+  const running = enabled && botSharePaired && botId === 'bot-demo'
+  const port = running ? botSharePort || 18972 : null
+  return {
+    enabled, running, connected: botSharePaired, paired: botSharePaired, botId,
+    address: running ? (lan && botSharePublicOrigin.split(',')[0].trim() || 'http://127.0.0.1:' + port) : null,
+    bind: running ? (lan ? '0.0.0.0' : '127.0.0.1') : null, port, error: null,
+    bots: [{ id: 'bot-demo', name: '演示 Bot', agent: 'codex', paused: false }], visitors: botShareVisitors
+  }
+}
+
 let settingsOpen = false
 let windowVisible = true
 const calls = []
@@ -932,6 +948,33 @@ function guard() {
 }
 function request(name, input) {
   calls.push({ name, input })
+  if (name === 'botShare.status') return botShareStatus()
+  if (name === 'botShare.pairStart' || name === 'botShare.revokeDevice') {
+    botSharePaired = name === 'botShare.pairStart'
+    const status = botShareStatus()
+    emit('botShare.changed', status)
+    return status
+  }
+  if (name === 'botShare.visitor.create') {
+    const status = botShareStatus()
+    if (!status.running) throw new Error('共享服务未启动')
+    const visitor = {
+      id: 'demo-visitor-' + (botShareVisitors.length + 1), label: String(input?.label || '访客').slice(0, 128),
+      botId: status.botId, createdAt: Date.now(), revokedAt: null, sessionCount: 0
+    }
+    botShareVisitors.unshift(visitor)
+    emit('botShare.changed', botShareStatus())
+    const token = 'fixture-only-' + visitor.id
+    return { visitor, token, url: status.address + '/share/?token=' + token }
+  }
+  if (name === 'botShare.visitor.revoke') {
+    const visitor = botShareVisitors.find(entry => entry.id === input?.id && entry.revokedAt === null)
+    if (!visitor) return false
+    visitor.revokedAt = Date.now()
+    emit('botShare.changed', botShareStatus())
+    return true
+  }
+  if (name === 'botShare.visitor.list') return botShareVisitors
   if (name === 'board.getState') return boardState(input?.scope, input)
   if (name === 'board.openWindow') return changeBoard('expanded')
   if (name === 'board.tuckWindow') return changeBoard('tucked')
@@ -1249,6 +1292,7 @@ function request(name, input) {
     ) {
       emit('mcpHub.changed', buildMcpHubState())
     }
+    if (botShareKeys.some(key => prev[key] !== globalSettings[key])) emit('botShare.changed', botShareStatus())
     emit('state', statePayload())
     return settingsRes
   }
@@ -1265,6 +1309,7 @@ function request(name, input) {
     emit('settings.changed', settingsRes)
     emit('memory.changed', buildMemoryState())
     emit('mcpHub.changed', buildMcpHubState())
+    if (botShareKeys.some(key => prev[key] !== globalSettings[key])) emit('botShare.changed', botShareStatus())
     emit('state', statePayload())
     return settingsRes
   }

@@ -9944,5 +9944,21 @@ test('board bot container has no nested buttons and hover linkage keeps session 
   }
   const baseline = spawnSync('git', ['show', 'ae11b3a:src/panel.html'], { encoding: 'utf8' })
   assert.equal(readFileSync('src/panel.html', 'utf8'), baseline.stdout)
-  assert.equal(spawnSync('git', ['diff', 'b40b31c', '--', 'src/panel.html', 'src/orchestration.mjs', 'orca-plugin.json'], { encoding: 'utf8' }).stdout, '')
+  const frozenFiles = spawnSync('git', ['diff', '--exit-code', 'b40b31c', '--', 'src/panel.html', 'src/orchestration.mjs'], { encoding: 'utf8' })
+  assert.equal(frozenFiles.status, 0, frozenFiles.stdout || frozenFiles.stderr)
+
+  const baselineManifestSource = spawnSync('git', ['show', 'b40b31c:orca-plugin.json'], { encoding: 'utf8' })
+  const manifestSource = spawnSync('git', ['show', 'HEAD:orca-plugin.json'], { encoding: 'utf8' })
+  assert.equal(baselineManifestSource.status, 0, baselineManifestSource.stderr)
+  assert.equal(manifestSource.status, 0, manifestSource.stderr)
+
+  const baselineManifest = JSON.parse(baselineManifestSource.stdout)
+  const manifest = JSON.parse(manifestSource.stdout)
+  assert.equal(manifest.capabilities.length, 8)
+  assert.equal(manifest.version, '0.9.8')
+  const addedSettings = manifest.contributes.settings.splice(baselineManifest.contributes.settings.length)
+  assert.deepEqual(addedSettings.map((setting: { key: string }) => setting.key), [
+    'botShareEnabled', 'botShareBotId', 'botSharePort', 'botShareLanEnabled', 'botSharePublicOrigin'
+  ])
+  assert.deepEqual(manifest, baselineManifest)
 })

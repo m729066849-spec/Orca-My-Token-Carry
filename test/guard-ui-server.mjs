@@ -41,7 +41,12 @@ const DEFAULT_GLOBAL_SETTINGS = {
   mcpHubEnabled: true,
   mcpHubAutoTakeover: true,
   mcpHubPort: 18971,
-  mcpHubIdleMinutes: 15
+  mcpHubIdleMinutes: 15,
+  botShareEnabled: false,
+  botShareBotId: "",
+  botSharePort: 0,
+  botShareLanEnabled: false,
+  botSharePublicOrigin: ""
 }
 
 function clampGlobalInt(value, fallback, min, max) {
@@ -95,7 +100,12 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     mcpHubEnabled: pickBool('mcpHubEnabled'),
     mcpHubAutoTakeover: pickBool('mcpHubAutoTakeover'),
     mcpHubPort: clampGlobalInt(source.mcpHubPort, baseInt('mcpHubPort'), 10240, 65500),
-    mcpHubIdleMinutes: clampGlobalInt(source.mcpHubIdleMinutes, baseInt('mcpHubIdleMinutes'), 1, 240)
+    mcpHubIdleMinutes: clampGlobalInt(source.mcpHubIdleMinutes, baseInt('mcpHubIdleMinutes'), 1, 240),
+    botShareEnabled: pickBool('botShareEnabled'),
+    botShareBotId: typeof source.botShareBotId === 'string' ? source.botShareBotId.trim().slice(0, 128) : (typeof fb.botShareBotId === 'string' ? fb.botShareBotId : ''),
+    botSharePort: clampGlobalInt(source.botSharePort, baseInt('botSharePort'), 0, 65535),
+    botShareLanEnabled: pickBool('botShareLanEnabled'),
+    botSharePublicOrigin: typeof source.botSharePublicOrigin === 'string' ? source.botSharePublicOrigin.trim().slice(0, 500) : (typeof fb.botSharePublicOrigin === 'string' ? fb.botSharePublicOrigin : '')
   }
 }
 

@@ -129,6 +129,21 @@
         "type": "boolean",
         "default": true,
         "title": "同步阈值至 Codex 引擎 (config.toml)"
+      },
+      {
+        "key": "botShareEnabled", "type": "boolean", "default": false, "title": "Enable Bot sharing"
+      },
+      {
+        "key": "botShareBotId", "type": "string", "maxLength": 128, "default": "", "title": "Shared Bot ID"
+      },
+      {
+        "key": "botSharePort", "type": "integer", "minimum": 0, "maximum": 65535, "default": 0, "title": "Sharing port"
+      },
+      {
+        "key": "botShareLanEnabled", "type": "boolean", "default": false, "title": "Allow local network access"
+      },
+      {
+        "key": "botSharePublicOrigin", "type": "string", "maxLength": 500, "default": "", "title": "Allowed public Origin"
       }
     ]
   },

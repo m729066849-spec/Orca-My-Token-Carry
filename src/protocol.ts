@@ -321,7 +321,15 @@ export type GlobalSettings = {
   mcpHubAutoTakeover: boolean
   mcpHubPort: number
   mcpHubIdleMinutes: number
+  botShareEnabled: boolean
+  botShareBotId: string
+  botSharePort: number
+  botShareLanEnabled: boolean
+  botSharePublicOrigin: string
 }
+
+export type BotSharePublicVisitor = { id: string; label: string; botId: string; createdAt: number; revokedAt: number | null; sessionCount: number }
+export type BotShareStatus = { enabled: boolean; running: boolean; connected: boolean; paired: boolean; botId: string; address: string | null; error: string | null; visitors: BotSharePublicVisitor[] }
 
 export type GlobalSettingsResult = {
   globalSettings: GlobalSettings
@@ -379,7 +387,12 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   mcpHubEnabled: true,
   mcpHubAutoTakeover: true,
   mcpHubPort: 18971,
-  mcpHubIdleMinutes: 15
+  mcpHubIdleMinutes: 15,
+  botShareEnabled: false,
+  botShareBotId: "",
+  botSharePort: 0,
+  botShareLanEnabled: false,
+  botSharePublicOrigin: ""
 }
 
 function clampGlobalInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -469,7 +482,12 @@ export function normalizeGlobalSettings(
     mcpHubEnabled: pickBool('mcpHubEnabled'),
     mcpHubAutoTakeover: pickBool('mcpHubAutoTakeover'),
     mcpHubPort: clampGlobalInt(source.mcpHubPort, baseInt('mcpHubPort'), 10240, 65500),
-    mcpHubIdleMinutes: clampGlobalInt(source.mcpHubIdleMinutes, baseInt('mcpHubIdleMinutes'), 1, 240)
+    mcpHubIdleMinutes: clampGlobalInt(source.mcpHubIdleMinutes, baseInt('mcpHubIdleMinutes'), 1, 240),
+    botShareEnabled: pickBool('botShareEnabled'),
+    botShareBotId: typeof source.botShareBotId === 'string' ? source.botShareBotId.trim().slice(0, 128) : (typeof fb.botShareBotId === 'string' ? fb.botShareBotId : ''),
+    botSharePort: clampGlobalInt(source.botSharePort, baseInt('botSharePort'), 0, 65535),
+    botShareLanEnabled: pickBool('botShareLanEnabled'),
+    botSharePublicOrigin: typeof source.botSharePublicOrigin === 'string' ? source.botSharePublicOrigin.trim().slice(0, 500) : (typeof fb.botSharePublicOrigin === 'string' ? fb.botSharePublicOrigin : '')
   }
 }
 
@@ -1206,6 +1224,12 @@ declare module 'orca' {
     'mcpHub.hibernateServer': { input: { id: string }; output: McpHubActionResult }
     'mcpHub.restoreNative': { input: Record<string, never> | undefined; output: McpHubActionResult }
     'mcpHub.applyTakeover': { input: Record<string, never> | undefined; output: McpHubActionResult }
+    'botShare.status': { output: BotShareStatus }
+    'botShare.pairStart': { output: BotShareStatus }
+    'botShare.revokeDevice': { output: BotShareStatus }
+    'botShare.visitor.create': { input: { label?: string }; output: { visitor: BotSharePublicVisitor; token: string } }
+    'botShare.visitor.revoke': { input: { id: string }; output: boolean }
+    'botShare.visitor.list': { output: BotSharePublicVisitor[] }
   }
   interface PluginPanelEvents {
     'board.presentation': BoardPresentation
@@ -1224,5 +1248,6 @@ declare module 'orca' {
     'settings.changed': GlobalSettingsResult
     'memory.changed': MemoryGovernanceState
     'mcpHub.changed': McpHubState
+    'botShare.changed': BotShareStatus
   }
 }

@@ -76,6 +76,7 @@ import {
 } from './protocol'
 import { createMemoryManager, type MemoryCollectorAdapter, type MemoryExecutionAdapter, type MemoryManager } from './memory-manager'
 import { createMcpHubManager, type McpHubManager, type McpHubManagerDeps } from './mcp-hub-manager'
+import { createBotShareController } from './bot-share-controller.ts'
 
 export { RULE_MARKER }
 export type { FloatingBounds, FloatingLayoutResetMode, FloatingWindowController, FloatingWindowPrefs, FloatingWindowSnapshot } from './floating-window'
@@ -145,6 +146,7 @@ export type WorkerDeps = {
   mcpHubManager?: McpHubManager
   mcpHubDeps?: McpHubManagerDeps
   enableBackgroundMcpHub?: boolean
+  botShareDataDir?: string
 }
 
 function normalizeRules(raw: unknown): RoutingRule[] {
@@ -541,6 +543,11 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const controller = new AbortController()
   const signal = controller.signal
   const bridge = deps.panelBridge ?? createPanelBridge(orca)
+  const botShareController = createBotShareController({
+    dataDir: deps.botShareDataDir,
+    settings: () => globalSettings,
+    onChanged: status => bridge.events.emit('botShare.changed', status)
+  })
   let windowState = initialFloatingState()
   let floatingTogglesPending = 0
   let floatingProgressTimer: ReturnType<typeof setTimeout> | undefined
@@ -1185,6 +1192,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       mcpHubSummary: mcpHubManager.getSummary()
     }
     bridge.events.emit('settings.changed', settingsResult)
+    await botShareController.onSettingsChanged(next)
     return settingsResult
   }
 
@@ -2522,6 +2530,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     globalSettings = storedGlobalSettings != null
       ? normalizeGlobalSettings(storedGlobalSettings)
       : normalizeGlobalSettings(undefined, { guardShowWaiting: storedSettings.guardShowWaiting === true })
+    await botShareController.onSettingsChanged(globalSettings)
     if (storedGlobalSettings != null && globalSettings.guardShowWaiting !== (storedSettings.guardShowWaiting === true)) {
       await orca.settings.set('guardShowWaiting', globalSettings.guardShowWaiting).catch(error => logError('guardShowWaiting 初始化同步', error))
     }
@@ -3064,6 +3073,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return memoryManager.openItem(input.id.trim(), input.mode === 'diff' ? 'diff' : 'default', { signal: reqSignal })
   })
 
+  bridge.rpc.register('botShare.status', () => botShareController.getStatus())
+  bridge.rpc.register('botShare.pairStart', () => botShareController.pair())
+  bridge.rpc.register('botShare.revokeDevice', () => botShareController.revokeDevice())
+  bridge.rpc.register('botShare.visitor.create', input => botShareController.createVisitor(String(input.label || '')))
+  bridge.rpc.register('botShare.visitor.revoke', input => botShareController.revokeVisitor(String(input.id || '')))
+  bridge.rpc.register('botShare.visitor.list', () => botShareController.listVisitors())
   bridge.rpc.register('mcpHub.getState', () => {
     return mcpHubManager.getState()
   })
@@ -3232,6 +3247,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             floatingHttp.close(),
             boardWindow.dispose(),
             botSync.close(),
+            botShareController.dispose(),
             within(mcpHubManager.handleWorkerDispose({ restoreImmediately: !globalSettings.mcpHubEnabled }), 1200, () => {})
           ])
         } finally {

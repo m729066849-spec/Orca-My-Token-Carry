@@ -331,7 +331,8 @@ const FROZEN_SSE_EVENTS = new Set([
   'kernel.models.changed',
   'settings.changed',
   'memory.changed',
-  'mcpHub.changed'
+  'mcpHub.changed',
+  'botShare.changed'
 ])
 
 export function createFloatingHttpServer(options: {

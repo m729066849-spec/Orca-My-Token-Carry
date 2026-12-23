@@ -545,7 +545,8 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   ].map(kind => ({ kind })))
   assert.deepEqual(manifest.contributes.settings.map((setting: { key: string }) => setting.key), [
     'enablePromptInjection', 'autoCompactEnabled', 'maxContextTokens', 'guardShowWaiting', 'maxTurnsInterval',
-    'compactCommand', 'extraOrchestrationNotes', 'agentRoutesIngestMode', 'syncCodexAutoCompactLimit'
+    'compactCommand', 'extraOrchestrationNotes', 'agentRoutesIngestMode', 'syncCodexAutoCompactLimit',
+    'botShareEnabled', 'botShareBotId', 'botSharePort', 'botShareLanEnabled', 'botSharePublicOrigin'
   ])
 })
 
@@ -5191,7 +5192,12 @@ test('v0.6.1 normalizeGlobalSettings clamps bounds and monotonic TPS gaps; setti
     mcpHubEnabled: true,
     mcpHubAutoTakeover: true,
     mcpHubPort: 18971,
-    mcpHubIdleMinutes: 15
+    mcpHubIdleMinutes: 15,
+    botShareEnabled: false,
+    botShareBotId: '',
+    botSharePort: 0,
+    botShareLanEnabled: false,
+    botSharePublicOrigin: ''
   })
 
   const monotonic = normalizeGlobalSettings({

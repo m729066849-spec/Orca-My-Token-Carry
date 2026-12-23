@@ -8,7 +8,7 @@
   const readout = document.querySelector('[data-board-zoom-readout]')
   const plugin = window.orca.plugin
   const cards = new Map(), pool = [], clocks = new Map(), expandedLimits = Object.create(null)
-  let selected, focusBranch, queryRevision = 0
+  let selected, focusBranch, queryRevision = 0, hoveredWorktreeIds, hoverTone
   const storedScope = (() => { try { const value = localStorage.getItem('omtc.board.scope'); return value === 'all' || value === 'active' ? value : 'active' } catch { return 'active' } })()
   const storedCardMode = (() => { try { const value = localStorage.getItem('omtc.board.cardMode'); return value === 'full' || value === 'telemetry' ? 'full' : value === 'compact' ? 'compact' : 'lod' } catch { return 'lod' } })()
   let snapshot, layout, hubCard, scope = storedScope, cardMode = storedCardMode, dockMode = 'horizontal'
@@ -20,23 +20,93 @@
   const pct = value => Math.max(0, Math.min(100, Number(value) || 0)) + '%'
   const orcaLogo = cls => '<svg class="' + cls + '" viewBox="0 0 318.60232 202.66667" xmlns="http://www.w3.org/2000/svg"><g transform="translate(-6.6666669,-70.666669)"><path fill="currentColor" d="m 177.81311,248.33334 c 23.82304,-41.29793 40.54045,-66.84626 49.51207,-75.66667 6.81685,-6.70196 10.07373,-8.7374 20.07265,-12.54475 34.57822,-13.16655 61.04674,-26.78733 72.37222,-37.24295 9.62924,-8.88966 9.34286,-9.01142 -23.43671,-9.964 -35.71756,-1.03796 -43.72989,0.42119 -62.17546,11.323 -16.72118,9.88265 -34.20103,30.11225 -42.74704,49.47157 -2.57353,5.82985 -14.81294,44.3056 -27.96399,87.90747 -2.86036,9.48343 -3.02466,11.71633 -0.86213,11.71633 0.44382,0 7.29659,-11.25 15.22839,-25 z m -65.14644,-8.32267 C 120,239.3326 130.5,237.50979 136,235.95998 c 5.5,-1.5498 12.25,-3.13783 15,-3.52895 2.75,-0.39111 5,-0.95485 5,-1.25275 0,-0.29789 2.15135,-7.58487 4.78078,-16.19328 8.49209,-27.80201 12.21334,-40.41629 21.13747,-71.65166 4.81891,-16.86667 11.23502,-39.185 14.25802,-49.596301 5.12803,-17.66103 5.74763,-23.07037 2.64253,-23.07037 -1.84887,0 -4.07048,6.908293 -16.72243,52.000001 -21.78975,77.65896 -20.80806,74.74393 -26.84794,79.72251 -7.5925,6.25838 -25.03916,14.82524 -36.10856,17.73044 -17.0947,4.48656 -33.410599,3.86724 -53.116765,-2.01622 -18.569242,-5.54403 -23.142662,-5.80284 -33.639754,-1.9037 -5.875424,2.18242 -9.864152,5.04363 -16.716684,11.99127 -4.95,5.0187 -9.0000001,10.02884 -9.0000001,11.13364 0,1.75174 5.9276921,2.00299 46.3333351,1.96383 25.483334,-0.0247 52.333338,-0.59969 59.666668,-1.27777 z M 252.69513,104.63708 c 12.18267,-3.48651 15.77304,-7.895503 9.63821,-11.835773 -10.19296,-6.546726 -36.19849,-1.77301 -41.19436,7.561863 -1.2556,2.3461 -0.98698,3.2037 1.68353,5.375 2.69471,2.19098 4.59991,2.47691 12.53928,1.88189 5.14899,-0.3859 12.94899,-1.72824 17.33334,-2.98298 z"/></g></svg>'
   let rhythmTimer, rhythmBeat = 0
+  const sonarGraphicHtml = () =>
+    '<span class="hub-logo sonar-disc" ><i class="sn-sweep" aria-hidden="true"></i>' +
+    '<svg class="sn-reticle" viewBox="0 0 58 58" aria-hidden="true">' +
+    '<circle cx="29" cy="29" r="11" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="0.8"/>' +
+    '<circle cx="29" cy="29" r="20" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="0.8"/>' +
+    '<line x1="29" y1="3" x2="29" y2="55" stroke="rgba(255,255,255,0.06)" stroke-width="0.8"/>' +
+    '<line x1="3" y1="29" x2="55" y2="29" stroke="rgba(255,255,255,0.06)" stroke-width="0.8"/>' +
+    '</svg><span class="sn-orca">' + orcaLogo('') + '</span></span>'
   const tokens = value => !Number.isFinite(value) ? '—' : value >= 1e6 ? +(value / 1e6).toFixed(1) + 'm' : value >= 1000 ? +(value / 1000).toFixed(1) + 'k' : String(value)
   const rate = (value, digits = 1) => (Number.isFinite(value) ? value.toFixed(digits) : '—') + ' tok/s'
   const text = (node, value) => { if (node.textContent !== String(value)) node.textContent = value }
   const attr = (node, name, value) => { if (node.getAttribute(name) !== String(value)) node.setAttribute(name, value) }
+  // Bot inline worktree math
+  const expandedBotWs = Object.create(null)
+  const BOT_WIDTH = 276, BOT_HEAD_H = 68, WS_LIST_PAD_Y = 12, WS_ROW_H = 28, WS_ROW_GAP = 4, WS_COLLAPSE_LIMIT = 6, WS_TOGGLE_H = 24
+  const compareBoardText = (a, b) => String(a ?? '').localeCompare(String(b ?? ''), undefined, { numeric: true, sensitivity: 'base' })
+  const worktreeTotals = tree => (Number(tree?.runningCount) || 0) + (Number(tree?.waitingCount) || 0) + (Number(tree?.idleCount) || 0) + (Number(tree?.foldedIdleCount) || 0)
+  // homeWorktreeId is a bare workspace id while tree.id is prefixed; tree.worktreeId carries the bare id.
+  const isBotHomeTree = (tree, bot) => tree.isMainWorktree === true || (bot?.homeWorktreeId != null && (tree.id === bot.homeWorktreeId || tree.worktreeId === bot.homeWorktreeId))
+  // Five-level deterministic jump target inside a merged repo group.
+  function resolvePrimaryWorktree(group, bot) {
+    const list = group.worktrees.slice()
+    const tier = tree => {
+      const running = Number(tree.runningCount) || 0
+      if (running > 0) return 0
+      if (isBotHomeTree(tree, bot)) return 1
+      if ((Number(tree.waitingCount) || 0) > 0) return 2
+      return 3
+    }
+    list.sort((a, b) => tier(a) - tier(b) ||
+      (Number(b.totalActiveTps) || 0) - (Number(a.totalActiveTps) || 0) ||
+      (Number(b.runningCount) || 0) - (Number(a.runningCount) || 0) ||
+      (Number(b.waitingCount) || 0) - (Number(a.waitingCount) || 0) ||
+      worktreeTotals(b) - worktreeTotals(a) ||
+      compareBoardText(a.branchLabel, b.branchLabel) || compareBoardText(a.id, b.id))
+    return list[0]?.id
+  }
+  // Merge managed worktrees of one Bot by repoName; absent trees are never synthesized.
+  function groupBotWorktrees(bot, managedWorktrees) {
+    const map = new Map(), groups = []
+    for (const tree of managedWorktrees || []) {
+      if (tree.parentBotId !== bot.id) continue
+      const repoName = String(tree.repoName ?? '').trim() || tree.branchLabel || tree.id
+      let group = map.get(repoName)
+      if (!group) {
+        group = { groupKey: bot.id + '::repo::' + repoName, repoName, botId: bot.id, matchWorktreeIds: [], worktrees: [],
+          isHome: false, hasRedlineAlert: false, runningCount: 0, waitingCount: 0, idleCount: 0, foldedIdleCount: 0, totalActiveTps: 0 }
+        map.set(repoName, group); groups.push(group)
+      }
+      group.matchWorktreeIds.push(tree.id)
+      group.worktrees.push(tree)
+      if (isBotHomeTree(tree, bot)) group.isHome = true
+      if (tree.hasRedlineAlert === true) group.hasRedlineAlert = true
+      group.runningCount += Number(tree.runningCount) || 0
+      group.waitingCount += Number(tree.waitingCount) || 0
+      group.idleCount += Number(tree.idleCount) || 0
+      group.foldedIdleCount += Number(tree.foldedIdleCount) || 0
+      group.totalActiveTps += Number(tree.totalActiveTps) || 0
+    }
+    for (const group of groups) {
+      group.worktreeCount = group.worktrees.length
+      group.totalSessions = group.runningCount + group.waitingCount + group.idleCount + group.foldedIdleCount
+      group.primaryWorktreeId = resolvePrimaryWorktree(group, bot)
+    }
+    groups.sort((a, b) => (b.runningCount > 0 ? 1 : 0) - (a.runningCount > 0 ? 1 : 0) ||
+      b.runningCount - a.runningCount || (b.waitingCount > 0 ? 1 : 0) - (a.waitingCount > 0 ? 1 : 0) ||
+      b.waitingCount - a.waitingCount || (b.isHome ? 1 : 0) - (a.isHome ? 1 : 0) ||
+      b.totalSessions - a.totalSessions || compareBoardText(a.repoName, b.repoName))
+    return groups
+  }
+  // Pure-math Bot panel height: no DOM reads, deterministic across LR/TB refreshes.
+  function botPanelHeight(botId, groupCount) {
+    if (!groupCount) return BOT_HEAD_H
+    const hasToggle = groupCount > WS_COLLAPSE_LIMIT
+    const visibleRows = (expandedBotWs[botId] || !hasToggle) ? groupCount : WS_COLLAPSE_LIMIT
+    return BOT_HEAD_H + WS_LIST_PAD_Y + visibleRows * WS_ROW_H + Math.max(0, visibleRows - 1) * WS_ROW_GAP + (hasToggle ? WS_ROW_GAP + WS_TOGGLE_H : 0)
+  }
   function buildHorizontalLayout(data, compact) {
     const gap = 24, levelGap = 46, cardHeight = compact ? 64 : 136, sessionWidth = 296
     const boardRank = value => value === 'running' ? 0 : value === 'waiting_idle' ? 1 : 2
-    const compareBoardText = (a, b) => String(a ?? '').localeCompare(String(b ?? ''), undefined, { numeric: true, sensitivity: 'base' })
     const compareSessions = (a, b) => boardRank(a.boardStatus) - boardRank(b.boardStatus) ||
-      compareBoardText(a.botName, b.botName) || compareBoardText(a.title, b.title) ||
+      compareBoardText(a.botName, b.botName) || compareBoardText(a.worktreeNodeId, b.worktreeNodeId) ||
+      compareBoardText(a.title, b.title) ||
       compareBoardText(a.key, b.key) || compareBoardText(a.sessionId, b.sessionId)
     const compareRoots = (a, b) => boardRank(a.status) - boardRank(b.status) ||
       compareBoardText(a.row?.botName || a.row?.repoName || a.row?.worktreeId || a.row?.id || a.key,
         b.row?.botName || b.row?.repoName || b.row?.worktreeId || b.row?.id || b.key) ||
-      compareBoardText(a.key, b.key)
-    const compareChildren = (a, b) => boardRank(a.status) - boardRank(b.status) ||
-      compareBoardText(a.row?.repoName || a.row?.worktreeId || a.key, b.row?.repoName || b.row?.worktreeId || b.key) ||
       compareBoardText(a.key, b.key)
     const branchStatus = (row, children, sessions) => {
       const running = Number(row?.runningCount) || 0
@@ -48,19 +118,28 @@
     const branch = (row, kind, width, height, key) => ({ row, kind, width, height, displayWidth: width, displayHeight: height, key, children: [], sessions: [] })
     const bots = new Map(), trees = new Map()
     const hub = { row: data.orcaHub, kind: 'hub', key: 'hub:orca', width: 536, height: 100, x: 12, y: 10 }
-    for (const row of data.bots || []) bots.set(row.id, branch(row, 'bot', 252, 88, row.id))
-    for (const row of [...(data.standaloneWorktrees || []), ...(data.managedWorktrees || [])]) trees.set(row.id, branch(row, 'worktree', 236, 78, row.id))
-    for (const tree of trees.values()) if (tree.row.parentBotId) bots.get(tree.row.parentBotId)?.children.push(tree)
-    for (const row of data.sessions || []) trees.get(row.worktreeNodeId)?.sessions.push(row)
+    // Managed worktrees are inlined into their Bot panel; only standalone worktrees keep a root node.
+    for (const row of data.bots || []) bots.set(row.id, branch(row, 'bot', BOT_WIDTH, BOT_HEAD_H, row.id))
+    for (const row of data.standaloneWorktrees || []) trees.set(row.id, branch(row, 'worktree', 236, 78, row.id))
+    const ownerByTree = new Map((data.managedWorktrees || []).map(tree => [tree.id, tree.parentBotId]))
+    const sessionBuffer = new Map()
+    for (const row of data.sessions || []) {
+      const bot = bots.get(row.rootId || ownerByTree.get(row.worktreeNodeId))
+      if (bot) {
+        if (!sessionBuffer.has(bot.key)) sessionBuffer.set(bot.key, [])
+        sessionBuffer.get(bot.key).push(row)
+      } else trees.get(row.worktreeNodeId)?.sessions.push(row)
+    }
+    for (const bot of bots.values()) bot.sessions = sessionBuffer.get(bot.key) || []
     for (const node of [...bots.values(), ...trees.values()]) {
       node.sessions.sort(compareSessions)
       node.status = branchStatus(node.row, node.children, node.sessions)
+      if (node.kind === 'bot') {
+        node.groups = groupBotWorktrees(node.row, data.managedWorktrees)
+        node.height = node.displayHeight = botPanelHeight(node.key, node.groups.length)
+      }
     }
-    for (const bot of bots.values()) {
-      for (const child of bot.children) child.status = branchStatus(child.row, [], child.sessions)
-      bot.status = branchStatus(bot.row, bot.children, bot.sessions)
-    }
-    const roots = [...bots.values(), ...[...trees.values()].filter(tree => !tree.row.parentBotId)].sort(compareRoots)
+    const roots = [...bots.values(), ...trees.values()].sort(compareRoots)
     const output = [], edges = [], byKey = new Map()
     let width = 0, height = 0
     const place = (node, x, y, parent) => {
@@ -70,59 +149,65 @@
     }
     let rootY = 0
     for (const root of roots) {
-      const children = root.kind === 'bot' ? root.children.sort(compareChildren) : []
-      const worktrees = root.kind === 'bot' ? children : [root]
-      const sessionStartX = root.kind === 'bot' ? root.width + levelGap + 236 + levelGap : root.width + levelGap
-      let blockHeight = root.kind === 'bot' ? root.height : 0
-      if (root.kind === 'bot') place(root, 0, rootY, undefined)
-      let childY = rootY
-      for (const tree of worktrees) {
-        const rows = tree.sessions
+      if (root.kind === 'bot') {
+        // Plan B: one Bot edge, all visible sessions packed into 2 rows with Bot-level +N pagination.
+        place(root, 0, rootY, undefined)
+        const rows = root.sessions
+        const sessionStartX = root.width + levelGap
         const rowCount = rows.length ? Math.min(2, rows.length) : 1
-        const treeHeight = Math.max(tree.height, rowCount * (cardHeight + gap) - gap)
-        const treeX = root.kind === 'bot' ? root.width + levelGap : 0
-        tree.height = 78
-        place(tree, treeX, childY, root.kind === 'bot' ? root : undefined)
-        const startX = sessionStartX
         let previousByRow = [null, null]
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i], line = i % 2, col = Math.floor(i / 2)
           const session = { kind: 'session', row, key: 'session:' + row.key, width: sessionWidth, height: cardHeight,
             displayWidth: sessionWidth, displayHeight: cardHeight, status: row.boardStatus }
-          place(session, startX + col * (sessionWidth + gap), childY + line * (cardHeight + gap), previousByRow[line] || tree)
+          place(session, sessionStartX + col * (sessionWidth + gap), rootY + line * (cardHeight + gap), previousByRow[line] || root)
           previousByRow[line] = session
-          if (!tree.firstSession) tree.firstSession = session
         }
-        if (tree.row.hiddenIdleCount) {
+        if (root.row.hiddenIdleCount) {
           const col = Math.ceil(rows.length / 2)
-          place({ kind: 'more', key: 'more:' + tree.row.id, row: tree.row, width: 34, height: cardHeight,
-            displayWidth: 34, displayHeight: cardHeight }, startX + col * (sessionWidth + gap), childY)
+          place({ kind: 'more', key: 'more:' + root.row.id, row: root.row, width: 34, height: cardHeight,
+            displayWidth: 34, displayHeight: cardHeight }, sessionStartX + col * (sessionWidth + gap), rootY)
         }
-        const end = startX + Math.max(0, Math.ceil(rows.length / 2)) * (sessionWidth + gap) - (rows.length ? gap : 0)
-        width = Math.max(width, end)
-        childY += treeHeight + gap
-        blockHeight = Math.max(blockHeight, childY - rootY - gap)
+        width = Math.max(width, sessionStartX + Math.max(0, Math.ceil(rows.length / 2)) * (sessionWidth + gap) - (rows.length ? gap : 0))
+        const blockHeight = Math.max(root.height, rowCount * (cardHeight + gap) - gap)
+        rootY += blockHeight + gap
+        continue
       }
-      if (root.kind === 'bot' && !children.length) blockHeight = root.height
-      rootY += blockHeight + gap
+      const rows = root.sessions
+      const rowCount = rows.length ? Math.min(2, rows.length) : 1
+      const treeHeight = Math.max(root.height, rowCount * (cardHeight + gap) - gap)
+      place(root, 0, rootY, undefined)
+      const startX = root.width + levelGap
+      let previousByRow = [null, null]
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i], line = i % 2, col = Math.floor(i / 2)
+        const session = { kind: 'session', row, key: 'session:' + row.key, width: sessionWidth, height: cardHeight,
+          displayWidth: sessionWidth, displayHeight: cardHeight, status: row.boardStatus }
+        place(session, startX + col * (sessionWidth + gap), rootY + line * (cardHeight + gap), previousByRow[line] || root)
+        previousByRow[line] = session
+      }
+      if (root.row.hiddenIdleCount) {
+        const col = Math.ceil(rows.length / 2)
+        place({ kind: 'more', key: 'more:' + root.row.id, row: root.row, width: 34, height: cardHeight,
+          displayWidth: 34, displayHeight: cardHeight }, startX + col * (sessionWidth + gap), rootY)
+      }
+      width = Math.max(width, startX + Math.max(0, Math.ceil(rows.length / 2)) * (sessionWidth + gap) - (rows.length ? gap : 0))
+      rootY += treeHeight + gap
     }
     return { output, edges, width, height: Math.max(0, rootY - gap), compact, byKey, hub }
   }
   // Measure disjoint subtree spans bottom-up, then position each layer in one pass.
   function buildLayout(data, compact, layoutDirection = 'lr') {
     if (layoutDirection === 'lr') return buildHorizontalLayout(data, compact)
-    const gap = 24, cardHeight = compact ? 64 : 136, horizontal = layoutDirection === 'lr'
+    const gap = 24, cardHeight = compact ? 64 : 136
     const boardRank = value => value === 'running' ? 0 : value === 'waiting_idle' ? 1 : 2
-    const compareBoardText = (a, b) => String(a ?? '').localeCompare(String(b ?? ''), undefined, { numeric: true, sensitivity: 'base' })
     const compareSessions = (a, b) => boardRank(a.boardStatus) - boardRank(b.boardStatus) ||
-      compareBoardText(a.botName, b.botName) || compareBoardText(a.title, b.title) ||
+      compareBoardText(a.botName, b.botName) || compareBoardText(a.worktreeNodeId, b.worktreeNodeId) ||
+      compareBoardText(a.title, b.title) ||
       compareBoardText(a.key, b.key) || compareBoardText(a.sessionId, b.sessionId)
     const compareRoots = (a, b) => boardRank(a.status) - boardRank(b.status) ||
       compareBoardText(a.row?.botName || a.row?.repoName || a.row?.worktreeId || a.row?.id || a.key,
         b.row?.botName || b.row?.repoName || b.row?.worktreeId || b.row?.id || b.key) ||
-      compareBoardText(a.key, b.key)
-    const compareChildren = (a, b) => boardRank(a.status) - boardRank(b.status) ||
-      compareBoardText(a.row?.repoName || a.row?.worktreeId || a.key, b.row?.repoName || b.row?.worktreeId || b.key) ||
       compareBoardText(a.key, b.key)
     const branchStatus = (row, children, sessions) => {
       const running = Number(row?.runningCount) || 0
@@ -131,27 +216,34 @@
       const hasWaiting = waiting > 0 || (sessions || []).some(item => item.boardStatus === 'waiting_idle') || children.some(child => child.status === 'waiting_idle')
       return hasRunning ? 'running' : hasWaiting ? 'waiting_idle' : 'idle'
     }
-    const sessionCross = horizontal ? cardHeight : 296, sessionDepth = horizontal ? 296 : cardHeight
-    const branch = (row, kind, width, height, key) => ({ row, kind, width: horizontal ? height : width,
-      height: horizontal ? width : height, displayWidth: width, displayHeight: height, key, children: [], sessions: [] })
+    const branch = (row, kind, width, height, key) => ({ row, kind, width, height, displayWidth: width, displayHeight: height, key, children: [], sessions: [] })
     const bots = new Map(), trees = new Map()
     const hub = { row: data.orcaHub, kind: 'hub', key: 'hub:orca', width: 536, height: 100, x: 12, y: 10 }
-    for (const row of data.bots || []) bots.set(row.id, branch(row, 'bot', 252, 88, row.id))
-    for (const row of [...(data.standaloneWorktrees || []), ...(data.managedWorktrees || [])]) trees.set(row.id, branch(row, 'worktree', 236, 78, row.id))
-    for (const tree of trees.values()) if (tree.row.parentBotId) bots.get(tree.row.parentBotId)?.children.push(tree)
-    for (const row of data.sessions || []) trees.get(row.worktreeNodeId)?.sessions.push(row)
-    for (const node of [...bots.values(), ...trees.values()]) node.sessions.sort(compareSessions)
-    const forest = [...bots.values(), ...[...trees.values()].filter(tree => !tree.row.parentBotId)], queue = [...forest]
-    for (const node of queue) for (const child of node.children) queue.push(child)
-    const span = (children, spacing) => children.reduce((sum, child) => sum + child.span + spacing, -spacing)
-    for (let i = queue.length - 1; i >= 0; i--) {
-      const node = queue[i]
-      node.children.sort(compareChildren)
-      node.columns = Math.min(2, node.sessions.length)
-      node.sessionWidth = node.columns ? node.columns * (sessionCross + gap) - gap : 0
-      node.span = Math.max(node.width, span(node.children, gap) + (node.columns ? gap + node.sessionWidth : 0))
+    for (const row of data.bots || []) bots.set(row.id, branch(row, 'bot', BOT_WIDTH, BOT_HEAD_H, row.id))
+    for (const row of data.standaloneWorktrees || []) trees.set(row.id, branch(row, 'worktree', 236, 78, row.id))
+    const ownerByTree = new Map((data.managedWorktrees || []).map(tree => [tree.id, tree.parentBotId]))
+    const sessionBuffer = new Map()
+    for (const row of data.sessions || []) {
+      const bot = bots.get(row.rootId || ownerByTree.get(row.worktreeNodeId))
+      if (bot) {
+        if (!sessionBuffer.has(bot.key)) sessionBuffer.set(bot.key, [])
+        sessionBuffer.get(bot.key).push(row)
+      } else trees.get(row.worktreeNodeId)?.sessions.push(row)
+    }
+    for (const bot of bots.values()) bot.sessions = sessionBuffer.get(bot.key) || []
+    for (const node of [...bots.values(), ...trees.values()]) {
+      node.sessions.sort(compareSessions)
+      if (node.kind === 'bot') {
+        node.groups = groupBotWorktrees(node.row, data.managedWorktrees)
+        node.height = node.displayHeight = botPanelHeight(node.key, node.groups.length)
+      }
+      const cols = Math.min(2, node.sessions.length)
+      node.columns = cols
+      node.sessionWidth = cols * (296 + gap) - gap
+      node.span = Math.max(node.width, node.sessionWidth)
       node.status = branchStatus(node.row, node.children, node.sessions)
     }
+    const forest = [...bots.values(), ...trees.values()]
     forest.sort(compareRoots)
     const output = [], edges = [], byKey = new Map()
     let height = 0, left = 0
@@ -167,48 +259,26 @@
       place(root, left + (root.span - root.width) / 2, 0)
       left += root.span + gap
     }
-    for (const node of queue) {
-      const contentWidth = node.children.length ? span(node.children, gap) : node.sessionWidth
-      let x = node.x + (node.width - contentWidth) / 2
+    for (const node of forest) {
       const top = node.y + node.height + 46
-      for (const child of node.children) {
-        place(child, x + (child.span - child.width) / 2, top, node)
-        x += child.span + gap
-      }
+      const startX = node.kind === 'bot' ? node.x + (node.width - node.sessionWidth) / 2 : node.x
       node.sessions.forEach((row, i) => {
-        const col = x + i % node.columns * (sessionCross + gap), line = Math.floor(i / node.columns)
-        const sessionWidth = horizontal ? cardHeight : 296, sessionHeight = sessionDepth
-        const session = { kind: 'session', row, key: 'session:' + row.key, width: sessionWidth, height: sessionHeight,
+        const col = startX + i % node.columns * (296 + gap), line = Math.floor(i / node.columns)
+        const session = { kind: 'session', row, key: 'session:' + row.key, width: 296, height: cardHeight,
           displayWidth: 296, displayHeight: cardHeight, status: row.boardStatus }
-        place(session, col, top + line * (sessionHeight + gap), node, line ? col + sessionCross + gap : null)
+        place(session, col, top + line * (cardHeight + gap), node, line ? col + 296 + gap : null)
         if (!node.firstSession) node.firstSession = session
       })
       if (node.columns && node.row.hiddenIdleCount) {
-        place({ kind: 'more', key: 'more:' + node.row.id, row: node.row,
-          width: horizontal ? 34 : 244, height: horizontal ? 244 : 34,
+        const cols = Math.min(2, node.sessions.length), spanW = Math.max(node.width, cols * (296 + gap) - gap)
+        const leftX = node.kind === 'bot' ? node.x + (node.width - spanW) / 2 : node.x
+        place({ kind: 'more', key: 'more:' + node.row.id, row: node.row, width: 244, height: 34,
           displayWidth: 244, displayHeight: 34 },
-          x + (node.sessionWidth - (horizontal ? 34 : 244)) / 2,
-          top + Math.ceil(node.sessions.length / node.columns) * (sessionDepth + gap))
+          leftX + (spanW - 244) / 2, top + Math.ceil(node.sessions.length / node.columns) * (cardHeight + gap))
       }
     }
-    if (horizontal) {
-      for (let i = queue.length - 1; i >= 0; i--) {
-        const node = queue[i]
-        const anchor = node.kind === 'worktree' ? node.firstSession : node.children[0] || node.firstSession
-        if (anchor) node.x = anchor.x
-      }
-      let top = Infinity
-      for (const item of output) {
-        const x = item.x; item.x = item.y; item.y = x
-        item.width = item.displayWidth; item.height = item.displayHeight
-        top = Math.min(top, item.y)
-      }
-      for (const item of output) item.y -= top
-      for (const edge of edges) edge.lane = undefined
-    }
-    const width = horizontal ? height : Math.max(0, left - gap)
-    const layoutHeight = horizontal ? Math.max(0, left - gap) : height
-    return { output, edges, width, height: layoutHeight, compact, byKey, hub }
+    const width = Math.max(0, left - gap)
+    return { output, edges, width, height, compact, byKey, hub }
   }
 
   const MAX_CARDS = 80
@@ -539,9 +609,10 @@
     ctx.clearRect(0, 0, edges.width, edges.height)
     ctx.setTransform(scale * ratio, 0, 0, scale * ratio, panX * ratio, panY * ratio)
     for (const edge of flows) {
+      const hit = hoveredWorktreeIds?.has(edge.node.row?.worktreeNodeId)
       ctx.beginPath()
-      ctx.strokeStyle = '#333333'
-      ctx.lineWidth = 1 / scale
+      ctx.strokeStyle = hit ? (hoverTone === 'wait' ? '#eab664' : hoverTone === 'idle' ? '#a6a6a6' : '#78c2b4') : '#333333'
+      ctx.lineWidth = hit ? 2 / scale : 1 / scale
       ctx.setLineDash([])
       traceEdge(edge)
       ctx.stroke()
@@ -623,7 +694,7 @@
   }
   const templates = {
     hub: '<span class="hub-dial"><svg class="hub-arc" viewBox="0 0 78 78" aria-hidden="true"><path class="hub-track" d="M 11.3 55 A 32 32 0 1 1 66.7 55"/><path class="hub-rate-arc" d="M 11.3 55 A 32 32 0 1 1 66.7 55"/><defs><linearGradient id="hub-arc-gradient" x1="0%" y1="100%" x2="100%" y2="0%"><stop stop-color="#78c2b4"/><stop offset=".4" stop-color="#d9bd8c"/><stop offset=".72" stop-color="#eab664"/><stop offset="1" stop-color="#fae8c0"/></linearGradient></defs></svg><span class="hub-logo"></span><span class="hub-dial-rate"></span></span><span class="hub-main"><span class="hub-head"><strong class="node-title">Orca 运行中枢</strong><span class="hub-state"></span><span class="hub-mini"></span></span><span class="hub-kpis"><span><small>运行</small><b class="hub-run"></b></span><span><small>静默</small><b class="hub-wait"></b></span><span><small>空闲</small><b class="hub-idle"></b></span><span><small>吞吐</small><b class="hub-tps"></b></span></span><span class="rhythm-well" aria-hidden="true"></span></span><i class="hub-fiber-port" aria-hidden="true"></i>',
-    bot: '<span class="node-head"><span class="bot-avatar"></span><strong class="node-title"></strong><span class="node-kind">BOT</span></span><span class="node-subline"><span class="node-count"></span><span class="root-rate"></span></span>',
+    bot: '<div class="node-bot-head" role="button" tabindex="0" data-board-open-bot=""><span class="node-head"><span class="bot-avatar"></span><strong class="node-title"></strong><span class="node-kind">BOT</span></span><span class="node-subline"><span class="node-count"></span><span class="root-rate"></span></span></div><div class="node-ws-list" role="group"></div>',
     worktree: '<span class="node-head"><span class="node-icon"></span><strong class="node-title"></strong><span class="node-kind"></span><span class="node-count"></span></span><span class="node-subline branch"></span>',
     session: `<i class="run-bar"></i><span class="node-head"><span class="agent-mark" aria-hidden="true"></span><strong class="node-title"></strong><span class="node-gear cockpit-gear"><i></i><span class="gear-label"></span><span data-board-elapsed></span></span></span>
       <span class="node-subline"><span class="model"></span><span class="precision"></span><span class="warning"></span></span>
@@ -638,13 +709,64 @@
   }
 
   function createCard(item) {
-    const el = document.createElement(item.kind === 'hub' ? 'article' : 'button')
-    if (item.kind !== 'hub') el.type = 'button'
+    const el = document.createElement(item.kind === 'hub' ? 'article' : item.kind === 'bot' ? 'div' : 'button')
+    if (item.kind !== 'hub' && item.kind !== 'bot') el.type = 'button'
     el.className = templates[item.kind] ? 'board-node board-node-' + item.kind : 'board-idle-toggle'
+    if (item.kind === 'bot') el.setAttribute('role', 'group')
     el.innerHTML = templates[item.kind] || ''
     const fields = Object.create(null)
     for (const node of el.querySelectorAll('[class]')) for (const name of node.classList) fields[name] = node
     return { el, kind: item.kind, fields, elapsed: el.querySelector('[data-board-elapsed]') }
+  }
+
+  const wsIcon = kind => kind === 'folder'
+    ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>'
+    : '<svg viewBox="0 0 24 24" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>'
+  function wsRowHtml(group, bot) {
+    const total = group.totalSessions
+    const tone = group.hasRedlineAlert ? 'err' : group.runningCount > 0 ? 'run' : group.waitingCount > 0 ? 'wait' : 'idle'
+    const state = group.runningCount > 0 ? group.runningCount + ' 运行' : group.waitingCount > 0 ? group.waitingCount + ' 静默' : '空闲'
+    const stateCls = group.runningCount > 0 ? 'run' : group.waitingCount > 0 ? 'wait' : 'idle'
+    const detail = group.worktrees.map(tree => {
+      const status = tree.hasRedlineAlert ? '告警' : tree.runningCount > 0 ? tree.runningCount + ' 运行' : tree.waitingCount > 0 ? tree.waitingCount + ' 静默' : '空闲'
+      const host = tree.hostId && tree.hostId !== 'local' ? tree.hostId + ' · ' : ''
+      return tree.branchLabel + ' · ' + worktreeTotals(tree) + ' 会话 · ' + status + ' · ' + host + (tree.workspacePath || tree.worktreeId || tree.id)
+    }).join('\n')
+    const tooltip = group.repoName + (group.worktreeCount > 1 ? ' ×' + group.worktreeCount : '') + '\n' + detail
+    return '<div class="node-ws-item" role="button" tabindex="0" data-board-open-worktree="' + group.primaryWorktreeId +
+      '" data-worktree-ids="' + group.matchWorktreeIds.join(',') + '" data-ws-tone="' + tone + '" title="' + tooltip.replace(/"/g, '&quot;') + '">' +
+      '<i class="ws-dot ' + tone + '"></i><span class="ws-icon">' + wsIcon(group.isHome ? 'folder' : 'branch') + '</span>' +
+      '<span class="ws-name">' + group.repoName + '</span>' +
+      (group.worktreeCount >= 2 ? '<span class="ws-mult">×' + group.worktreeCount + '</span>' : '') +
+      '<span class="ws-state ' + stateCls + '">' + state + '</span><span class="ws-count">' + total + '</span></div>'
+  }
+  function renderBotWorktrees(card, row) {
+    const { fields } = card
+    const list = fields['node-ws-list']
+    if (!list) return
+    const groups = groupBotWorktrees(row, snapshot.managedWorktrees)
+    const expanded = Boolean(expandedBotWs[row.id])
+    const hasToggle = groups.length > WS_COLLAPSE_LIMIT
+    const visible = expanded || !hasToggle ? groups : groups.slice(0, WS_COLLAPSE_LIMIT)
+    const key = row.id + '|' + expanded + '|' + visible.map(group => group.groupKey + ':' + group.matchWorktreeIds.join(',') + ':' + group.runningCount + ':' + group.waitingCount + ':' + group.totalSessions + ':' + (group.hasRedlineAlert ? 1 : 0)).join(';')
+    if (card.wsKey !== key) {
+      list.innerHTML = visible.map(group => wsRowHtml(group, row)).join('') +
+        (hasToggle ? '<div class="node-ws-toggle" role="button" tabindex="0" data-board-toggle-bot-ws="' + row.id + '">' +
+          (expanded ? '收起至前 ' + WS_COLLAPSE_LIMIT + ' 个' : '展开其余 ' + (groups.length - WS_COLLAPSE_LIMIT) + ' 个工作区') + '</div>' : '')
+      card.wsKey = key
+    }
+    applyHoverHighlight()
+  }
+  function applyHoverHighlight() {
+    const hovered = hoveredWorktreeIds
+    const sessionCards = [...cards.values()].filter(card => card.item?.kind === 'session' && card.el?.classList)
+    // When no visible session matches (folded/off-viewport), keep only the row hover and dim nothing.
+    const anyHit = Boolean(hovered) && sessionCards.some(card => hovered.has(card.item.row?.worktreeNodeId))
+    for (const card of sessionCards) {
+      const hit = Boolean(hovered && hovered.has(card.item.row?.worktreeNodeId))
+      card.el.classList.toggle('is-ws-highlight', hit)
+      card.el.classList.toggle('is-ws-dim', anyHit && !hit)
+    }
   }
 
   function updateCard(card, item) {
@@ -658,10 +780,10 @@
     }
     if (kind === 'session') {
       el.dataset.boardOpenSession = row.key
+      el.dataset.boardKey = item.key
       if (row.boardStatus !== 'idle') clocks.set(elapsed, row)
       else { clocks.delete(elapsed); text(elapsed, '') }
     }
-    if (kind === 'bot') el.dataset.boardOpenBot = row.id
     if (kind === 'worktree') el.dataset.boardOpenWorktree = row.id
     if (kind === 'idle') el.dataset.boardToggleIdle = ''
     if (kind === 'more') {
@@ -688,10 +810,13 @@
     attr(el, 'title', kind === 'worktree' ? title + ' · ' + row.branchLabel : title)
     if (kind === 'hub') {
       if (!card.segments) {
-        field('hub-logo').innerHTML = orcaLogo('logo')
+        field('hub-logo').innerHTML = sonarGraphicHtml()
         field('rhythm-well').innerHTML = '<i class="r-seg"></i>'.repeat(28)
         card.segments = field('rhythm-well').children
       }
+      const sonar = row.hasRedlineAlert ? 'is-err' : row.runningCount > 0 && row.totalActiveTps >= 300 ? 'is-over' : row.runningCount > 0 ? '' : row.waitingCount > 0 ? 'is-wait' : 'is-idle'
+      el.classList.remove('is-over', 'is-wait', 'is-err', 'is-idle')
+      if (sonar) el.classList.add(sonar)
       text(field('hub-mini'), row.botCount + ' BOT · ' + row.standaloneWorktreeCount + ' 独立区')
       text(field('hub-state'), row.runningCount ? 'D · RUN' : row.waitingCount ? 'N · WAIT' : 'P · IDLE')
       text(field('hub-run'), row.runningCount)
@@ -714,9 +839,11 @@
         slot.__fallback = () => { const node = document.createElement('span'); node.innerHTML = mascot(row.mascotId, row.avatarColor, row.avatarOutfit); return node.firstElementChild }
         card.avatarKey = row.avatarUrl || row.mascotId + ':' + row.avatarColor + ':' + row.avatarOutfit
       }
+      if (field('node-bot-head')) field('node-bot-head').dataset.boardOpenBot = row.id
       attr(el, 'title', row.botName + (row.botFolder ? ' · ' + row.botFolder : ''))
       text(field('node-count'), row.managedWorktreeCount + ' 工作区 · ' + row.runningCount + ' 运行 / ' + (row.idleCount + row.foldedIdleCount) + ' 空闲')
       text(field('root-rate'), rate(row.totalActiveTps))
+      renderBotWorktrees(card, row)
       return
     }
     if (kind === 'worktree') {
@@ -840,6 +967,7 @@
       hubCard.item = item
     }
     hubCard.el.classList.toggle('hub-tower', dockMode === 'vertical')
+    hubCard.el.classList.toggle('paused', boardHiddenByHost || document.hidden)
   }
 
   let inFlight, reloadQueued = false
@@ -869,6 +997,7 @@
     paintEdges(performance.now())
     readout.value = Math.round(scale * 100) + '%'
     canvas.style.backgroundPosition = panX + 'px ' + panY + 'px'
+    applyHoverHighlight()
   }
 
   function safeInsets() {
@@ -948,7 +1077,7 @@
     if (focusBranch) {
       const { id, offset } = focusBranch
       focusBranch = null
-      const rows = next.sessions.filter(row => row.worktreeNodeId === id && row.boardStatus === 'idle')
+      const rows = next.sessions.filter(row => (row.rootId === id || row.worktreeNodeId === id) && row.boardStatus === 'idle')
       focusCard('session:' + rows[offset]?.key)
     } else if (fitPending && !userViewportDirty && next.orcaHub && canvas.clientWidth && canvas.clientHeight) fitToView()
     else {
@@ -1030,8 +1159,59 @@
   }, { passive: false })
   canvas.addEventListener('dblclick', event => { if (!event.target.closest('button,.board-node')) fitToView() })
   let jumping = false
+  const hoverTarget = target => {
+    const row = target.closest?.('.node-ws-item')
+    const ids = row?.dataset.worktreeIds?.split(',').filter(Boolean)
+    return ids?.length ? { ids, tone: row.dataset.wsTone } : null
+  }
+  nodes.addEventListener('pointerover', event => {
+    const hover = hoverTarget(event.target)
+    if (!hover) return
+    hoveredWorktreeIds = new Set(hover.ids)
+    hoverTone = hover.tone
+    applyHoverHighlight()
+    if (layout) paintEdges(performance.now())
+  })
+  nodes.addEventListener('pointerout', event => {
+    if (!hoveredWorktreeIds) return
+    const from = hoverTarget(event.target)
+    if (!from) return
+    if (hoverTarget(event.relatedTarget)) return
+    hoveredWorktreeIds = undefined
+    hoverTone = undefined
+    applyHoverHighlight()
+    if (layout) paintEdges(performance.now())
+  })
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    const toggle = event.target.closest?.('[data-board-toggle-bot-ws]')
+    if (toggle) { event.preventDefault(); toggle.click(); return }
+    const item = event.target.closest?.('[data-board-open-worktree],[data-board-open-bot]')
+    if (item) { event.preventDefault(); item.click() }
+  })
   document.addEventListener('click', async event => {
-    const button = event.target.closest('button')
+    const toggle = event.target.closest?.('[data-board-toggle-bot-ws]')
+    if (toggle) {
+      const id = toggle.dataset.boardToggleBotWs
+      expandedBotWs[id] = !expandedBotWs[id]
+      if (snapshot) { layout = buildLayout(snapshot, compactAt(scale), direction); viewport() }
+      return
+    }
+    const wsItem = event.target.closest?.('[data-board-open-worktree]')
+    if (wsItem) {
+      if (jumping) return
+      selected = event.target.closest('.board-node')?.dataset.boardKey
+      jumping = true
+      try {
+        const result = await plugin.request('board.openNode', { kind: 'worktree', id: wsItem.dataset.boardOpenWorktree })
+        if (!result.ok) throw new Error(result.hint)
+      } catch (error) {
+        notice.hidden = false
+        text(notice, error.message || '暂时无法打开目标')
+      } finally { jumping = false }
+      return
+    }
+    const button = event.target.closest('button,.node-bot-head,[data-board-open-session]')
     if (!button) return
     const data = button.dataset
     if (data.boardDock) {
@@ -1083,8 +1263,8 @@
     else if (data.boardZoom) {
       const rect = canvas.getBoundingClientRect()
       setZoom(scale * (data.boardZoom === 'in' ? 1.15 : 1 / 1.15), rect.left + rect.width / 2, rect.top + rect.height / 2)
-    } else if (!jumping && (data.boardOpenBot || data.boardOpenSession || data.boardOpenWorktree)) {
-      selected = data.boardKey
+    } else if (!jumping && (data.boardOpenBot || data.boardOpenSession)) {
+      selected = data.boardKey ?? event.target.closest('.board-node')?.dataset.boardKey
       jumping = true
       try {
         const target = data.boardOpenBot ? { kind: 'bot', id: data.boardOpenBot } : data.boardOpenSession ? { kind: 'session', key: data.boardOpenSession } : { kind: 'worktree', id: data.boardOpenWorktree }
@@ -1111,6 +1291,7 @@
     timer = undefined
     clearTimeout(edgeFrame)
     canvas.classList.toggle('paused', boardHiddenByHost || document.hidden)
+    hubCard?.el.classList.toggle('paused', boardHiddenByHost || document.hidden)
     syncRhythm()
     ocean()
     viewport()

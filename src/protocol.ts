@@ -1043,6 +1043,7 @@ export type BoardHubNode = BoardCounts & {
   standaloneWorktreeCount: number
   managedWorktreeCount: number
   loadRatio: number
+  hasRedlineAlert?: boolean
 }
 
 export type BoardBotNode = BoardCounts & {
@@ -1058,6 +1059,7 @@ export type BoardBotNode = BoardCounts & {
   avatarOutfit?: string
   avatarRevision?: string | number
   hasRedlineAlert: boolean
+  hiddenIdleCount?: number
 }
 
 export type BoardWorktreeNode = BoardCounts & {

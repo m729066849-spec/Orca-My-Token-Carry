@@ -30,18 +30,24 @@ export class BotShareWs extends EventEmitter {
     if (this.authenticated) return Promise.resolve()
     if (this.connectPromise) return this.connectPromise
     this.stopping = false
-    this.connectPromise = new Promise<void>((resolve, reject) => {
+    const connecting = new Promise<void>((resolve, reject) => {
       const socket = new this.WebSocketImpl(this.device.endpoint.replace('0.0.0.0', '127.0.0.1'))
       this.socket = socket
       const handshake = createHello()
-      let stage: 'hello' | 'auth' | 'ready' = 'hello'
-      const deadline = setTimeout(() => socket.close(4002, 'E2EE handshake timeout'), 9000)
-      const fail = (error: Error) => {
+      let stage: 'hello' | 'auth' | 'ready' | 'failed' = 'hello'
+      const fail = (error: Error, closeReason?: string) => {
+        if (stage === 'ready' || stage === 'failed') return
+        stage = 'failed'
         clearTimeout(deadline)
         reject(error)
+        if (closeReason) socket.close(4002, closeReason)
       }
-      socket.addEventListener('open', () => socket.send(JSON.stringify(handshake.hello)), { once: true })
+      const deadline = setTimeout(() => fail(new Error('E2EE handshake timeout'), 'E2EE handshake timeout'), 9000)
+      socket.addEventListener('open', () => {
+        if (stage === 'hello') socket.send(JSON.stringify(handshake.hello))
+      }, { once: true })
       socket.addEventListener('message', event => {
+        if (stage === 'failed') return
         try {
           if (typeof event.data !== 'string') throw new Error('Unexpected binary handshake frame')
           if (stage === 'hello') {
@@ -55,6 +61,7 @@ export class BotShareWs extends EventEmitter {
                 'agent-session.structured.v1', 'agent-session.structured.claude.v1',
                 'agent-session.text-append.v1', 'agent-session.tool-output-append.v1',
                 'agent-session.attachments.v1', 'agent-session.snapshot-catch-up.v1',
+                'agent-session.accepted-send.v1',
                 'bots.items.v1', 'bots.item-waiting.v1', 'bots.persistent-needs-you.v1',
                 'bots.item-comment-request-id.v1', 'bots.item-comment-question-id.v1',
                 'bots.item-comment-plain.v1', 'bots.item-comment-skipped.v1', 'items.wait-ended.v1'
@@ -97,15 +104,17 @@ export class BotShareWs extends EventEmitter {
             pending.cleanup?.()
           }
         } catch (error) {
-          if (stage !== 'ready') fail(error instanceof Error ? error : new Error(String(error)))
+          if (stage !== 'ready') fail(error instanceof Error ? error : new Error(String(error)), 'E2EE handshake failed')
           else this.emit('protocolError', error instanceof Error ? error.message : 'Invalid encrypted reply')
         }
       })
       socket.addEventListener('close', event => {
         clearTimeout(deadline)
+        fail(Object.assign(new Error('E2EE authentication failed'), { code: String(event.code) }))
+        if (this.socket !== socket) return
+        this.socket = undefined
         this.authenticated = false
         this.channel = undefined
-        if (stage !== 'ready') fail(Object.assign(new Error('E2EE authentication failed'), { code: String(event.code) }))
         for (const pending of this.pending.values()) { pending.cleanup?.(); pending.reject(new Error('Orca connection closed')) }
         this.pending.clear()
         this.connectPromise = undefined
@@ -116,9 +125,10 @@ export class BotShareWs extends EventEmitter {
           this.emit('unauthorized')
         } else this.scheduleReconnect()
       })
-      socket.addEventListener('error', () => { if (stage !== 'ready') fail(new Error('Orca WebSocket connection failed')) })
-    }).finally(() => { if (!this.authenticated) this.connectPromise = undefined })
-    return this.connectPromise
+      socket.addEventListener('error', () => fail(new Error('Orca WebSocket connection failed'), 'E2EE handshake failed'))
+    }).finally(() => { if (this.connectPromise === connecting && !this.authenticated) this.connectPromise = undefined })
+    this.connectPromise = connecting
+    return connecting
   }
 
   private scheduleReconnect() {
@@ -170,6 +180,7 @@ export class BotShareWs extends EventEmitter {
     this.timer = undefined
     this.socket?.close(1000, 'Bot sharing stopped')
     this.socket = undefined
+    this.channel = undefined
     for (const pending of this.pending.values()) { pending.cleanup?.(); pending.reject(new Error('Orca connection closed')) }
     this.pending.clear()
   }

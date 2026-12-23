@@ -17,6 +17,7 @@ export type BotShareServerOptions = {
 const cookieName = 'omtc_share_session'
 const blockedMethods = /^(memory\.|tools\.|agentSession\.delete$|bots\.share\.|bots\.(update|delete)$|settings\.|pairing\.|computer\.|terminal\.|browser\.|file\.|access\.|automation\.|groups\.)/
 const maxBody = 2 * 1024 * 1024
+const uploadMaxAgeMs = 30 * 60 * 1000
 function headers(res: ServerResponse) {
   res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -40,7 +41,7 @@ export class BotShareServer {
   private revokedVisitors = new Set<string>()
   private sseClients = new Map<ServerResponse, { visitorId: string; cleanup: () => void }>()
   private failures = new Map<string, { count: number; until: number }>()
-  private uploadBuffers = new Map<string, { visitorId: string; sessionId: string; byteLength: number; receivedBytes: number }>()
+  private uploadBuffers = new Map<string, { visitorId: string; sessionId: string; byteLength: number; receivedBytes: number; createdAt: number }>()
   private uploadedPaths = new Map<string, Map<string, string>>()
   private streamAborts = new Map<string, AbortController>()
   private subscriptions = new Map<string, Subscription>()
@@ -191,7 +192,12 @@ export class BotShareServer {
     }
     if (req.method === 'GET' && url.pathname === '/share/api/bots') {
       const result = await this.options.connection.request<{ bots?: Array<Record<string, unknown>> }>('bots.list')
-      return send(res, 200, { bots: (result?.bots || []).filter(bot => bot.id === this.options.botId) })
+      const bots = (result?.bots || []).filter(bot => bot.id === this.options.botId).map(bot => {
+        const agent = bot.agent || bot.chatAgent || ''
+        return { id: bot.id, name: typeof bot.name === 'string' && bot.name ? bot.name : bot.id,
+          agent: typeof agent === 'string' ? agent : '', paused: bot.paused === true }
+      })
+      return send(res, 200, { bots })
     }
     if (req.method === 'GET' && url.pathname === '/share/api/sessions') {
       return send(res, 200, { sessions: visitor.sessions.map(session => ({ id: session.sessionId, createdAt: session.createdAt })) })
@@ -284,9 +290,11 @@ export class BotShareServer {
     if (req.method === 'POST' && parts[4] === 'uploads' && parts[5] === 'start') {
       const input = await this.body(req)
       if (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 200 || !Number.isSafeInteger(input.byteLength) || Number(input.byteLength) < 0 || Number(input.byteLength) > 50 * 1024 * 1024) return send(res, 400, { error: 'invalid_upload' })
+      const cutoff = Date.now() - uploadMaxAgeMs
+      for (const [id, upload] of this.uploadBuffers) if (upload.createdAt < cutoff) this.uploadBuffers.delete(id)
       const result = await this.options.connection.request<{ uploadId?: string }>('agentSessionAttachment.uploadStart', { sessionId: session.sessionId, name: input.name, byteLength: input.byteLength as number })
       if (typeof result?.uploadId !== 'string') return send(res, 502, { error: 'upload_unavailable' })
-      this.uploadBuffers.set(result.uploadId, { visitorId: visitor.id, sessionId: session.sessionId, byteLength: Number(input.byteLength), receivedBytes: 0 })
+      this.uploadBuffers.set(result.uploadId, { visitorId: visitor.id, sessionId: session.sessionId, byteLength: Number(input.byteLength), receivedBytes: 0, createdAt: Date.now() })
       return send(res, 201, { uploadId: result.uploadId })
     }
     if (req.method === 'POST' && parts[4] === 'uploads' && parts[6] === 'append') {

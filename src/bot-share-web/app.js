@@ -277,7 +277,7 @@ function mergePage(session, page, mode, meta = page) {
       const slot = textSlot(item)
       const staged = changes.get(id)
       const priorSlot = staged && textSlot(staged)
-      const base = staged ? (priorSlot?.active && !staged.shortened ? priorSlot.target[priorSlot.key] : undefined)
+      const base = staged ? (priorSlot?.active ? priorSlot.target[priorSlot.key] : undefined)
         : (!rebuild && !deleted.has(id) ? session.fullText.get(id) : undefined)
       if (!slot || typeof base !== 'string' || append?.from !== base.length || typeof append.text !== 'string') return false
       slot.target[slot.key] = base + append.text
@@ -307,7 +307,7 @@ function mergePage(session, page, mode, meta = page) {
     session.removed.delete(id)
     if (!older) {
       const slot = textSlot(item)
-      if (slot?.active && !item.shortened && typeof slot.target[slot.key] === 'string') session.fullText.set(id, slot.target[slot.key])
+      if (slot?.active && typeof slot.target[slot.key] === 'string') session.fullText.set(id, slot.target[slot.key])
       else session.fullText.delete(id)
     }
     const turn = turnOf(item.body)

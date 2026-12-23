@@ -3261,7 +3261,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             floatingHttp.close(),
             boardWindow.dispose(),
             botSync.close(),
-            botShareController.dispose(),
+            within(botShareController.dispose(), 1200, () => {}),
             within(mcpHubManager.handleWorkerDispose({ restoreImmediately: !globalSettings.mcpHubEnabled }), 1200, () => {})
           ])
         } finally {

@@ -64,7 +64,7 @@ export class BotShareStream {
         slot.target[slot.key] = base + append.text
         delete raw.textAppend
       }
-      if (slot && typeof slot.target[slot.key] === 'string' && slot.active && raw.shortened !== true) {
+      if (slot && typeof slot.target[slot.key] === 'string' && slot.active) {
         this.fullMap.set(raw.itemId, slot.target[slot.key] as string)
       } else this.fullMap.delete(raw.itemId)
       this.items.set(raw.itemId, raw)

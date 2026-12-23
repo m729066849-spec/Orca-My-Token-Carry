@@ -102,7 +102,8 @@ class MockConnection extends EventEmitter {
   ready = true
   calls: RpcCall[] = []
   allocations = 0
-  bots = [{ id: 'bot-one', name: 'Mock Bot', agent: 'codex', paused: false, secret: 'hidden' }]
+  uploads = 0
+  bots: Array<Record<string, unknown>> = [{ id: 'bot-one', name: 'Mock Bot', agent: 'codex', paused: false, secret: 'hidden' }]
   item: Record<string, unknown> = { chat: { id: 'chat-one' } }
   modelsFail = false
   optionsModels: unknown = ['fallback']
@@ -119,7 +120,7 @@ class MockConnection extends EventEmitter {
     if (method === 'agentSession.options') return { models: this.optionsModels }
     if (method === 'agentSession.modelCatalog') return { models: ['model-one'] }
     if (method === 'bots.items.owner.show') return { item: this.item }
-    if (method === 'agentSessionAttachment.uploadStart') return { uploadId: 'upload-one' }
+    if (method === 'agentSessionAttachment.uploadStart') return { uploadId: ++this.uploads === 1 ? 'upload-one' : 'upload-' + this.uploads }
     if (method === 'agentSessionAttachment.uploadCommit') return { path: '/mock/committed.png', name: 'image.png', byteLength: 1 }
     if (method === 'agentSession.subscribe') {
       const frame = { type: 'snapshot', sessionId: params.sessionId, page: { epoch: 'epoch-one', liveCursor: { epoch: 'epoch-one', sequence: 1 }, items: [] } }
@@ -161,6 +162,21 @@ async function httpFixture(t: TestContext, overrides: Partial<BotShareServerOpti
 function lastCall(connection: MockConnection, method: string) {
   return connection.calls.filter(call => call.method === method).at(-1)!
 }
+
+test('visitor Bot list exposes only the configured Bot and public fields', async t => {
+  const f = await httpFixture(t)
+  f.connection.bots.push({ id: 'another-bot', name: 'Unshared' })
+  const listed = await f.api('/bots')
+  assert.equal(listed.status, 200)
+  assert.deepEqual(await listed.json(), { bots: [{ id: 'bot-one', name: 'Mock Bot', agent: 'codex', paused: false }] })
+
+  f.connection.bots[0] = { id: 'bot-one', agent: '', chatAgent: 'claude', paused: true, options: { private: true } }
+  assert.deepEqual(await (await f.api('/bots')).json(), { bots: [{ id: 'bot-one', name: 'bot-one', agent: 'claude', paused: true }] })
+  f.connection.bots[0] = { id: 'bot-one', paused: 'true' }
+  assert.deepEqual(await (await f.api('/bots')).json(), { bots: [{ id: 'bot-one', name: 'bot-one', agent: '', paused: false }] })
+  f.connection.bots.shift()
+  assert.deepEqual(await (await f.api('/bots')).json(), { bots: [] })
+})
 
 test('history, model catalog, send, cancel and options use strict wire parameters', async t => {
   const f = await httpFixture(t)
@@ -207,7 +223,7 @@ test('model catalog resolves chatAgent and falls back without an incomplete RPC'
   assert.equal((await f.api('/sessions/chat-one/models')).status, 502)
   f.connection.modelsFail = false
   f.server.onReady()
-  f.connection.bots = [{ id: 'bot-one', name: 'Bot', chatAgent: 'claude' } as never]
+  f.connection.bots = [{ id: 'bot-one', name: 'Bot', chatAgent: 'claude' }]
   await f.api('/sessions/chat-one/models')
   assert.deepEqual(lastCall(f.connection, 'agentSession.modelCatalog').params, { sessionId: 'chat-one', agent: 'claude' })
 })
@@ -229,6 +245,23 @@ test('message body enforces UTF-8 total size, block count and committed visitor 
   await f.api('/sessions', {}, cookie)
   assert.equal((await f.api('/sessions/chat-2/send', { text: 'hello', images: ['upload-one'] }, cookie)).status, 403)
   assert.equal((await f.api('/sessions/chat-one/send', { body: { kind: 'message', role: 'user', blocks: [{ type: 'image-ref', path: '/mock/committed.png' }] } })).status, 400)
+})
+
+test('starting an upload expires only buffers older than 30 minutes', async t => {
+  const f = await httpFixture(t)
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const base = '/sessions/chat-one/uploads/'
+  const input = { name: 'image.png', byteLength: 1 }
+  assert.equal((await f.api(base + 'start', input)).status, 201)
+  t.mock.timers.tick(1)
+  assert.equal((await f.api(base + 'start', input)).status, 201)
+  t.mock.timers.tick(30 * 60 * 1000)
+  assert.equal((await f.api(base + 'start', input)).status, 201)
+
+  const chunk = { contentBase64: 'YQ==', offset: 0 }
+  assert.equal((await f.api(base + 'upload-one/append', chunk)).status, 400)
+  assert.equal((await f.api(base + 'upload-2/append', chunk)).status, 200)
+  assert.equal((await f.api(base + 'upload-3/append', chunk)).status, 200)
 })
 
 test('owner decision comments format single and multiple questions and enforce chat ownership', async t => {
@@ -313,6 +346,26 @@ test('textAppend and toolOutputAppend merge snapshots, reset, removals and compl
   assert.equal(state.fullMap.size, 0)
   state.merge({ type: 'batch', batch: { items: [{ itemId: 'turn-two', body: { kind: 'turn', turn: { state: 'completed', turnId: 'turn-two' } } }, messageItem('last', 1, { turnScope: { turnId: 'turn-two' } })] } })
   assert.equal(state.fullMap.size, 0)
+})
+
+test('shortened text replaces the append base until the item completes', () => {
+  const state = new BotShareStream()
+  state.merge({ type: 'snapshot', page: { epoch: 'epoch-one', liveCursor: streamCursor(1), items: [messageItem('original long text')] } })
+  const shortened = 'A' + String.fromCodePoint(0x1D11E)
+  const replacement = messageItem(shortened, 2, { shortened: true })
+  state.merge({ type: 'batch', batch: { cursor: streamCursor(2), items: [replacement] } })
+  assert.equal(state.fullMap.get('message-one'), shortened)
+
+  const append = messageItem('', 3, { textAppend: { from: 3, text: 'B' } })
+  const merged = state.merge({ type: 'batch', batch: { cursor: streamCursor(3), items: [append] } })
+  assert.equal(merged.needsSnapshot, false)
+  assert.deepEqual((merged.event!.batch as { items: unknown[] }).items, [messageItem(shortened + 'B', 3)])
+  assert.deepEqual(state.cursor, streamCursor(3))
+
+  const completed = messageItem('end', 4, { shortened: true })
+  Object.assign(completed.body, { completedAt: 9 })
+  state.merge({ type: 'batch', batch: { cursor: streamCursor(4), items: [completed] } })
+  assert.equal(state.fullMap.has('message-one'), false)
 })
 
 async function openSse(base: string, cookie: string) {
@@ -504,8 +557,10 @@ test('mock encrypted WS uses method-specific unsubscribe and rejects aborted req
       }
       const message = JSON.parse(this.channel.openText(data))
       let response: unknown
-      if (message.type === 'e2ee_auth') response = { type: 'e2ee_authenticated', v: 2, transcriptHashB64: this.channel.transcriptHashB64 }
-      else {
+      if (message.type === 'e2ee_auth') {
+        assert.ok(message.clientCapabilities.includes('agent-session.accepted-send.v1'))
+        response = { type: 'e2ee_authenticated', v: 2, transcriptHashB64: this.channel.transcriptHashB64 }
+      } else {
         calls.push(message)
         const streaming = message.method.endsWith('.subscribe')
         response = { id: message.id, ok: true, result: streaming ? { type: 'ready', subscriptionId: 'mock-runtime-events' } : { ok: true }, ...(streaming ? { streaming: true } : {}) }
@@ -550,6 +605,35 @@ test('mock encrypted WS uses method-specific unsubscribe and rejects aborted req
   const connecting = assert.rejects(pendingConnection.connect(), /authentication failed/)
   pendingConnection.close()
   await deadline(connecting)
+})
+
+test('failed and timed out handshakes close their sockets without disturbing a retry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const sockets: MockSocket[] = []
+  class MockSocket extends EventTarget {
+    closes: Array<{ code: number; reason: string }> = []
+    constructor() { super(); sockets.push(this) }
+    close(code: number, reason: string) { this.closes.push({ code, reason }) }
+    finishClose() { this.dispatchEvent(Object.assign(new Event('close'), { code: this.closes.at(-1)?.code })) }
+  }
+  const connection = new BotShareWs(mockDevice, MockSocket as never)
+  t.after(() => connection.close())
+  const invalid = assert.rejects(connection.connect(), /Unexpected binary handshake frame/)
+  const first = sockets[0]!
+  first.dispatchEvent(new MessageEvent('message', { data: new ArrayBuffer(0) }))
+  await invalid
+  assert.deepEqual(first.closes, [{ code: 4002, reason: 'E2EE handshake failed' }])
+
+  const retry = connection.connect()
+  const timedOut = assert.rejects(retry, /E2EE handshake timeout/)
+  first.finishClose()
+  assert.equal(connection.connect(), retry)
+  t.mock.timers.tick(9000)
+  await timedOut
+  const second = sockets[1]!
+  assert.deepEqual(second.closes, [{ code: 4002, reason: 'E2EE handshake timeout' }])
+  second.finishClose()
+  assert.equal(connection.ready, false)
 })
 
 test('settings picking and manifest overrides retain only the five valid sharing values', () => {

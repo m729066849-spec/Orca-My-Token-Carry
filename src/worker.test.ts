@@ -9506,7 +9506,8 @@ test('board auto LOD fit converges before its first viewport and bounds threshol
   const api = runInNewContext(`
     let snapshot, layout, scale, cardMode, direction, fitPending, userViewportDirty, panX, panY
     let builds, frames
-    const dockMode = 'horizontal', hubCard = null, canvas = { clientWidth: 0, clientHeight: 0 }
+    let dockMode = 'horizontal', hubCard = null
+    const canvas = { clientWidth: 0, clientHeight: 0 }
     ${compact}
     ${math}
     const originalBuildLayout = buildLayout
@@ -9514,11 +9515,11 @@ test('board auto LOD fit converges before its first viewport and bounds threshol
     function mountHub() {}
     function viewport() { frames.push({ compact: layout.compact, expected: compactAt(scale), scale }) }
     ${fit}
-    ({ run(data, mode, axis, width, height, overview, initialScale = 1) {
+    ({ run(data, mode, axis, width, height, overview, initialScale = 1, dock = 'horizontal') {
       snapshot = data; cardMode = mode; direction = axis; scale = initialScale; builds = 0; frames = []
-      canvas.clientWidth = width; canvas.clientHeight = height
+      dockMode = dock; canvas.clientWidth = width; canvas.clientHeight = height
       fitToView(overview)
-      return { layout, scale, builds, frames, fitPending, userViewportDirty }
+      return { layout, scale, builds, frames, fitPending, userViewportDirty, panX, panY, inset: safeInsets() }
     } })
   `)
   const data = (count: number) => ({ orcaHub: {}, bots: [], managedWorktrees: [], standaloneWorktrees: [{ id: 'w' }],
@@ -9550,6 +9551,44 @@ test('board auto LOD fit converges before its first viewport and bounds threshol
   assert.equal(runs[3].layout.compact, false)
   assert.equal(runs[4].layout.compact, false)
   assert.equal(runs[5].layout.compact, true)
+  // Vertical docking keeps the same top-left hub card insets and pan as horizontal docking.
+  for (const axis of ['lr', 'tb']) {
+    for (const overview of [false, true]) {
+      const horizontal = api.run(data(40), 'lod', axis, 900, 420, overview)
+      const vertical = api.run(data(40), 'lod', axis, 900, 420, overview, 1, 'vertical')
+      assert.deepEqual(vertical.inset, horizontal.inset)
+      assert.equal(horizontal.inset.left, 12)
+      assert.equal(horizontal.inset.top, Math.max(116, 94 + 22))
+      assert.equal(vertical.panX, horizontal.panX)
+      assert.equal(vertical.panY, horizontal.panY)
+      assert.equal(vertical.scale, horizontal.scale)
+    }
+  }
+})
+
+test('board root hub stays the same top-left card under vertical dock and LR/TB', () => {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const css = readFileSync('src/board.css', 'utf8')
+  // No vertical tower rule or column-beat animation remains for the hub layer.
+  assert.equal(css.includes('.is-vertical .board-hub-layer > .board-node-hub'), false)
+  assert.equal(css.includes('width: 152px'), false)
+  assert.equal(css.includes('column-beat'), false)
+  const verticalHub = css.split('\n').filter(line => line.includes('.is-vertical .board-hub-layer'))
+  assert.equal(verticalHub.length, 1)
+  assert.ok(verticalHub[0].includes('.hub-fiber-port'))
+  assert.equal(source.includes('hub-tower'), false)
+  for (const token of ['left: 176', 'hubRect.right - surfaceRect.left', 'inset.left : ', 'inset.top : ']) assert.equal(source.includes(token), false, token)
+  // Horizontal hub card geometry and compact layout rules stay intact.
+  assert.match(css, /#board-root \.board-hub-layer > \.board-node-hub \{ position: absolute; left: 12px; top: 10px; width: min\(536px, calc\(100% - 24px\)\); min-height: 94px;/)
+  assert.match(css, /\.board-hub-layer \.hub-dial \{ width: 72px; height: 72px;/)
+  assert.match(css, /\.board-hub-layer \.hub-kpis \{ grid-template-columns: repeat\(4, minmax\(0, 1fr\)\);/)
+  assert.match(css, /\.is-vertical \.board-hub-layer \.hub-fiber-port, \.is-horizontal \.board-hub-layer \.hub-fiber-port \{ display: block; position: absolute; right: -4px; top: 50%;/)
+  // Sonar ring always anchors under the top-left hub card center.
+  assert.match(source, /const sonarX = hubRect\.left - surfaceRect\.left \+ hubRect\.width \* \.5\n\s+const sonarY = hubRect\.bottom - surfaceRect\.top \+ 12/)
+  // Safe insets and comfort pan no longer branch on dock mode; canvas still keeps is-vertical.
+  assert.match(source, /function safeInsets\(\) \{\n\s+const height = hubCard\?\.el\.offsetHeight \|\| 94\n\s+return \{ left: 12, top: Math\.max\(116, height \+ 22\) \}/)
+  assert.match(source, /panX = inset\.left \+ 12\n\s+panY = inset\.top \+ 8/)
+  assert.match(source, /canvas\.classList\.toggle\('is-vertical', dockMode === 'vertical'\)/)
 })
 
 test('board RPC persists pin, focuses terminals and idle worktrees and tucks only after successful unpinned jumps', async () => {

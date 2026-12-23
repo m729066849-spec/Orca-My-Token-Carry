@@ -1036,6 +1036,7 @@ export type BoardBotNode = BoardCounts & {
   avatarOutfit?: string
   avatarRevision?: string | number
   hasRedlineAlert: boolean
+  hiddenIdleCount?: number
 }
 
 export type BoardWorktreeNode = BoardCounts & {

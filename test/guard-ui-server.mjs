@@ -155,6 +155,7 @@ let boardWindow = { width: 650, height: 420, dockMode: 'horizontal', directionBy
 let boardSize = 4
 let longBoardContext = false
 let idleOnly = false
+let inlineWs = false
 let boardRevision = 0
 const presentation = () => ({ windowState: boardWindow, globalSettings, boardPresentation: { visible: boardWindow.visible, dockMode: boardWindow.dockMode, pinned: boardWindow.pinned },
   oceanSettings: Object.fromEntries(['boardOceanEnabled', 'boardOceanLayout', 'boardOceanTempo', 'boardOceanTone', 'boardOceanFps', 'lowPowerRender'].map(key => [key, globalSettings[key]])), revision: boardRevision })
@@ -164,6 +165,7 @@ function pushPresentation() {
 }
 function boardState(scope, query = {}) {
   const now = Date.now()
+  if (inlineWs) return inlineWsBoardState(scope, query, now)
   const ledger = Array.from({ length: boardSize }, (_, i) => {
     const index = i % 5
     const group = Math.floor(i / 20)
@@ -192,6 +194,37 @@ function boardState(scope, query = {}) {
     settings: { ...globalSettings, maxContextTokens: 200000, maxTurnsInterval: 40 },
     workspaces: boardSize > 200 ? Array.from({ length: Math.ceil(boardSize / 20) }, (_, i) => ({ id: 'stress-' + i, name: 'bench', branch: 'branch/' + i })) : [{ id: 'main', name: 'research', branch: 'main', isBotHome: true }, { id: 'feature', name: 'omtc-global-board', branch: 'feature/board' }, { id: 'sub', name: 'omtc-global-board', branch: 'feature/detail' }]
   }), ...presentation() }
+}
+// Demo fixture for v2.2: one Bot with 8 repos (3 share offerpai_backend, one idle) plus standalone worktrees.
+function inlineWsBoardState(scope, query, now) {
+  const group = (i, repo, branch, running, waiting, idle, extra = {}) => ({
+    key: 'session:' + repo + '-' + branch, sessionId: repo + '-' + branch, agent: 'codex', title: repo + ' ' + branch,
+    workspaceId: 'feature', workspace: repo, botName: 'Research Bot', liveKind: 'chat', orcaSessionId: 'chat-' + repo + '-' + branch,
+    model: 'auto/gpt-6.3-astra', running: true, isActivelyRunning: running, liveState: running ? 'working' : 'done',
+    compactStatus: waiting ? 'waiting_idle' : 'waterline_ok', needsCompact: false, activeHopStartedAt: running ? boardStarted - 8000 : null,
+    idleRequiredMs: 300000, idleMs: now - boardStarted + 12000, updatedAt: now - i,
+    lastHopTps: running ? 80 + i * 7 : null, effectiveTps: running ? 80 + i * 7 : waiting ? 40 : null, tpsPrecision: 'measured',
+    currentContext: 60000, peakContext: 80000, totalTokens: 120000, cachedInputTokens: 70000, freshInputTokens: 30000, totalOutputTokens: 20000, hasTokenBreakdown: true,
+    turns: 10, refetchMultiplier: 1.1, ...extra
+  })
+  const ledger = [
+    group(0, 'offerpai_backend', 'main', true, false, false),
+    group(1, 'offerpai_backend', 'feature/api', true, false, false),
+    group(2, 'offerpai_backend', 'feature/fix', false, false, true),
+    group(3, 'offerpai_web_work', 'main', true, false, false),
+    group(4, 'offerpai_platform', 'main', false, true, false),
+    group(5, 'ingest_factory', 'main', false, false, true),
+    group(6, 'xingqiu_backend', 'main', false, false, true),
+    group(7, '233_client', 'main', false, false, true),
+    group(8, 'omtc_plugin', 'main', false, false, true),
+    group(9, 'exam_admin', 'main', false, false, true),
+    group(10, 'offerpai_data_hub', 'main', false, false, true),
+    group(11, 'research', 'main', true, false, false, { botName: null }),
+    group(12, 'games', 'main', true, false, false, { botName: null })
+  ]
+  const workspaces = ledger.map(row => ({ id: 'feature', name: row.workspace, project: row.workspace, branch: row.workspaceId, botName: row.botName, isBotHome: row.workspaceId === 'main' && row.workspace === 'offerpai_backend' }))
+  return { ...buildBoardTopology({ ledger, workspaces, scope, idleLimit: query.idleLimit, expandedLimits: query.expandedLimits, windowState: boardWindow, generatedAt: now,
+    settings: { ...globalSettings, maxContextTokens: 200000, maxTurnsInterval: 40 } }), ...presentation() }
 }
 function changeBoard(drawerState, pinned = boardWindow.pinned) {
   boardWindow = { ...boardWindow, drawerState, pinned, visible: drawerState === 'expanded', handleArmed: drawerState !== 'closed' }
@@ -1311,6 +1344,7 @@ const server = createServer(async (req, res) => {
       boardSize = parsedUrl.searchParams.has('stress') ? clampGlobalInt(Number(parsedUrl.searchParams.get('stress')), 1500, 1, 10000) : 4
       idleOnly = parsedUrl.searchParams.get('idle') === '1'
       longBoardContext = parsedUrl.searchParams.get('context') === 'long'
+      inlineWs = parsedUrl.searchParams.get('inlineWs') === '1'
       windowVisible = parsedUrl.searchParams.get('hostHidden') !== '1'
       boardWindow = { ...boardWindow, visible: true, drawerState: 'expanded', handleArmed: true }
     }

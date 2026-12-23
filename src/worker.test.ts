@@ -9312,7 +9312,7 @@ test('board topology: live refreshes keep deterministic status-first ordering', 
     assert.deepEqual(snapshot.sessions.map(session => session.key), before.sessions.map(session => session.key))
   }
   const source = readFileSync('src/board-ui.js', 'utf8')
-  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('// Local spine coordinates'))
+  const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('// Local spine coordinates'))
   const api = runInNewContext(math + '\n;({ buildLayout })')
   for (const direction of ['lr', 'tb']) {
     const shapes = live.map(snapshot => {
@@ -9360,9 +9360,13 @@ test('board topology: active excludes zero-running bots and empty branches while
   assert.ok(all.standaloneWorktrees.some(tree => tree.worktreeId === 'solo-idle'))
   assert.equal(all.sessions.length, 7)
   const source = readFileSync('src/board-ui.js', 'utf8')
-  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('// Local spine coordinates'))
+  const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('// Local spine coordinates'))
   const api = runInNewContext(math + '\n;({ buildLayout })')
   for (const direction of ['lr', 'tb']) {
+    const trees = api.buildLayout(active, false, direction).output.filter((item: any) => item.kind !== 'session' && item.kind !== 'hub')
+    assert.deepEqual(Array.from(trees, (item: any) => item.key), ['bot:run-bot'])
+    const bot = trees[0]
+    assert.equal(bot.height, 68 + 12 + 3 * 28 + 2 * 4)
     const keys = api.buildLayout(active, false, direction).output.map((item: any) => item.key)
     assert.equal(keys.some((key: string) => key.includes('idle')), false)
     assert.equal(keys.some((key: string) => key.includes('orphan-wait')), false)
@@ -9378,16 +9382,21 @@ test('board controls default to active and LR sessions occupy two rows across co
   assert.match(source, /scope\s*=\s*storedScope/)
   assert.match(source, /value === 'active'/)
   assert.match(readFileSync('src/floating-window.ts', 'utf8'), /disable-backgrounding-occluded-windows/)
-  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('const MAX_CARDS'))
+  const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('const MAX_CARDS'))
   const { buildHorizontalLayout } = runInNewContext(math + '\n;({ buildHorizontalLayout })')
   const sessions = Array.from({ length: 10 }, (_, i) => ({ key: String(i), boardStatus: 'running', updatedAt: 100 - i, worktreeNodeId: 'w' }))
   const result = buildHorizontalLayout({ orcaHub: { id: 'hub:orca' }, bots: [{ id: 'bot:a', runningCount: 10 }], managedWorktrees: [{ id: 'w', parentBotId: 'bot:a', runningCount: 10 }], standaloneWorktrees: [], sessions }, false)
   const cards = result.output.filter((item: any) => item.kind === 'session')
+  assert.equal(result.output.some((item: any) => item.key === 'w'), false)
   assert.deepEqual([...new Set(cards.map((item: any) => item.y))].length, 2)
   assert.deepEqual([...new Set(cards.map((item: any) => item.x))].length, 5)
-  assert.ok(cards.every((item: any) => item.x >= result.output.find((node: any) => node.key === 'w').x + 236))
   const bot = result.output.find((item: any) => item.key === 'bot:a')
-  const next = buildHorizontalLayout({ orcaHub: { id: 'hub:orca' }, bots: [{ id: 'bot:a', runningCount: 10 }, { id: 'bot:b', runningCount: 1 }], managedWorktrees: [{ id: 'w', parentBotId: 'bot:a', runningCount: 10 }, { id: 'w2', parentBotId: 'bot:b', runningCount: 1 }], standaloneWorktrees: [], sessions: [...sessions, { key: 'next', boardStatus: 'running', updatedAt: 1, worktreeNodeId: 'w2' }] }, false)
+  assert.equal(bot.width, 276)
+  assert.equal(bot.height, 68 + 12 + 28)
+  const firstStart = bot.x + 276 + 46
+  assert.ok(cards.every((item: any) => item.x >= firstStart))
+  assert.equal(Math.min(...cards.map((item: any) => item.x)), firstStart)
+  const next = buildHorizontalLayout({ orcaHub: { id: 'hub:orca' }, bots: [{ id: 'bot:a', runningCount: 10 }, { id: 'bot:b', runningCount: 1 }], managedWorktrees: [{ id: 'w', parentBotId: 'bot:a', runningCount: 10 }, { id: 'w2', parentBotId: 'bot:b', runningCount: 1 }], standaloneWorktrees: [], sessions: [...sessions, { key: 'next', boardStatus: 'running', updatedAt: 1, worktreeNodeId: 'w2', rootId: 'bot:b' }] }, false)
   assert.ok(next.output.find((item: any) => item.key === 'bot:b').y > bot.y + 136)
 })
 
@@ -9416,7 +9425,7 @@ test('board context stays single-line and both fixed-height session modes reserv
 
 test('board session context abbreviates local and remote rows while its tooltip preserves every field', () => {
   const source = readFileSync('src/board-ui.js', 'utf8')
-  const helpers = "const pct = value => Math.max(0, Math.min(100, Number(value) || 0)) + '%'\n" + source.slice(source.indexOf('const tokens ='), source.indexOf('function buildHorizontalLayout'))
+  const helpers = "const pct = value => Math.max(0, Math.min(100, Number(value) || 0)) + '%'\n" + source.slice(source.indexOf('const tokens ='), source.indexOf('// Bot inline worktree math'))
   const update = source.slice(source.indexOf('function updateCard'), source.indexOf('function syncRhythm'))
   const { updateCard } = runInNewContext(helpers + update + '\n;({ updateCard })', {
     clocks: new Map(), AGENT_BRAND_ICONS: {}, snapshot: { tpsGaugeMax: 480 }
@@ -9454,7 +9463,7 @@ test('board session context abbreviates local and remote rows while its tooltip 
 
 test('board auto LOD fit converges before its first viewport and bounds threshold reversal to two layouts', () => {
   const source = readFileSync('src/board-ui.js', 'utf8')
-  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('const MAX_CARDS'))
+  const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('const MAX_CARDS'))
   const compact = source.slice(source.indexOf('const compactAt ='), source.indexOf('const clamp ='))
   const fit = source.slice(source.indexOf('function safeInsets'), source.indexOf('function focusCard'))
   const api = runInNewContext(`
@@ -9646,10 +9655,16 @@ test('board pages recent idle per worktree while retaining blocked and waiting s
   assert.ok(page.sessions.some(row => row.key === '0'))
   const branch = page.managedWorktrees.find(tree => tree.worktreeId === '1')!
   assert.equal(branch.hiddenIdleCount, 0)
-  const expanded = buildBoardTopology({ ...input, expandedLimits: { [branch.id]: 9 } })
-  assert.equal(expanded.counts.idle, 19)
-  assert.equal(expanded.managedWorktrees.find(tree => tree.worktreeId === '1')?.hiddenIdleCount, 1)
-  assert.equal(expanded.counts.foldedIdle, 1)
+  assert.equal(page.bots[0].hiddenIdleCount, 0)
+  // Bot-level idle pagination: expandedLimits is keyed by bot:<name>, worktree:<id> no longer gates managed idle.
+  const expanded = buildBoardTopology({ ...input, expandedLimits: { [page.bots[0].id]: 12 } })
+  assert.equal(expanded.counts.idle, 12)
+  assert.equal(expanded.counts.foldedIdle, 8)
+  assert.equal(expanded.bots[0].hiddenIdleCount, 8)
+  assert.equal(expanded.managedWorktrees.reduce((sum, tree) => sum + tree.hiddenIdleCount, 0), 8)
+  const worktreeKeyed = buildBoardTopology({ ...input, expandedLimits: { [branch.id]: 9 } })
+  assert.equal(worktreeKeyed.counts.idle, 20)
+  assert.equal(worktreeKeyed.bots[0].hiddenIdleCount, 0)
 })
 
 test('board viewport caps mounted cards and aggregates idle overflow at every zoom', () => {
@@ -9657,7 +9672,7 @@ test('board viewport caps mounted cards and aggregates idle overflow at every zo
   const html = readFileSync('src/board.html', 'utf8')
   assert.match(html, /<canvas class="board-edges"/)
   nodeAssert.doesNotMatch(html, /board-links|board-world/)
-  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('// Local spine coordinates'))
+  const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('// Local spine coordinates'))
   const mount = source.slice(source.indexOf('function mount('), source.indexOf('let inFlight'))
   const mounted = new Set<object>()
   const api = runInNewContext(math + mount + '\n;({buildLayout, visibleCards, mount})', {
@@ -9683,16 +9698,17 @@ test('board viewport caps mounted cards and aggregates idle overflow at every zo
 
 test('board layout keeps 1500 leaves and all branches disjoint at both levels of detail', () => {
   const source = readFileSync('src/board-ui.js', 'utf8')
-  const math = source.slice(source.indexOf('function buildHorizontalLayout'), source.indexOf('// Local spine coordinates'))
+  const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('// Local spine coordinates'))
   const api = runInNewContext(math + '\n;({buildLayout, visibleCards})')
   const data = { orcaHub: { id: 'hub:orca' }, bots: [{ id: 'bot:a' }], counts: { idle: 0, foldedIdle: 0 },
     standaloneWorktrees: [{ id: 'solo', parentBotId: null }], managedWorktrees: [{ id: 'home', parentBotId: 'bot:a' }],
     sessions: Array.from({ length: 1500 }, (_, i) => ({ key: String(i), boardStatus: 'running', worktreeNodeId: i % 2 ? 'solo' : 'home' })) }
   for (const compact of [true, false]) {
     const { output, edges, byKey, width, height } = api.buildLayout(data, compact)
-    assert.equal(output.length, 1503)
+    assert.equal(output.length, 1502)
     assert.equal(byKey.get('solo').x, byKey.get('bot:a').x)
-    assert.deepEqual(['bot:a', 'home', 'session:1'].map(key => byKey.get(key).kind), ['bot', 'worktree', 'session'])
+    assert.equal(byKey.has('home'), false)
+    assert.deepEqual(['bot:a', 'solo', 'session:1'].map(key => byKey.get(key).kind), ['bot', 'worktree', 'session'])
     assert.equal(output.some((node: any) => node.kind === 'hub'), false)
     for (const { parent, node } of edges) assert.ok(parent.x + parent.width <= node.x || parent.y + parent.height <= node.y)
     const active = new Set<any>()
@@ -9729,13 +9745,15 @@ test('board shortcut normalization, native resize and low-power controller contr
     'UnregisterHotKey', 'WM_HOTKEY = 0x0312', 'MOD_NOREPEAT', "'set-hotkey'", 'set-dock-mode', 'Sync-BoardPlacement']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
 })
 
-test('board style A uses the Orca vector, rate arc, rhythm segments and distinct session states', () => {
+test('board style A uses the sonar porthole Orca logo, rate arc, rhythm segments and distinct session states', () => {
   const ui = readFileSync('src/board-ui.js', 'utf8')
   const css = readFileSync('src/board.css', 'utf8')
   for (const token of ['318.60232 202.66667', 'm 177.81311,248.33334', 'A 32 32 0 1 1', 'rhythm-well', 'r-seg',
-    '.repeat(28)', 'snapshot.orcaHub.runningCount > 0 ? 160 : 900', '!document.hidden && !boardHiddenByHost', 'clearInterval(rhythmTimer)']) assert.ok(ui.includes(token), token)
+    '.repeat(28)', 'snapshot.orcaHub.runningCount > 0 ? 160 : 900', '!document.hidden && !boardHiddenByHost', 'clearInterval(rhythmTimer)',
+    'sonar-disc', 'sn-sweep', 'sn-reticle', 'sn-orca', "'is-over'", "'is-wait'", "'is-idle'"]) assert.ok(ui.includes(token), token)
   for (const token of ['.cockpit-card.is-run', '.cockpit-card.is-wait', '.cockpit-card.is-idle', '.run-bar', '.cockpit-gear.is-run',
-    '.cockpit-odo-bar', 'opacity: 0.56', '#1f1f1f']) assert.ok(css.includes(token), token)
+    '.cockpit-odo-bar', 'opacity: 0.56', '#1f1f1f', '.sonar-disc', '.sn-sweep', '.sn-reticle', '.sn-orca', 'is-over', 'is-wait', 'is-err', 'is-idle',
+    '@keyframes sn-scan', '@keyframes sn-echo', 'animation-play-state: paused !important']) assert.ok(css.includes(token), token)
 })
 
 test('v0.9.5 Bot avatar catalog emits upload URLs and ignores unsafe folder names', async () => {
@@ -9751,4 +9769,131 @@ test('v0.9.5 Bot avatar catalog emits upload URLs and ignores unsafe folder name
     assert.match(catalog.byFolder.get('review-bot')?.avatarUrl ?? '', /^\/api\/bot-avatar\?bot=review-bot&v=\d+(?:\.\d+)?$/)
     assert.equal(catalog.byFolder.has('unsafe.folder'), false)
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('board bot inline worktrees: repo merge, deterministic order and five-level primary jump target', () => {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('// Local spine coordinates'))
+  const api = runInNewContext(math + '\n;({ groupBotWorktrees, resolvePrimaryWorktree, botPanelHeight, expandedBotWs, BOT_HEAD_H, WS_LIST_PAD_Y, WS_ROW_H, WS_ROW_GAP, WS_TOGGLE_H })')
+  const bot = { id: 'bot:alpha', homeWorktreeId: 'wt:home' }
+  const trees = [
+    { id: 'wt:idle', parentBotId: 'bot:alpha', repoName: 'zeta', branchLabel: 'feature/z', runningCount: 0, waitingCount: 0, idleCount: 2, foldedIdleCount: 1, totalActiveTps: 0, hasRedlineAlert: false },
+    { id: 'wt:home', parentBotId: 'bot:alpha', repoName: 'alpha', branchLabel: 'main', isMainWorktree: true, runningCount: 0, waitingCount: 0, idleCount: 1, foldedIdleCount: 0, totalActiveTps: 0, hasRedlineAlert: false },
+    { id: 'wt:run2', parentBotId: 'bot:alpha', repoName: 'alpha', branchLabel: 'feature/a', runningCount: 1, waitingCount: 0, idleCount: 0, foldedIdleCount: 0, totalActiveTps: 40, hasRedlineAlert: true },
+    { id: 'wt:run1', parentBotId: 'bot:alpha', repoName: 'alpha', branchLabel: 'feature/b', runningCount: 1, waitingCount: 0, idleCount: 0, foldedIdleCount: 0, totalActiveTps: 120, hasRedlineAlert: false },
+    { id: 'wt:wait', parentBotId: 'bot:alpha', repoName: 'beta', branchLabel: 'feature/w', runningCount: 0, waitingCount: 2, idleCount: 3, foldedIdleCount: 0, totalActiveTps: 0, hasRedlineAlert: false },
+    { id: 'wt:other', parentBotId: 'bot:beta', repoName: 'alpha', branchLabel: 'main', runningCount: 5, waitingCount: 0, idleCount: 0, foldedIdleCount: 0, totalActiveTps: 999, hasRedlineAlert: false }
+  ]
+  const groups = api.groupBotWorktrees(bot, trees)
+  assert.deepEqual(Array.from(groups, (g: any) => g.groupKey), ['bot:alpha::repo::alpha', 'bot:alpha::repo::beta', 'bot:alpha::repo::zeta'])
+  const alpha = groups[0]
+  assert.deepEqual(Array.from(alpha.matchWorktreeIds), ['wt:home', 'wt:run2', 'wt:run1'])
+  assert.equal(alpha.worktreeCount, 3)
+  assert.equal(alpha.totalSessions, 3)
+  assert.equal(alpha.runningCount, 2)
+  assert.equal(alpha.totalActiveTps, 160)
+  assert.equal(alpha.isHome, true)
+  assert.equal(alpha.hasRedlineAlert, true)
+  // Level 1: running member with highest TPS wins over the home/worktree main branch.
+  assert.equal(api.resolvePrimaryWorktree(alpha, bot), 'wt:run1')
+  // Level 2: no running members -> main worktree or bot home.
+  assert.equal(api.resolvePrimaryWorktree(groups[1], bot), 'wt:wait')
+  const noRun = api.groupBotWorktrees({ id: 'bot:alpha', homeWorktreeId: 'wt:feature' }, [
+    { ...trees[1], id: 'wt:main', isMainWorktree: false, idleCount: 0 },
+    { ...trees[1], id: 'wt:feature', isMainWorktree: false, idleCount: 5 }
+  ])[0]
+  assert.equal(api.resolvePrimaryWorktree(noRun, { id: 'bot:alpha', homeWorktreeId: 'wt:feature' }), 'wt:feature')
+  const idleOnly = api.groupBotWorktrees({ id: 'bot:alpha', homeWorktreeId: 'wt:h' }, [
+    { ...trees[0], id: 'wt:b', repoName: 'r', branchLabel: 'b' },
+    { ...trees[0], id: 'wt:a', repoName: 'r', branchLabel: 'a' }
+  ])[0]
+  assert.equal(api.resolvePrimaryWorktree(idleOnly, { id: 'bot:alpha', homeWorktreeId: 'wt:h' }), 'wt:a')
+  // Default fold: 6 rows + toggle height; 7th row expands purely mathematically.
+  assert.equal(api.botPanelHeight('bot:a', 0), 68)
+  assert.equal(api.botPanelHeight('bot:a', 3), 68 + 12 + 3 * 28 + 2 * 4)
+  assert.equal(api.botPanelHeight('bot:a', 8), 68 + 12 + 6 * 28 + 5 * 4 + 4 + 24)
+  api.expandedBotWs['bot:a'] = true
+  assert.equal(api.botPanelHeight('bot:a', 8), 68 + 12 + 8 * 28 + 7 * 4 + 4 + 24)
+  api.expandedBotWs['bot:a'] = false
+})
+
+test('board bot inline worktrees: plan B layout, bot-level pagination and LR/TB refresh determinism', () => {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('// Local spine coordinates'))
+  const api = runInNewContext(math + '\n;({ buildLayout, buildHorizontalLayout })')
+  const groups = Array.from({ length: 8 }, (_, i) => ({ id: 'wt:' + i, parentBotId: 'bot:a', repoName: 'repo-' + i, branchLabel: 'main', runningCount: i ? 0 : 1, waitingCount: 0, idleCount: 1, foldedIdleCount: 0, totalActiveTps: 0, isMainWorktree: i === 0, hiddenIdleCount: 0 }))
+  const sessions = Array.from({ length: 9 }, (_, i) => ({ key: 's' + i, boardStatus: i ? 'idle' : 'running', worktreeNodeId: 'wt:' + (i % 8), rootId: 'bot:a', title: 't' + i, botName: 'a', sessionId: 's' + i }))
+  const data = (hiddenIdle: number) => ({ orcaHub: { id: 'hub:orca' }, bots: [{ id: 'bot:a', botName: 'a', hiddenIdleCount: hiddenIdle, runningCount: 1, waitingCount: 0, idleCount: 9 }],
+    managedWorktrees: groups, standaloneWorktrees: [], sessions })
+  const first = api.buildLayout(data(0), false, 'lr')
+  const bot = first.byKey.get('bot:a')
+  assert.equal(bot.width, 276)
+  assert.equal(bot.height, 68 + 12 + 6 * 28 + 5 * 4 + 4 + 24)
+  assert.equal(bot.groups.length, 8)
+  const cards = first.output.filter((item: any) => item.kind === 'session')
+  assert.equal(cards.length, 9)
+  assert.deepEqual([...new Set(cards.map((item: any) => item.y))].length, 2)
+  assert.equal(cards[0].row.key, 's0')
+  for (const edge of first.edges) {
+    assert.ok(edge.parent === bot || cards.includes(edge.parent))
+    assert.ok(cards.includes(edge.node))
+  }
+  const paged = api.buildLayout(data(4), true, 'lr')
+  const more = paged.output.find((item: any) => item.kind === 'more')
+  assert.equal(more.key, 'more:bot:a')
+  assert.equal(more.width, 34)
+  const tb = api.buildLayout(data(0), false, 'tb')
+  const tbBot = tb.byKey.get('bot:a')
+  assert.equal(tbBot.width, 276)
+  for (const item of tb.output.filter((node: any) => node.kind === 'session')) {
+    assert.equal(item.displayWidth, 296)
+    assert.equal(item.displayHeight, 136)
+    assert.ok(item.y > tbBot.y + tbBot.height)
+    assert.ok(tb.edges.some((edge: any) => edge.node === item && edge.parent === tbBot))
+  }
+  // Determinism across reversed input orders for both directions.
+  for (const direction of ['lr', 'tb']) {
+    const a = api.buildLayout(data(0), false, direction).output.map((item: any) => [item.kind, item.key, item.x, item.y, item.width, item.height])
+    const b = api.buildLayout({ ...data(0), managedWorktrees: [...groups].reverse(), sessions: [...sessions].reverse() }, false, direction).output.map((item: any) => [item.kind, item.key, item.x, item.y, item.width, item.height])
+    assert.deepEqual(JSON.parse(JSON.stringify(b)), JSON.parse(JSON.stringify(a)))
+  }
+})
+
+test('board bot container has no nested buttons and hover linkage keeps session rules additive', async () => {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const css = readFileSync('src/board.css', 'utf8')
+  assert.match(source, /item\.kind === 'hub' \? 'article' : item\.kind === 'bot' \? 'div' : 'button'/)
+  assert.match(source, /el\.setAttribute\('role', 'group'\)/)
+  const botTemplate = source.slice(source.indexOf('bot: '), source.indexOf('worktree: '))
+  assert.equal(/<button/.test(botTemplate), false)
+  for (const token of ['node-bot-head', 'node-ws-list', 'node-ws-item', 'node-ws-toggle', 'data-board-open-bot', 'data-board-open-worktree', 'data-board-toggle-bot-ws', 'data-worktree-ids']) {
+    assert.ok(source.includes(token), token)
+  }
+  // Click/pointer delegates order and hover classes.
+  for (const token of ["closest?.('[data-board-toggle-bot-ws]')", "closest?.('[data-board-open-worktree]')", "addEventListener('pointerover'", "addEventListener('pointerout'", 'is-ws-highlight', 'is-ws-dim', 'hoveredWorktreeIds', '2 / scale']) {
+    assert.ok(source.includes(token), token)
+  }
+  for (const token of ['.node-bot-head', '.node-ws-list', '.node-ws-item', '.node-ws-toggle', '.is-ws-highlight', '.is-ws-dim']) {
+    assert.ok(css.includes(token), token)
+  }
+  // Hover rules only add stroke/shadow/opacity to the new state classes; old cockpit rules remain untouched.
+  assert.match(source, /const anyHit = Boolean\(hovered\) && sessionCards\.some/)
+  assert.match(css, /\.board-node-session\.is-ws-highlight \{ border-color: #78c2b4; box-shadow:/)
+  assert.match(css, /\.board-node-session\.is-ws-dim \{ opacity: \.32; \}/)
+  assert.equal(css.includes('.cockpit-card.is-run { border: 1px solid rgba(120,194,180,0.48)'), true)
+  // Sonar logo five states: class mapping and CSS modifiers.
+  for (const token of ["row.hasRedlineAlert ? 'is-err'", "row.totalActiveTps >= 300 ? 'is-over'", "row.runningCount > 0 ? '' : row.waitingCount > 0 ? 'is-wait' : 'is-idle'",
+    '.board-node-hub.is-over .sonar-disc', '.board-node-hub.is-wait .sonar-disc', '.board-node-hub.is-err .sonar-disc', '.board-node-hub.is-idle .sonar-disc',
+    '.board-hub-layer .sonar-disc .sn-sweep', '.board-hub-layer .sonar-disc .sn-orca', 'hubCard.el.classList.toggle(\'paused\'']) {
+    assert.ok((source + css).includes(token), token)
+  }
+  // Root shell R=G=B invariant and frozen files untouched.
+  const root = css.match(/:root\s*\{([^}]+)\}/)?.[1] || ''
+  for (const [, hex] of root.matchAll(/#([0-9a-f]{3,6})\b/gi)) {
+    const rgb = hex.length === 3 ? [...hex] : hex.match(/../g)!
+    assert.equal(new Set(rgb).size, 1, hex)
+  }
+  const baseline = spawnSync('git', ['show', 'ae11b3a:src/panel.html'], { encoding: 'utf8' })
+  assert.equal(readFileSync('src/panel.html', 'utf8'), baseline.stdout)
+  assert.equal(spawnSync('git', ['diff', 'b40b31c', '--', 'src/panel.html', 'src/orchestration.mjs', 'orca-plugin.json'], { encoding: 'utf8' }).stdout, '')
 })

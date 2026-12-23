@@ -165,6 +165,7 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
       compareText(infoA.id, infoB.id) || compareText(a.key, b.key)
   })
   const idleShownByTree = new Map<string, number>()
+  const idleShownByBot = new Map<string, number>()
   for (const row of ordered) {
     const info = infos.get(row)!
     const botName = owners.get(info.id) ?? null
@@ -183,17 +184,31 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
     if (botName && !bot) {
       const home = homes.get(botName)
       bot = { id: rootId, hostId: info.hostId, botName, ...emptyCounts(), managedWorktreeCount: 0,
-        homeWorktreeId: home?.id ?? null, botFolder: home?.path ?? info.botFolder, hasRedlineAlert: false }
+        homeWorktreeId: home?.id ?? null, botFolder: home?.path ?? info.botFolder, hasRedlineAlert: false, hiddenIdleCount: 0 }
       bots.set(rootId, bot)
     }
     const status = statusFor(row)
     const session = toBoardSession(row, rootId, nodeId, settings, row.effectiveRule?.maxContextTokens ?? maxContext, row.effectiveRule?.maxTurnsInterval ?? maxTurns)
-    const idleLimit = input.scope === 'all' ? input.expandedLimits?.[nodeId] ?? input.idleLimit ?? Number.POSITIVE_INFINITY : 0
-    const idleShown = idleShownByTree.get(nodeId) ?? 0
-    const show = status !== 'idle' || idleShown < idleLimit
+    let show = true
     if (status === 'idle') {
-      if (show) idleShownByTree.set(nodeId, idleShown + 1)
-      else tree.hiddenIdleCount++
+      if (botName && bot) {
+        // Managed worktrees share one idle allowance per Bot; active scope folds all idle and shows no +N capsule.
+        const botIdleLimit = input.scope === 'all' ? input.expandedLimits?.[rootId] ?? input.idleLimit ?? Number.POSITIVE_INFINITY : 0
+        const botIdleShown = idleShownByBot.get(rootId) ?? 0
+        show = botIdleShown < botIdleLimit
+        if (show) idleShownByBot.set(rootId, botIdleShown + 1)
+        else {
+          tree.hiddenIdleCount++
+          if (input.scope === 'all') bot.hiddenIdleCount = (bot.hiddenIdleCount ?? 0) + 1
+        }
+      } else {
+        // Standalone worktrees keep their original worktree:<id> pagination contract.
+        const idleLimit = input.scope === 'all' ? input.expandedLimits?.[nodeId] ?? input.idleLimit ?? Number.POSITIVE_INFINITY : 0
+        const idleShown = idleShownByTree.get(nodeId) ?? 0
+        show = idleShown < idleLimit
+        if (show) idleShownByTree.set(nodeId, idleShown + 1)
+        else tree.hiddenIdleCount++
+      }
     }
     if (status !== 'idle') tree.isActive = true
     session.botName = botName

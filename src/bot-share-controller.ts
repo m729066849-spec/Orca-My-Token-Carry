@@ -2,7 +2,7 @@ import { resolvePluginDataPaths } from './plugin-data-paths.mjs'
 import { BotShareStore, type BotShareDevice } from './bot-share-store.ts'
 import { BotShareServer, type BotShareServerOptions } from './bot-share-server.ts'
 import { BotShareWs } from './bot-share-ws.ts'
-import { pairRuntime, revokeRuntimeDevice } from './bot-share-host.ts'
+import { listRuntimeBots, pairRuntime, projectBotList, revokeRuntimeDevice, type BotShareBot } from './bot-share-host.ts'
 import { isRecord } from './bot-share-crypto.ts'
 
 export type BotShareSettings = {
@@ -27,7 +27,7 @@ export function botShareSettingOverrides(value: unknown): Partial<BotShareSettin
   if (Number.isInteger(value.botSharePort) && Number(value.botSharePort) >= 0 && Number(value.botSharePort) <= 65535) result.botSharePort = Number(value.botSharePort)
   return result
 }
-export type BotShareBot = { id: string; name: string; agent: string; paused: boolean }
+export type { BotShareBot } from './bot-share-host.ts'
 export type BotShareStatus = {
   enabled: boolean; running: boolean; connected: boolean; paired: boolean; botId: string
   address: string | null; bind: string | null; port: number | null; error: string | null; bots: BotShareBot[]
@@ -36,6 +36,7 @@ export type BotShareStatus = {
 export type BotShareControllerOptions = {
   dataDir?: string; settings: () => BotShareSettings; onChanged?: (state: BotShareStatus) => void
   WebSocketImpl?: typeof WebSocket; pairRuntime?: typeof pairRuntime
+  listBots?: () => Promise<BotShareBot[]>
   createConnection?: (device: BotShareDevice) => BotShareWs
   createServer?: (options: BotShareServerOptions) => BotShareServer
 }
@@ -95,12 +96,11 @@ export function createBotShareController(options: BotShareControllerOptions) {
     const address = server?.address() as { port: number } | null | undefined
     let bots: BotShareBot[] = []
     if (connection?.ready) try {
-      const result = await connection.request<{ bots?: Array<Record<string, unknown>> }>('bots.list')
-      bots = (result?.bots || []).filter(bot => typeof bot.id === 'string').map(bot => ({
-        id: String(bot.id), name: typeof bot.name === 'string' ? bot.name : String(bot.id),
-        agent: typeof (bot.agent || bot.chatAgent) === 'string' ? String(bot.agent || bot.chatAgent) : '', paused: bot.paused === true
-      }))
-    } catch { bots = [] }
+      bots = projectBotList(await connection.request('bots.list'))
+    } catch {}
+    if (!bots.length) try {
+      bots = await (options.listBots ?? listRuntimeBots)()
+    } catch {}
     return {
       enabled: settings.botShareEnabled, running: Boolean(address), connected: connection?.ready === true,
       paired: device !== null, botId: settings.botShareBotId,

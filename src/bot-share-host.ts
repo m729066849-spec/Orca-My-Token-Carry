@@ -2,11 +2,13 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { connect as connectPipe } from 'node:net'
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
+import { isRecord } from './bot-share-crypto.ts'
 import { BotShareWs } from './bot-share-ws.ts'
 import { deviceTokenPattern, type BotShareDevice } from './bot-share-store.ts'
 
 type RuntimeInfo = { runtimeId: string; authToken: string; transports: Array<{ kind: string; endpoint: string }> }
 type PairOffer = { pairingUrl: string; endpoint: string; deviceId: string }
+export type BotShareBot = { id: string; name: string; agent: string; paused: boolean }
 
 export async function readRuntimeInfo(env: NodeJS.ProcessEnv = process.env): Promise<RuntimeInfo> {
   const userDataDir = env.ORCA_USER_DATA_PATH?.trim() || join(env.APPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Roaming'), 'orca')
@@ -86,6 +88,27 @@ export async function pairRuntime(signal?: AbortSignal): Promise<BotShareDevice>
     try { await verification.connect(); await verification.request('status.get') } finally { verification.close() }
     return device
   } finally { exchange.close() }
+}
+
+export function projectBotList(result: unknown): BotShareBot[] {
+  if (!isRecord(result) || !Array.isArray(result.bots)) return []
+  const bots: BotShareBot[] = []
+  for (const bot of result.bots) {
+    if (!isRecord(bot) || typeof bot.id !== 'string') continue
+    const agent = bot.agent || bot.chatAgent
+    bots.push({
+      id: bot.id, name: typeof bot.name === 'string' ? bot.name : bot.id,
+      agent: typeof agent === 'string' ? agent : '', paused: bot.paused === true
+    })
+  }
+  return bots
+}
+
+export async function listRuntimeBots(): Promise<BotShareBot[]> {
+  const runtime = await readRuntimeInfo()
+  const pipe = runtime.transports.find(transport => transport.kind === 'named-pipe')
+  if (!pipe) throw new Error('Orca named pipe is unavailable')
+  return projectBotList(await pipeRequest(pipe.endpoint, runtime.authToken, 'bots.list', {}))
 }
 
 export async function inspectRuntimeDevices() {

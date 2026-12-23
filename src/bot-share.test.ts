@@ -12,6 +12,7 @@ import { BotShareServer, type BotShareServerOptions } from './bot-share-server.t
 import { BotShareStream } from './bot-share-stream.ts'
 import { messageBody, ownerCommentFields, questionFirstLinePlain } from './bot-share-input.ts'
 import { botShareSettingKeys, botShareSettingOverrides, createBotShareController, pickBotShareSettings } from './bot-share-controller.ts'
+import { projectBotList } from './bot-share-host.ts'
 import { BotShareWs } from './bot-share-ws.ts'
 
 test('HSalsa20 matches the fixed NaCl shared key and public X25519 vector', () => {
@@ -645,11 +646,48 @@ test('settings picking and manifest overrides retain only the five valid sharing
   assert.equal(botShareSettingKeys.length, 5)
 })
 
+test('runtime Bot list projects public fields and supplies defaults', () => {
+  assert.deepEqual(projectBotList({ bots: [
+    { id: 'one', name: 'First Bot', agent: 'codex', chatAgent: 'claude', paused: true, secret: 'hidden' },
+    { id: 'two', agent: '', chatAgent: 'claude', paused: 'true' },
+    { id: 'three', name: 123 },
+    { name: 'Missing ID' },
+    null
+  ] }), [
+    { id: 'one', name: 'First Bot', agent: 'codex', paused: true },
+    { id: 'two', name: 'two', agent: 'claude', paused: false },
+    { id: 'three', name: 'three', agent: '', paused: false }
+  ])
+  assert.deepEqual(projectBotList({ bots: null }), [])
+})
+
+test('enabled sharing lists Bots before a Bot is selected and sharing starts', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'omtc-share-controller-'))
+  const settings = { ...defaultShareSettings, botShareEnabled: true }
+  const bots = [
+    { id: 'one', name: 'First Bot', agent: 'codex', paused: false },
+    { id: 'two', name: 'Second Bot', agent: 'claude', paused: true }
+  ]
+  const createConnection = t.mock.fn(() => { throw new Error('Unexpected connection') })
+  const controller = createBotShareController({ dataDir: dir, settings: () => settings, listBots: async () => bots, createConnection })
+  t.after(async () => { await controller.dispose(); await rm(dir, { recursive: true, force: true }) })
+  await new BotShareStore(dir).saveDevice(mockDevice)
+  await controller.hydrate()
+  const status = await controller.getStatus()
+  assert.equal(status.enabled, true)
+  assert.equal(status.paired, true)
+  assert.equal(status.botId, '')
+  assert.equal(status.running, false)
+  assert.equal(status.connected, false)
+  assert.deepEqual(status.bots, bots)
+  assert.equal(createConnection.mock.callCount(), 0)
+})
+
 test('pairing while disabled saves the mock device without starting a listener', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'omtc-share-controller-'))
   let starts = 0
   const controller = createBotShareController({ dataDir: dir, settings: () => defaultShareSettings, pairRuntime: async () => mockDevice,
-    createConnection: () => { starts++; throw new Error('Unexpected connection') } })
+    listBots: async () => [], createConnection: () => { starts++; throw new Error('Unexpected connection') } })
   t.after(async () => { await controller.dispose(); await rm(dir, { recursive: true, force: true }) })
   const status = await controller.pair()
   assert.equal(status.enabled, false)
@@ -665,12 +703,14 @@ test('unrelated settings do not restart sharing and controller status, reconnect
   await new BotShareStore(dir).saveDevice(mockDevice)
   const settings = { ...defaultShareSettings, botShareEnabled: true, botShareBotId: 'bot-one' }
   const connection = new MockConnection()
+  const localBots = [{ id: 'bot-local', name: 'Local Bot', agent: 'codex', paused: false }]
+  const listBots = t.mock.fn(async () => localBots)
   const revoked: string[] = []
   let starts = 0
   let stops = 0
   let ready = 0
   let disconnected = 0
-  const controller = createBotShareController({ dataDir: dir, settings: () => settings, createConnection: () => connection as never,
+  const controller = createBotShareController({ dataDir: dir, settings: () => settings, listBots, createConnection: () => connection as never,
     createServer: () => ({ listen: async () => { starts++ }, close: async () => { stops++ }, address: () => ({ port: 43210 }),
       revokeVisitor: (id: string) => revoked.push(id), onReady: () => { ready++ }, onDisconnected: () => { disconnected++ } }) as never })
   t.after(async () => { await controller.dispose(); await rm(dir, { recursive: true, force: true }) })
@@ -682,6 +722,7 @@ test('unrelated settings do not restart sharing and controller status, reconnect
   assert.equal(status.port, 43210)
   assert.equal(status.address, 'http://127.0.0.1:43210')
   assert.deepEqual(status.bots, [{ id: 'bot-one', name: 'Mock Bot', agent: 'codex', paused: false }])
+  assert.equal(listBots.mock.callCount(), 0)
   connection.emit('disconnected')
   connection.emit('ready')
   assert.equal(ready, 1)
@@ -690,9 +731,12 @@ test('unrelated settings do not restart sharing and controller status, reconnect
   assert.equal(created.url, 'http://127.0.0.1:43210/share/?token=' + created.token)
   assert.equal(await controller.revokeVisitor(created.visitor.id), true)
   assert.deepEqual(revoked, [created.visitor.id])
+  connection.bots = []
+  assert.deepEqual((await controller.getStatus()).bots, localBots)
   connection.modelsFail = true
-  assert.deepEqual((await controller.getStatus()).bots, [])
+  assert.deepEqual((await controller.getStatus()).bots, localBots)
   connection.ready = false
+  listBots.mock.mockImplementation(async () => { throw new Error('Offline mock') })
   assert.deepEqual((await controller.getStatus()).bots, [])
   await controller.dispose()
   assert.equal(stops, 1)

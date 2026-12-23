@@ -488,8 +488,8 @@
     horizon(far,2.4)
     if (snapshot?.orcaHub?.runningCount && typeof hubCard !== 'undefined' && hubCard?.el.isConnected) {
       const surfaceRect = cv.getBoundingClientRect(), hubRect = hubCard.el.getBoundingClientRect()
-      const sonarX = dockMode === 'vertical' ? hubRect.right - surfaceRect.left + 12 : hubRect.left - surfaceRect.left + hubRect.width * .5
-      const sonarY = dockMode === 'vertical' ? hubRect.top - surfaceRect.top + hubRect.height * .5 : hubRect.bottom - surfaceRect.top + 12
+      const sonarX = hubRect.left - surfaceRect.left + hubRect.width * .5
+      const sonarY = hubRect.bottom - surfaceRect.top + 12
       ring(sonarX, sonarY, mod(t, 2.9), Math.min(188, W * .24))
       ring(sonarX, sonarY, mod(t + 1.28, 2.9), Math.min(148, W * .19))
     }
@@ -966,7 +966,6 @@
       updateCard(hubCard, item)
       hubCard.item = item
     }
-    hubCard.el.classList.toggle('hub-tower', dockMode === 'vertical')
     hubCard.el.classList.toggle('paused', boardHiddenByHost || document.hidden)
   }
 
@@ -1001,15 +1000,14 @@
   }
 
   function safeInsets() {
-    if (dockMode === 'vertical') return { left: 176, top: 20 }
     const height = hubCard?.el.offsetHeight || 94
     return { left: 12, top: Math.max(116, height + 22) }
   }
 
   function focusComfortView(inset, availableWidth, availableHeight, overview = false) {
     if (direction === 'lr' && !overview) {
-      panX = dockMode === 'vertical' ? inset.left : inset.left + 12
-      panY = dockMode === 'vertical' ? inset.top : inset.top + 8
+      panX = inset.left + 12
+      panY = inset.top + 8
       return
     }
     panX = inset.left + Math.max(0, (availableWidth - layout.width * scale) / 2)
@@ -1062,7 +1060,6 @@
     direction = directionByMode[dockMode] === 'tb' ? 'tb' : 'lr'
     canvas.classList.toggle('is-vertical', dockMode === 'vertical')
     canvas.classList.toggle('is-horizontal', dockMode === 'horizontal')
-    if (hubCard) hubCard.el.classList.toggle('hub-tower', dockMode === 'vertical')
     for (const button of document.querySelectorAll('[data-board-dock]')) attr(button, 'aria-pressed', button.dataset.boardDock === dockMode)
     for (const button of document.querySelectorAll('[data-board-direction]')) attr(button, 'aria-pressed', button.dataset.boardDirection === direction)
     if (boardHiddenByHost || document.hidden) syncTimer()

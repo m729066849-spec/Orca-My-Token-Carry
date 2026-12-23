@@ -105,7 +105,7 @@ export class BotShareWs extends EventEmitter {
         clearTimeout(deadline)
         this.authenticated = false
         this.channel = undefined
-        if (stage !== 'ready' && !this.stopping) fail(Object.assign(new Error('E2EE authentication failed'), { code: String(event.code) }))
+        if (stage !== 'ready') fail(Object.assign(new Error('E2EE authentication failed'), { code: String(event.code) }))
         for (const pending of this.pending.values()) { pending.cleanup?.(); pending.reject(new Error('Orca connection closed')) }
         this.pending.clear()
         this.connectPromise = undefined
@@ -132,17 +132,31 @@ export class BotShareWs extends EventEmitter {
   }
 
   async request<T = unknown>(method: string, params: Record<string, unknown> = {}, options: { stream?: (event: unknown) => void; signal?: AbortSignal } = {}): Promise<T> {
+    if (options.signal?.aborted) throw new Error('Request aborted')
     await this.connect()
+    if (options.signal?.aborted) throw new Error('Request aborted')
     if (!this.socket || !this.channel || !this.authenticated) throw new Error('Orca connection unavailable')
     const id = randomUUID()
-    const promise = new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: value => resolve(value as T), reject, stream: options.stream, settled: false, cleanup: () => options.signal?.removeEventListener('abort', abort) })
-      this.socket!.send(this.channel!.sealText(JSON.stringify({ id, method, params })))
-    })
+    const socket = this.socket
+    let subscriptionId: string | undefined
     const abort = () => {
+      const pending = this.pending.get(id)
       this.pending.delete(id)
-      void this.request('agentSession.unsubscribe', { sessionId: params.sessionId, subscriptionId: id }).catch(() => {})
+      pending?.cleanup?.()
+      pending?.reject(new Error('Request aborted'))
+      if (!pending || !this.authenticated || socket !== this.socket || !this.channel) return
+      const unsubscribe = method === 'agentSession.subscribe' ? { method: 'agentSession.unsubscribe', params: { sessionId: params.sessionId } } :
+        method === 'runtime.clientEvents.subscribe' && subscriptionId ? { method: 'runtime.clientEvents.unsubscribe', params: { subscriptionId } } : undefined
+      if (unsubscribe) try { socket.send(this.channel.sealText(JSON.stringify({ id: randomUUID(), ...unsubscribe }))) } catch {}
     }
+    const promise = new Promise<T>((resolve, reject) => {
+      const stream = options.stream ? (event: unknown) => {
+        if (event && typeof event === 'object' && 'subscriptionId' in event && typeof event.subscriptionId === 'string') subscriptionId = event.subscriptionId
+        options.stream?.(event)
+      } : undefined
+      this.pending.set(id, { resolve: value => resolve(value as T), reject, stream, settled: false, cleanup: () => options.signal?.removeEventListener('abort', abort) })
+      try { socket.send(this.channel!.sealText(JSON.stringify({ id, method, params }))) } catch (error) { this.pending.delete(id); reject(error) }
+    })
     options.signal?.addEventListener('abort', abort, { once: true })
     return promise.finally(() => { if (!options.stream) options.signal?.removeEventListener('abort', abort) })
   }
@@ -151,9 +165,12 @@ export class BotShareWs extends EventEmitter {
 
   close() {
     this.stopping = true
+    this.authenticated = false
     if (this.timer) clearTimeout(this.timer)
     this.timer = undefined
     this.socket?.close(1000, 'Bot sharing stopped')
     this.socket = undefined
+    for (const pending of this.pending.values()) { pending.cleanup?.(); pending.reject(new Error('Orca connection closed')) }
+    this.pending.clear()
   }
 }

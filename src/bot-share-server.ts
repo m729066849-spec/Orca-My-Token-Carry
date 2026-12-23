@@ -1,19 +1,24 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { homedir } from 'node:os'
-import { agentSessionPayloadFingerprint } from './bot-share-crypto.ts'
+import { homedir, networkInterfaces } from 'node:os'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { agentSessionPayloadFingerprint, isRecord } from './bot-share-crypto.ts'
+import { BotShareStream, isShareCursor } from './bot-share-stream.ts'
+import { messageBody, ownerCommentFields } from './bot-share-input.ts'
 import { BotShareStore } from './bot-share-store.ts'
 import { BotShareWs } from './bot-share-ws.ts'
 
 export type BotShareServerOptions = {
   port: number; lan: boolean; origin: string; store: BotShareStore; connection: BotShareWs
-  botId: string; onEvent?: (event: unknown) => void; subscribeEvents?: (visitorId: string, listener: (event: unknown) => void) => () => void
+  botId: string; onEvent?: (event: unknown) => void
+  webDir?: string | URL
 }
 const cookieName = 'omtc_share_session'
 const blockedMethods = /^(memory\.|tools\.|agentSession\.delete$|bots\.share\.|bots\.(update|delete)$|settings\.|pairing\.|computer\.|terminal\.|browser\.|file\.|access\.|automation\.|groups\.)/
 const maxBody = 2 * 1024 * 1024
 function headers(res: ServerResponse) {
-  res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+  res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader('Referrer-Policy', 'no-referrer')
   res.setHeader('Cache-Control', 'no-store')
@@ -26,15 +31,24 @@ function send(res: ServerResponse, status: number, value: unknown) {
 function parseCookie(value: string | undefined) {
   return value?.split(';').map(part => part.trim()).find(part => part.startsWith(cookieName + '='))?.slice(cookieName.length + 1)
 }
+const invalid = (message: string) => Object.assign(new Error(message), { status: 400 })
+type Subscription = { visitorId: string; sessionId: string; state: BotShareStream; abort?: AbortController }
 
 export class BotShareServer {
   private server?: Server
   private sessions = new Map<string, string>()
-  private sseClients = new Set<ServerResponse>()
+  private revokedVisitors = new Set<string>()
+  private sseClients = new Map<ServerResponse, { visitorId: string; cleanup: () => void }>()
   private failures = new Map<string, { count: number; until: number }>()
   private uploadBuffers = new Map<string, { visitorId: string; sessionId: string; byteLength: number; receivedBytes: number }>()
   private uploadedPaths = new Map<string, Map<string, string>>()
   private streamAborts = new Map<string, AbortController>()
+  private subscriptions = new Map<string, Subscription>()
+  private runtimeAbort?: AbortController
+  private allowedOrigins = new Set<string>()
+  private allowedHosts = new Set<string>()
+  private agentCache?: { agent?: string; until: number }
+  private closed = false
 
   private options: BotShareServerOptions
 
@@ -42,17 +56,29 @@ export class BotShareServer {
 
   listen() {
     if (this.server) return Promise.resolve()
-    if (this.options.lan && (this.options.port === 0 || !this.options.origin)) throw new Error('LAN sharing requires a fixed port and Origin')
-    if (this.options.origin) {
-      const origin = new URL(this.options.origin)
-      if (!['http:', 'https:'].includes(origin.protocol) || origin.pathname !== '/' || origin.search || origin.hash || origin.username || origin.password || this.options.origin.includes('*')) throw new Error('Invalid sharing Origin')
+    if (!Number.isInteger(this.options.port) || this.options.port < 0 || this.options.port > 65535) throw new Error('Invalid sharing port')
+    this.closed = false
+    this.allowedOrigins.clear()
+    if (this.options.lan && (this.options.port === 0 || !this.options.origin.trim())) throw new Error('LAN sharing requires a fixed port and Origin')
+    if (this.options.origin.trim()) for (const value of this.options.origin.split(',').map(origin => origin.trim())) {
+      const origin = new URL(value)
+      if (!['http:', 'https:'].includes(origin.protocol) || origin.origin !== value || origin.username || origin.password || value.includes('*')) throw new Error('Invalid sharing Origin')
+      this.allowedOrigins.add(value)
     }
-    this.server = createServer((req, res) => { void this.handle(req, res).catch(() => send(res, 500, { error: 'internal_error' })) })
+    this.server = createServer({ requireHostHeader: false }, (req, res) => { void this.handle(req, res).catch(error => {
+      if (!res.writableEnded && !res.destroyed) send(res, [400, 403, 413].includes(error.status) ? error.status : 500, { error: error.status === 400 ? 'invalid_request' : 'internal_error' })
+    }) })
     return new Promise<void>((resolve, reject) => {
       const server = this.server!
       server.once('error', reject)
       server.listen(this.options.port, this.options.lan ? '0.0.0.0' : '127.0.0.1', () => {
         server.removeListener('error', reject)
+        const address = server.address() as { port: number }
+        this.allowedHosts = new Set(['127.0.0.1:' + address.port, 'localhost:' + address.port, ...[...this.allowedOrigins].map(origin => new URL(origin).host.toLowerCase())])
+        if (this.options.lan) for (const entries of Object.values(networkInterfaces())) for (const entry of entries || []) {
+          if (!entry.internal) this.allowedHosts.add((entry.family === 'IPv6' ? '[' + entry.address + ']' : entry.address).toLowerCase() + ':' + address.port)
+        }
+        this.onReady()
         resolve()
       })
     })
@@ -69,22 +95,18 @@ export class BotShareServer {
       chunks.push(chunk)
     }
     if (size === 0) return {}
-    try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> }
+    try {
+      const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      if (!isRecord(parsed)) throw invalid('Invalid JSON object')
+      return parsed
+    }
     catch { throw Object.assign(new Error('Invalid JSON'), { status: 400 }) }
   }
 
   private validateRequest(req: IncomingMessage) {
     const host = req.headers.host || ''
-    if (!/^(localhost|127\.0\.0\.1)(:\d{1,5})?$/.test(host) && !this.options.origin) return false
-    if (this.options.origin) {
-      let configured: URL
-      try { configured = new URL(this.options.origin) } catch { return false }
-      const allowedHosts = new Set(['localhost', '127.0.0.1', configured.host])
-      if (!allowedHosts.has(host)) return false
-      if (req.headers.origin && req.headers.origin !== configured.origin) return false
-    } else if (req.headers.origin) {
-      try { if (new URL(req.headers.origin).host !== host) return false } catch { return false }
-    }
+    if (!this.allowedHosts.has(host.toLowerCase())) return false
+    if (req.headers.origin && req.headers.origin !== 'http://' + host && !this.allowedOrigins.has(req.headers.origin)) return false
     const site = req.headers['sec-fetch-site']
     if (site && site !== 'same-origin' && site !== 'none') return false
     const mode = req.headers['sec-fetch-mode']
@@ -103,12 +125,13 @@ export class BotShareServer {
     }
     if (!visitorId) return undefined
     const all = await this.options.store.findVisitor(visitorId)
-    return all?.revokedAt === null ? all : undefined
+    return all?.revokedAt === null && !this.revokedVisitors.has(all.id) && !this.closed ? all : undefined
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url || '/', 'http://localhost')
     if (!this.validateRequest(req)) return send(res, 403, { error: 'forbidden' })
+    if (req.method === 'OPTIONS') return send(res, 405, { error: 'method_not_allowed' })
     if (url.pathname === '/share/api/login' && req.method === 'POST') {
       const key = req.socket.remoteAddress || 'unknown'
       const failure = this.failures.get(key)
@@ -116,7 +139,7 @@ export class BotShareServer {
       const input = await this.body(req)
       if (typeof input.token !== 'string') return send(res, 401, { error: 'unauthorized' })
       const visitor = await this.options.store.authenticate(input.token, this.options.botId)
-      if (!visitor) {
+      if (!visitor || this.revokedVisitors.has(visitor.id) || this.closed) {
         const next = failure?.until && failure.until < Date.now() ? { count: 1, until: Date.now() + 60000 } : { count: (failure?.count || 0) + 1, until: Date.now() + 60000 }
         this.failures.set(key, next)
         return send(res, 401, { error: 'unauthorized' })
@@ -127,13 +150,21 @@ export class BotShareServer {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': cookieName + '=' + session + '; HttpOnly; SameSite=Strict; Path=/share' })
       return res.end(JSON.stringify({ ok: true }))
     }
-    if (url.pathname === '/share' || url.pathname === '/share/') {
-      headers(res)
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-      return res.end('<!doctype html><meta charset=utf-8><title>Bot share</title><main id=app></main>')
+    const staticFiles: Record<string, [string, string]> = { '/share': ['index.html', 'text/html'], '/share/': ['index.html', 'text/html'], '/share/app.js': ['app.js', 'text/javascript'], '/share/app.css': ['app.css', 'text/css'] }
+    const asset = staticFiles[url.pathname]
+    if (asset && req.method === 'GET') {
+      const dir = this.options.webDir ?? new URL('./bot-share-web/', import.meta.url)
+      try {
+        const file = await readFile(typeof dir === 'string' ? join(dir, asset[0]) : new URL(asset[0], dir))
+        headers(res)
+        res.writeHead(200, { 'Content-Type': asset[1] + '; charset=utf-8' })
+        return res.end(file)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return send(res, 404, { error: 'not_found' })
+        throw error
+      }
     }
     if (!url.pathname.startsWith('/share/api/')) return send(res, 404, { error: 'not_found' })
-    if (req.method === 'OPTIONS') return send(res, 405, { error: 'method_not_allowed' })
     const visitor = await this.visitor(req, url)
     if (!visitor) return send(res, 401, { error: 'unauthorized' })
     if (url.pathname === '/share/api/logout' && req.method === 'POST') {
@@ -146,19 +177,16 @@ export class BotShareServer {
     if (url.pathname === '/share/api/events' && req.method === 'GET') {
       headers(res)
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive' })
-      this.sseClients.add(res)
-      const listener = (event: unknown) => {
-        if (event && typeof event === 'object' && 'visitorId' in event && event.visitorId !== visitor.id) return
-        const safe = event && typeof event === 'object' && event.type === 'status' ? { type: 'status', connected: this.options.connection.ready } : event
-        if (!res.destroyed && !res.writableEnded) res.write('data: ' + JSON.stringify(safe, (_key, item) => typeof item === 'string' ? item.split(homedir()).join('~') : item) + '\n\n')
-      }
-      const unsubscribe = this.options.subscribeEvents?.(visitor.id, listener)
-      req.once('close', () => {
-        unsubscribe?.()
+      res.write(': connected\n\n')
+      const heartbeat = setInterval(() => { if (!res.destroyed && !res.writableEnded) res.write(': ping\n\n') }, 25000)
+      heartbeat.unref?.()
+      const cleanup = () => {
+        clearInterval(heartbeat)
         this.sseClients.delete(res)
-        const prefix = visitor.id + ':'
-        for (const [key, controller] of this.streamAborts) if (key.startsWith(prefix)) { controller.abort(); this.streamAborts.delete(key) }
-      })
+        if (![...this.sseClients.values()].some(client => client.visitorId === visitor.id)) this.clearVisitorStreams(visitor.id)
+      }
+      this.sseClients.set(res, { visitorId: visitor.id, cleanup })
+      res.once('close', cleanup)
       return
     }
     if (req.method === 'GET' && url.pathname === '/share/api/bots') {
@@ -184,30 +212,45 @@ export class BotShareServer {
     if (!sessionId || !session) return send(res, 404, { error: 'not_found' })
     if (req.method === 'POST' && parts[4] === 'subscribe') {
       const input = await this.body(req)
-      if (input.cursor !== undefined && (typeof input.cursor !== 'object' || input.cursor === null)) return send(res, 400, { error: 'invalid_cursor' })
+      if (this.closed || this.revokedVisitors.has(visitor.id)) return send(res, 401, { error: 'unauthorized' })
+      if (input.cursor !== undefined && !isShareCursor(input.cursor)) return send(res, 400, { error: 'invalid_cursor' })
       const key = visitor.id + ':' + sessionId
       this.streamAborts.get(key)?.abort()
-      const abort = new AbortController()
-      this.streamAborts.set(key, abort)
-      const result = await this.options.connection.request('agentSession.subscribe', {
-        sessionId, ...(input.cursor ? { cursor: input.cursor } : {}),
-        capabilities: { textAppend: 1, toolOutputAppend: 1 }
-      }, { signal: abort.signal, stream: event => this.options.onEvent?.({ visitorId: visitor.id, sessionId, event }) }).catch(error => {
-        if (this.streamAborts.get(key) === abort) this.streamAborts.delete(key)
-        throw error
-      })
+      const subscription = { visitorId: visitor.id, sessionId, state: new BotShareStream() }
+      if (isShareCursor(input.cursor)) { subscription.state.cursor = input.cursor; subscription.state.epoch = input.cursor.epoch }
+      this.subscriptions.set(key, subscription)
+      const result = await this.subscribe(key, subscription)
       return send(res, 200, { subscription: result })
     }
     if (req.method === 'GET' && parts[4] === 'options') {
       return send(res, 200, { options: await this.options.connection.request('agentSession.options', { sessionId }) })
     }
     if (req.method === 'GET' && parts[4] === 'models') {
-      return send(res, 200, { models: await this.options.connection.request('agentSession.modelCatalog', { sessionId }) })
+      if (!this.agentCache || this.agentCache.until <= Date.now()) {
+        let agent: unknown
+        try {
+          const result = await this.options.connection.request<{ bots?: Array<Record<string, unknown>> }>('bots.list')
+          const bot = result?.bots?.find(bot => bot.id === this.options.botId)
+          agent = bot?.agent || bot?.chatAgent
+        } catch {}
+        this.agentCache = { agent: typeof agent === 'string' && agent ? agent : undefined, until: Date.now() + 10000 }
+      }
+      try {
+        if (this.agentCache.agent) return send(res, 200, { models: await this.options.connection.request('agentSession.modelCatalog', { agent: this.agentCache.agent, sessionId }) })
+        const fallback = await this.options.connection.request<{ models?: unknown }>('agentSession.options', { sessionId })
+        return fallback.models ? send(res, 200, { models: fallback.models }) : send(res, 502, { error: 'agent_unavailable' })
+      } catch { return send(res, 502, { error: 'agent_unavailable' }) }
     }
     if (req.method === 'GET' && parts[4] === 'history') {
       const cursor = url.searchParams.get('cursor')
-      if (cursor && cursor.length > 1024) return send(res, 400, { error: 'invalid_cursor' })
-      const result = await this.options.connection.request('agentSession.history', { sessionId, ...(cursor ? { cursor: JSON.parse(cursor) } : {}) })
+      const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 50
+      if (!Number.isInteger(limit) || limit < 1 || limit > 200) return send(res, 400, { error: 'invalid_limit' })
+      let parsed: unknown
+      if (cursor !== null) {
+        try { parsed = cursor.length <= 1024 ? JSON.parse(cursor) : undefined } catch { return send(res, 400, { error: 'invalid_cursor' }) }
+        if (!isShareCursor(parsed)) return send(res, 400, { error: 'invalid_cursor' })
+      }
+      const result = await this.options.connection.request('agentSession.history', { sessionId, direction: cursor === null ? 'tail' : 'before', limit, ...(parsed ? { cursor: parsed } : {}) })
       return send(res, 200, { history: result })
     }
     if (req.method === 'GET' && parts[4] === 'items' && !parts[5]) {
@@ -228,14 +271,13 @@ export class BotShareServer {
     }
     if (req.method === 'POST' && parts[4] === 'items' && parts[5] && parts[6] === 'comment') {
       const input = await this.body(req)
-      if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 8000 || (input.questionId !== undefined && (typeof input.questionId !== 'string' || input.questionId.length > 128))) return send(res, 400, { error: 'invalid_comment' })
       const itemId = parts[5]
+      if (itemId.length > 128) return send(res, 400, { error: 'invalid_item' })
       const current = await this.options.connection.request<{ item?: Record<string, unknown> }>('bots.items.owner.show', { botId: this.options.botId, item: itemId, newest: true })
       if ((current?.item?.chat as { id?: string } | undefined)?.id !== session.chatId) return send(res, 404, { error: 'not_found' })
       const result = await this.options.connection.request('bots.items.owner.comment', {
-        botId: this.options.botId, item: itemId, text: input.text,
-        requestId: randomBytes(16).toString('hex'),
-        ...(typeof input.questionId === 'string' ? { questionId: input.questionId } : { plain: true })
+        botId: this.options.botId, item: itemId, ...ownerCommentFields(input, current.item!),
+        requestId: randomBytes(16).toString('hex')
       })
       return send(res, 200, { result })
     }
@@ -289,34 +331,32 @@ export class BotShareServer {
       const input = await this.body(req)
       const action = parts[4]
       if (action === 'send') {
-        if (typeof input.text !== 'string' || !input.text.trim() || Buffer.byteLength(input.text) > 262144) return send(res, 400, { error: 'invalid_message' })
-        const images = Array.isArray(input.images) ? input.images : []
-        if (images.length > 20 || images.some(uploadId => typeof uploadId !== 'string' || !this.uploadedPaths.get(visitor.id + ':' + sessionId)?.has(uploadId))) return send(res, 403, { error: 'forbidden_attachment' })
-        const body = { kind: 'message', role: 'user', blocks: [{ type: 'text', text: input.text }, ...images.map(uploadId => ({ type: 'image-ref', path: this.uploadedPaths.get(visitor.id + ':' + sessionId)!.get(uploadId as string)! }))] }
-        const history = await this.options.connection.request<{ page?: { fence?: number } }>('agentSession.history', { sessionId })
+        const body = messageBody(input, this.uploadedPaths.get(visitor.id + ':' + sessionId) || new Map())
+        const fields = { body, ...(input.queue === true ? { delivery: 'queue-if-active' as const } : {}) }
+        const fence = await this.readFence(sessionId)
         const envelope = {
           sessionId,
           clientOperationId: String(Date.now()) + '-' + randomUUID().replace(/-/g, ''),
-          expectedRuntimeFence: Number.isSafeInteger(history.page?.fence) ? history.page!.fence! : null,
-          payloadFingerprint: agentSessionPayloadFingerprint('agentSession.send', sessionId, { body })
+          expectedRuntimeFence: fence,
+          payloadFingerprint: agentSessionPayloadFingerprint('agentSession.send', sessionId, fields)
         }
-        const result = await this.options.connection.request('agentSession.send', { envelope, body })
+        const result = await this.options.connection.request('agentSession.send', { envelope, ...fields })
         return send(res, 200, { result })
       }
       if (action === 'cancel') {
-        const history = await this.options.connection.request<{ page?: { fence?: number } }>('agentSession.history', { sessionId })
-        const envelope = { sessionId, clientOperationId: String(Date.now()) + '-' + randomUUID().replace(/-/g, ''), expectedRuntimeFence: Number.isSafeInteger(history.page?.fence) ? history.page!.fence! : null, payloadFingerprint: agentSessionPayloadFingerprint('agentSession.cancel', sessionId, {}) }
+        const fence = await this.readFence(sessionId)
+        const envelope = { sessionId, clientOperationId: String(Date.now()) + '-' + randomUUID().replace(/-/g, ''), expectedRuntimeFence: fence, payloadFingerprint: agentSessionPayloadFingerprint('agentSession.cancel', sessionId, {}) }
         return send(res, 200, { result: await this.options.connection.request('agentSession.cancel', { envelope }) })
       }
       if (action === 'options') {
         const patch = input.options
         if (!patch || typeof patch !== 'object' || Array.isArray(patch) || Object.keys(patch).some(key => !['model', 'effort', 'fastMode'].includes(key)) || !Object.keys(patch).length) return send(res, 400, { error: 'invalid_options' })
-        const history = await this.options.connection.request<{ page?: { fence?: number } }>('agentSession.history', { sessionId })
+        for (const rawValue of Object.values(patch)) if ((typeof rawValue !== 'string' && typeof rawValue !== 'boolean') || String(rawValue).length > 512) return send(res, 400, { error: 'invalid_options' })
         const results = []
         for (const [key, rawValue] of Object.entries(patch)) {
           const value = typeof rawValue === 'boolean' ? String(rawValue) : rawValue
           if (typeof value !== 'string' || value.length > 512) return send(res, 400, { error: 'invalid_options' })
-          const envelope = { sessionId, clientOperationId: String(Date.now()) + '-' + randomUUID().replace(/-/g, ''), expectedRuntimeFence: Number.isSafeInteger(history.page?.fence) ? history.page!.fence! : null, payloadFingerprint: agentSessionPayloadFingerprint('agentSession.setOption', sessionId, { key, value }) }
+          const envelope = { sessionId, clientOperationId: String(Date.now()) + '-' + randomUUID().replace(/-/g, ''), expectedRuntimeFence: await this.readFence(sessionId), payloadFingerprint: agentSessionPayloadFingerprint('agentSession.setOption', sessionId, { key, value }) }
           results.push(await this.options.connection.request('agentSession.setOption', { envelope, key, value }))
         }
         return send(res, 200, { results })
@@ -326,14 +366,109 @@ export class BotShareServer {
     return send(res, 404, { error: 'not_found' })
   }
 
+  private async readFence(sessionId: string) {
+    const result = await this.options.connection.request<{ page?: { fence?: number } }>('agentSession.history', { sessionId, direction: 'tail', limit: 1 })
+    const fence = result.page?.fence
+    return Number.isSafeInteger(fence) && Number(fence) > 0 ? fence! : null
+  }
+
+  private emitVisitor(visitorId: string, event: unknown) {
+    for (const [res, client] of this.sseClients) {
+      if (client.visitorId === visitorId && !res.destroyed && !res.writableEnded) {
+        res.write('data: ' + JSON.stringify(event, (_key, item) => typeof item === 'string' ? item.split(homedir()).join('~') : item) + '\n\n')
+      }
+    }
+    this.options.onEvent?.({ visitorId, ...(isRecord(event) ? event : { event }) })
+  }
+
+  private subscribe(key: string, subscription: Subscription) {
+    subscription.abort?.abort()
+    const abort = new AbortController()
+    subscription.abort = abort
+    this.streamAborts.set(key, abort)
+    return this.options.connection.request('agentSession.subscribe', {
+      sessionId: subscription.sessionId,
+      ...(subscription.state.cursor ? { cursor: subscription.state.cursor } : {}),
+      capabilities: { textAppend: 1, toolOutputAppend: 1 }
+    }, { signal: abort.signal, stream: value => {
+      if (abort.signal.aborted || this.subscriptions.get(key) !== subscription || !isRecord(value) ||
+          (value.sessionId !== undefined && value.sessionId !== subscription.sessionId)) return
+      const result = subscription.state.merge(value)
+      if (result.event) this.emitVisitor(subscription.visitorId, { sessionId: subscription.sessionId, event: result.event })
+      if (result.needsSnapshot) {
+        subscription.state = new BotShareStream()
+        abort.abort()
+        queueMicrotask(() => {
+          if (!this.closed && this.subscriptions.get(key) === subscription) void this.subscribe(key, subscription).catch(() => {})
+        })
+      }
+    } })
+  }
+
+  onDisconnected() {
+    this.runtimeAbort?.abort()
+    this.runtimeAbort = undefined
+    for (const controller of this.streamAborts.values()) controller.abort()
+    this.streamAborts.clear()
+    for (const visitorId of new Set([...this.sseClients.values()].map(client => client.visitorId))) this.emitVisitor(visitorId, { type: 'status', connected: false })
+  }
+
+  onReady() {
+    if (this.closed || !this.server || !this.options.connection.ready) return
+    this.agentCache = undefined
+    for (const [key, subscription] of this.subscriptions) void this.subscribe(key, subscription).catch(() => {})
+    this.runtimeAbort?.abort()
+    const abort = new AbortController()
+    this.runtimeAbort = abort
+    void this.options.connection.request('runtime.clientEvents.subscribe', {}, { signal: abort.signal, stream: value => {
+      if (abort.signal.aborted || !isRecord(value)) return
+      if (value.type === 'botsChanged') {
+        for (const visitorId of new Set([...this.sseClients.values()].map(client => client.visitorId))) this.emitVisitor(visitorId, { type: 'items-changed' })
+      }
+      if (value.type === 'orchestrationSessionWorkersChanged') {
+        for (const subscription of this.subscriptions.values()) if (subscription.sessionId === value.sessionId) {
+          this.emitVisitor(subscription.visitorId, { type: 'workers-changed', sessionId: subscription.sessionId })
+        }
+      }
+    } }).catch(() => {})
+    for (const visitorId of new Set([...this.sseClients.values()].map(client => client.visitorId))) this.emitVisitor(visitorId, { type: 'status', connected: true })
+  }
+
+  private clearVisitorStreams(visitorId: string) {
+    for (const [key, subscription] of this.subscriptions) if (subscription.visitorId === visitorId) {
+      subscription.abort?.abort()
+      this.streamAborts.delete(key)
+      this.subscriptions.delete(key)
+    }
+  }
+
+  revokeVisitor(visitorId: string) {
+    this.revokedVisitors.add(visitorId)
+    for (const [hash, id] of this.sessions) if (id === visitorId) this.sessions.delete(hash)
+    this.clearVisitorStreams(visitorId)
+    for (const [res, client] of this.sseClients) if (client.visitorId === visitorId) { client.cleanup(); res.end() }
+    for (const [id, upload] of this.uploadBuffers) if (upload.visitorId === visitorId) this.uploadBuffers.delete(id)
+    for (const key of this.uploadedPaths.keys()) if (key.startsWith(visitorId + ':')) this.uploadedPaths.delete(key)
+  }
+
   close() {
+    this.closed = true
+    this.runtimeAbort?.abort()
+    this.runtimeAbort = undefined
     this.sessions.clear()
     this.uploadBuffers.clear()
     this.uploadedPaths.clear()
     for (const controller of this.streamAborts.values()) controller.abort()
     this.streamAborts.clear()
+    this.subscriptions.clear()
+    for (const [res, client] of this.sseClients) { client.cleanup(); res.end() }
+    this.sseClients.clear()
     const server = this.server
     this.server = undefined
-    return new Promise<void>(resolve => server ? server.close(() => resolve()) : resolve())
+    return new Promise<void>(resolve => {
+      if (!server) return resolve()
+      server.close(() => resolve())
+      server.closeAllConnections?.()
+    })
   }
 }

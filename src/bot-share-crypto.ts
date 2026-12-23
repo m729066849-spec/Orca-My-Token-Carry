@@ -36,15 +36,15 @@ export function hsalsa20(key: Buffer, nonce = Buffer.alloc(16)): Buffer {
   const x = Uint32Array.of(
     sigma.readUInt32LE(0), key.readUInt32LE(0), key.readUInt32LE(4), key.readUInt32LE(8),
     key.readUInt32LE(12), sigma.readUInt32LE(4), nonce.readUInt32LE(0), nonce.readUInt32LE(4),
-    sigma.readUInt32LE(8), nonce.readUInt32LE(8), nonce.readUInt32LE(12), sigma.readUInt32LE(12),
-    key.readUInt32LE(16), key.readUInt32LE(20), key.readUInt32LE(24), key.readUInt32LE(28)
+    nonce.readUInt32LE(8), nonce.readUInt32LE(12), sigma.readUInt32LE(8), key.readUInt32LE(16),
+    key.readUInt32LE(20), key.readUInt32LE(24), key.readUInt32LE(28), sigma.readUInt32LE(12)
   )
   const rotl = (word: number, bits: number) => (word << bits) | (word >>> (32 - bits))
   function quarter(a: number, b: number, c: number, d: number) {
-    x[b]! ^= rotl(x[a]! + x[d]!, 7)
-    x[c]! ^= rotl(x[b]! + x[a]!, 9)
-    x[d]! ^= rotl(x[c]! + x[b]!, 13)
-    x[a]! ^= rotl(x[d]! + x[c]!, 18)
+    x[b]! ^= rotl((x[a]! + x[d]!) >>> 0, 7)
+    x[c]! ^= rotl((x[b]! + x[a]!) >>> 0, 9)
+    x[d]! ^= rotl((x[c]! + x[b]!) >>> 0, 13)
+    x[a]! ^= rotl((x[d]! + x[c]!) >>> 0, 18)
   }
   for (let round = 0; round < 10; round++) {
     quarter(0, 4, 8, 12)

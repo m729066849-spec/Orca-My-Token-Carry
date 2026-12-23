@@ -76,7 +76,7 @@ import {
 } from './protocol'
 import { createMemoryManager, type MemoryCollectorAdapter, type MemoryExecutionAdapter, type MemoryManager } from './memory-manager'
 import { createMcpHubManager, type McpHubManager, type McpHubManagerDeps } from './mcp-hub-manager'
-import { createBotShareController } from './bot-share-controller.ts'
+import { createBotShareController, botShareSettingKeys, botShareSettingOverrides } from './bot-share-controller.ts'
 
 export { RULE_MARKER }
 export type { FloatingBounds, FloatingLayoutResetMode, FloatingWindowController, FloatingWindowPrefs, FloatingWindowSnapshot } from './floating-window'
@@ -1105,6 +1105,14 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
     await orca.storage.set(STORAGE_GLOBAL_SETTINGS, next as unknown as JsonValue)
     globalSettings = next
+    if (botShareSettingKeys.some(key => previous[key] !== next[key])) {
+      const manifestSettings = await orca.settings.get().catch(() => undefined)
+      for (const key of botShareSettingKeys) {
+        if (previous[key] !== next[key] && manifestSettings?.[key] !== next[key]) await orca.settings.set(key, next[key]).catch(error => {
+          if (!signal.aborted) logError('Bot 共享设置同步', error)
+        })
+      }
+    }
     globalSettingsRevision++
     pushPresentation()
     if (previous.boardShortcut !== next.boardShortcut) await configureBoardHotkey().catch(error => logError('看板快捷键', error))
@@ -2411,6 +2419,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       void queueSettings(async () => {
         const current = await orca.settings.get().catch(() => undefined)
         if (current && !signal.aborted) {
+          const nextBotShare = botShareSettingOverrides(current)
+          if (botShareSettingKeys.some(key => nextBotShare[key] !== undefined && nextBotShare[key] !== globalSettings[key])) {
+            await applyGlobalSettings({ ...globalSettings, ...nextBotShare })
+          }
           if (current.autoCompactEnabled !== lastSettingsGuard && typeof current.autoCompactEnabled === 'boolean') {
             const enabled = current.autoCompactEnabled
             await applySettingsConfig({ ...config, autoCompactEnabled: enabled }, false, async () => {
@@ -2530,7 +2542,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     globalSettings = storedGlobalSettings != null
       ? normalizeGlobalSettings(storedGlobalSettings)
       : normalizeGlobalSettings(undefined, { guardShowWaiting: storedSettings.guardShowWaiting === true })
-    await botShareController.onSettingsChanged(globalSettings)
+    globalSettings = normalizeGlobalSettings({ ...globalSettings, ...botShareSettingOverrides(storedSettings) }, globalSettings)
+    await orca.storage.set(STORAGE_GLOBAL_SETTINGS, globalSettings as unknown as JsonValue)
+    await botShareController.hydrate()
     if (storedGlobalSettings != null && globalSettings.guardShowWaiting !== (storedSettings.guardShowWaiting === true)) {
       await orca.settings.set('guardShowWaiting', globalSettings.guardShowWaiting).catch(error => logError('guardShowWaiting 初始化同步', error))
     }

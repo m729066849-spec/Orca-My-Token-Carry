@@ -329,7 +329,11 @@ export type GlobalSettings = {
 }
 
 export type BotSharePublicVisitor = { id: string; label: string; botId: string; createdAt: number; revokedAt: number | null; sessionCount: number }
-export type BotShareStatus = { enabled: boolean; running: boolean; connected: boolean; paired: boolean; botId: string; address: string | null; error: string | null; visitors: BotSharePublicVisitor[] }
+export type BotShareStatus = {
+  enabled: boolean; running: boolean; connected: boolean; paired: boolean; botId: string
+  address: string | null; bind: string | null; port: number | null; error: string | null
+  bots: Array<{ id: string; name: string; agent: string; paused: boolean }>; visitors: BotSharePublicVisitor[]
+}
 
 export type GlobalSettingsResult = {
   globalSettings: GlobalSettings
@@ -1227,7 +1231,7 @@ declare module 'orca' {
     'botShare.status': { output: BotShareStatus }
     'botShare.pairStart': { output: BotShareStatus }
     'botShare.revokeDevice': { output: BotShareStatus }
-    'botShare.visitor.create': { input: { label?: string }; output: { visitor: BotSharePublicVisitor; token: string } }
+    'botShare.visitor.create': { input: { label?: string }; output: { visitor: BotSharePublicVisitor; token: string; url: string } }
     'botShare.visitor.revoke': { input: { id: string }; output: boolean }
     'botShare.visitor.list': { output: BotSharePublicVisitor[] }
   }

@@ -1866,6 +1866,7 @@ test('remote Chat with empty placement is visible but cannot claim a workspace j
   const remoteWorkspaces = [workspaces[0], { id: 'runtime-ws', hostId: 'runtime:paired', path: '/home/jsxq/xingqiu', kind: 'folder', branch: 'main', name: 'xingqiu' } as Workspace]
   const { worker, host } = await createFixture({
     workspaces: remoteWorkspaces,
+    results: { 'workspace.open': { opened: true } },
     liveAgents: [{ orcaSessionId: 'remote-chat', kind: 'chat', agent: 'claude', state: 'done', worktreeId: 'runtime-ws', workspaceId: 'runtime-ws', hostId: 'runtime:paired', workspace: 'xingqiu', paneKey: null, terminalId: null, title: '远程 Chat', placementCount: 0, updatedAt: 2000 }]
   })
   try {
@@ -1875,6 +1876,7 @@ test('remote Chat with empty placement is visible but cannot claim a workspace j
     const opened = await worker.request('dispatch.openSession', { key: row.key })
     assert.equal(opened.ok, false)
     assert.equal(opened.reason, 'unavailable')
+    assert.match(opened.hint, /远程.*无法聚焦.*会话 ID remote-chat/)
     assert.equal(host.callsOf('workspace.open').length, 0)
   } finally {
     await worker.deactivate()

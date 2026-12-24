@@ -2310,7 +2310,11 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       : undefined
     const workspace = workspaceLookup(listed?.workspaces ?? [])([row.workspaceId], row.workspacePath, row.hostId)
     if (row.liveKind === 'chat' && row.hostId && row.hostId !== 'local' && !row.targetable) {
-      return { ok: false, reason: 'unavailable', hint: row.targetReason || '远程 Chat 没有可用窗口定位信息' }
+      return {
+        ok: false,
+        reason: 'unavailable',
+        hint: `远程主机未提供可在本机定位的 Chat 标签，无法聚焦该会话，可在远程 Orca 中按会话 ID ${row.orcaSessionId ?? row.sessionId} 查看。`
+      }
     }
     if (row.liveKind === 'terminal' && row.running && row.terminalId) {
       return { ok: false, reason: 'target_unavailable', hint: '目标终端已关闭或当前主机无法聚焦' }

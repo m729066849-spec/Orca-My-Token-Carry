@@ -35,6 +35,7 @@ import {
   parseInstalledAgents,
   parseLiveAgentsPayload,
   parseWorktreePsAgents,
+  readBoardWorktreePs,
   normalizeCatalog,
   runOrcaJson,
   type BotChatInfo,
@@ -356,6 +357,7 @@ async function createFixture(options?: {
   codexConfigPath?: string
   floating?: FloatingWindowController
   boardWindow?: BoardWindowController
+  execBoardJson?: typeof runOrcaJson
   panelBridge?: ReturnType<typeof createPanelBridge>
   skipPanelRequests?: boolean
   agyRetryDelayMs?: number
@@ -385,7 +387,9 @@ async function createFixture(options?: {
     results: {
       'workspace.list': { workspaces: options?.workspaces ?? workspaces, truncated: false },
       'workspace.readContext': context,
-      'agents.list': { agents },
+      'agents.list': (params?: { workspaceId?: string }) => ({
+        agents: !params?.workspaceId || params.workspaceId === context.workspaceId ? agents : []
+      }),
       'agent.listSessions': { sessions: historyRows, truncated: false },
       'terminal.sendText': { accepted: true },
       'notifications.show': { delivered: true },
@@ -442,6 +446,7 @@ async function createFixture(options?: {
           }
         },
         kernel,
+        execBoardJson: options?.execBoardJson ?? (async () => ({ result: {} })),
         readSessionLinks: async () => options?.links ?? new Map(),
         now: options?.now,
         analysisHome,
@@ -1860,6 +1865,112 @@ test('remote Chat with empty placement is visible but cannot claim a workspace j
     assert.equal(host.callsOf('workspace.open').length, 0)
   } finally {
     await worker.deactivate()
+  }
+})
+
+test('board worktree collection qualifies omitted runtimes and isolates a failed environment', async () => {
+  const local = { hostId: 'local', worktreeId: 'shared-worktree' }
+  const omitted = [{ hostId: 'runtime:paired', selector: '--environment Paired' },
+    { hostId: 'runtime:offline', selector: '--environment Offline' }]
+  const calls: string[][] = []
+  const result = await readBoardWorktreePs('orca', new AbortController().signal, async (_cli, args) => {
+    calls.push(args)
+    if (args.includes('offline')) throw new Error('runtime unavailable')
+    if (args.includes('paired')) return { result: { worktrees: [local], hostScope: { hostIds: ['local'] } } }
+    return { result: { worktrees: [local], hostScope: {
+      hostIds: ['local'], omittedHostIds: omitted.map(host => host.hostId), omittedHostSelectors: omitted
+    } } }
+  })
+  const baseArgs = ['worktree', 'ps', '--limit', '300', '--json']
+  assert.deepEqual(calls, [baseArgs, [...baseArgs, '--environment', 'paired'], [...baseArgs, '--environment', 'offline']])
+  assert.deepEqual(result, {
+    worktrees: [local, { ...local, hostId: 'runtime:paired' }],
+    hostScope: { hostIds: ['local', 'runtime:paired'], omittedHostIds: ['runtime:offline'], omittedHostSelectors: [omitted[1]] }
+  })
+})
+
+test('board and overview collect remote worktree Chat without a terminal or a local session link', async () => {
+  const hostId = 'runtime:paired'
+  const workspacePath = '/srv/project/worktrees/feature'
+  const worktreeId = 'remote-repo::' + workspacePath
+  const remoteWorkspace: Workspace = { id: worktreeId, hostId, path: workspacePath, kind: 'worktree', branch: 'refs/heads/feature', name: 'remote-feature' }
+  const sharedId = '28aa48f4-9243-46ae-9c38-e128ede7f2e4'
+  const worktreeOnlyId = 'c835d851-22a1-4562-9651-c75a850a6288'
+  const time = 2_000_000
+  const nativeId = 'local-native'
+  const remoteAgent = (orcaSessionId: string, displayName: string) => ({
+    orcaSessionId, displayName, agentType: 'claude', state: 'working',
+    paneKey: 'structured-agent-session-' + orcaSessionId + ':pane', updatedAt: time
+  })
+  const remoteRow = {
+    hostId: 'local', worktreeId, path: workspacePath, displayName: remoteWorkspace.name, bot: 'Paired Bot', branch: remoteWorkspace.branch,
+    agents: [{ ...remoteAgent(sharedId, 'Paired session'), places: [] }, remoteAgent(worktreeOnlyId, 'Worktree-only session')]
+  }
+  for (const includeRemote of [false, true]) {
+    const { worker } = await createFixture({
+      now: () => time,
+      extraHistory: [history(nativeId, { agent: 'claude' })],
+      links: new Map([[nativeId, chatLink(sharedId, nativeId)]]),
+      liveAgents: [{ ...liveChat(sharedId, 'claude'), updatedAt: time }],
+      workspaces: includeRemote ? [...workspaces, remoteWorkspace] : workspaces,
+      results: {
+        'agents.list': (params?: { workspaceId?: string }) => ({ agents: params?.workspaceId === worktreeId
+          ? [{ sessionId: sharedId.toUpperCase(), terminalId: null, agent: 'claude', title: 'Host session', state: 'done', stateStartedAt: time - 1 }]
+          : [] })
+      },
+      async execBoardJson(_cli, args) {
+        if (args[0] === 'orchestration') {
+          assert.deepEqual(args, ['orchestration', 'worker-list', '--limit', '100', '--json'])
+          return { result: { workers: [] } }
+        }
+        if (args.includes('--environment')) {
+          assert.ok(includeRemote)
+          assert.equal(args[args.indexOf('--environment') + 1], 'paired')
+          return { result: { hostScope: { hostIds: ['local'] }, worktrees: [remoteRow] } }
+        }
+        return { result: { worktrees: [], hostScope: { hostIds: ['local'], omittedHostIds: includeRemote ? [hostId] : [] } } }
+      }
+    })
+    try {
+      const { sessions } = await worker.request('dispatch.get')
+      const remote = sessions.filter((row: any) => row.hostId === hostId)
+      assert.equal(remote.length, includeRemote ? 2 : 0)
+      assert.equal(sessions.length, includeRemote ? 3 : 1)
+      const local = sessions.find((row: any) => row.hostId === 'local')
+      assert.equal(local?.key, 'claude:' + nativeId)
+      assert.equal(local?.orcaSessionId, sharedId)
+      assert.equal(local?.targetable, true)
+      for (const entry of remote) {
+        assert.equal(entry.liveKind, 'chat')
+        assert.equal(entry.liveState, 'working')
+        assert.equal(entry.terminalId, null)
+        assert.equal(entry.targetable, false)
+        assert.ok(entry.targetReason)
+      }
+
+      for (const scope of ['active', 'all']) {
+        const board = await worker.request('board.getState', { scope })
+        assert.equal(board.sessions.length, includeRemote ? 3 : 1)
+        assert.equal(board.sessions.find((row: any) => row.hostId === 'local')?.boardStatus, 'running')
+        if (!includeRemote) continue
+        const tree = board.managedWorktrees.find((row: any) => row.hostId === hostId)
+        assert.equal(tree?.id, 'worktree:' + hostId + ':' + worktreeId)
+        assert.equal(tree?.workspacePath, workspacePath)
+        assert.equal(tree?.botName, 'Paired Bot')
+        assert.equal(tree?.runningCount, 2)
+        const remoteSessions = board.sessions.filter((row: any) => row.hostId === hostId)
+        assert.deepEqual(remoteSessions.map((row: any) => row.orcaSessionId).sort(), [sharedId, worktreeOnlyId].sort())
+        assert.deepEqual(remoteSessions.map((row: any) => row.title).sort(), ['Paired session', 'Worktree-only session'])
+        for (const row of remoteSessions) {
+          assert.equal(row.boardStatus, 'running')
+          assert.equal(row.worktreeNodeId, tree.id)
+          assert.equal(row.agent, 'claude')
+          assert.equal(row.primaryTps, null)
+        }
+      }
+    } finally {
+      await worker.deactivate()
+    }
   }
 })
 

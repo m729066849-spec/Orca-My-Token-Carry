@@ -34,6 +34,7 @@ export type LiveAgentInfo = {
   state: 'working' | 'blocked' | 'waiting' | 'done'
   worktreeId: string | null
   workspace: string | null
+  workspacePath?: string
   paneKey: string | null
   terminalId: string | null
   title: string | null
@@ -1378,6 +1379,10 @@ function hostKey(hostId?: string | null): string {
   return typeof hostId === 'string' && hostId.trim() ? hostId.trim().toLowerCase() : ''
 }
 
+export function hostSessionKey(id: string, hostId?: string | null): string {
+  return `${hostKey(hostId) || 'local'}|${id.toLowerCase()}`
+}
+
 export function localWorkspace(workspace: Workspace): boolean {
   const path = workspace.path.replaceAll('\\', '/')
   return (workspace.hostId === null || workspace.hostId === 'local') &&
@@ -1494,7 +1499,7 @@ export function assembleLedger(
   }
   const sessions = new Map<string, Identity>()
   const linksByOrcaId = new Map<string, SessionLink>()
-  for (const link of links?.values() ?? []) linksByOrcaId.set(link.orcaSessionId.toLowerCase(), link)
+  for (const link of links?.values() ?? []) linksByOrcaId.set(hostSessionKey(link.orcaSessionId, link.hostId), link)
   const botsById = new Map(Array.from(botChats ?? [], ([id, chat]) => [id.toLowerCase(), { id, chat }] as const))
 
   for (const row of history) {
@@ -1530,7 +1535,7 @@ export function assembleLedger(
     const id = source?.id ?? entry.history?.sessionId
     const agent = source?.agent ?? entry.history?.agent
     if (!id || !agent) continue
-    const link = links?.get(id.toLowerCase()) ?? linksByOrcaId.get(id.toLowerCase())
+    const link = links?.get(id.toLowerCase()) ?? linksByOrcaId.get(hostSessionKey(id))
     if (!link) continue
     entry.link = link
     const orcaKey = qualifiedSessionKey(agent, link.orcaSessionId, link.hostId)
@@ -1557,13 +1562,14 @@ export function assembleLedger(
     const key = nativeKeys.get(liveKey) ?? liveKey
     const entry = sessions.get(key) ?? {}
     entry.live = live
-    if (orcaId) entry.link ??= linksByOrcaId.get(orcaId.toLowerCase())
+    if (orcaId) entry.link ??= linksByOrcaId.get(hostSessionKey(orcaId, live.hostId))
     sessions.set(key, entry)
   }
 
   const botIds = new Set<string>()
   for (const entry of sessions.values()) {
     if (entry.history && entry.history.hostId !== 'local') continue
+    if (entry.live?.hostId && entry.live.hostId !== 'local') continue
     const id = entry.link?.orcaSessionId ?? entry.live?.orcaSessionId ?? entry.history?.sessionId
     if (!id) continue
     entry.bot = botsById.get(id.toLowerCase())
@@ -1571,7 +1577,7 @@ export function assembleLedger(
   }
   for (const [id, bot] of botsById) {
     if (!bot.chat.agent || botIds.has(id)) continue
-    sessions.set(sessionKey(bot.chat.agent, bot.id), { bot, link: linksByOrcaId.get(id) })
+    sessions.set(sessionKey(bot.chat.agent, bot.id), { bot, link: linksByOrcaId.get(hostSessionKey(id)) })
   }
 
   const ledger: LedgerSession[] = []
@@ -1584,7 +1590,7 @@ export function assembleLedger(
     const cwd = measurement?.cwd ?? aggregate?.cwd
     const hostId = link?.hostId ?? live?.hostId ?? hist?.hostId ?? null
     const workspaceIds = [link?.workspaceId, hist?.workspaceId, live?.workspaceId, live?.worktreeId, measurement?.workspaceId, aggregate?.workspaceId]
-    const sessionWorkspacePath = bot?.chat.workspacePath ?? cwd ?? live?.workspace ?? null
+    const sessionWorkspacePath = bot?.chat.workspacePath ?? cwd ?? live?.workspacePath ?? live?.workspace ?? null
     const workspaceObj = findWorkspace([link?.workspaceId], bot?.chat.workspacePath, hostId) ?? findWorkspace(workspaceIds, sessionWorkspacePath, hostId)
     const workspaceId = workspaceObj?.id ?? workspaceIds.find(Boolean) ?? null
     const workspace = (workspaceObj?.name ?? live?.workspace ?? aggregate?.workspaceLabel ?? cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? '未关联工作区').slice(0, 120)

@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { env, execPath, platform } from 'node:process'
 import type { DatabaseSync } from 'node:sqlite'
-import type { LiveAgentInfo } from './audit'
+import { extractOrcaSessionIdFromPaneKey, type LiveAgentInfo } from './audit'
 import { LIVE_KERNEL_CATALOG_VERSION, type CallerIdentityKind, type KernelAgent, type KernelCatalog, type KernelEffort, type KernelModel } from './protocol'
 
 export type KernelBridge = {
@@ -55,7 +55,7 @@ export type BotAvatarMetadata = {
   revision?: string | number
 }
 
-export type WorktreeAgentInfo = LiveAgentInfo & { hostId: string | null; workspaceId: string | null }
+export type WorktreeAgentInfo = LiveAgentInfo & { orcaSessionId: string; hostId: string | null; workspaceId: string | null }
 
 export async function readBotAvatarCatalog(botsDir: string): Promise<{ knownFolders: Set<string>; byFolder: Map<string, BotAvatarMetadata> }> {
   const entries = await readdir(botsDir, { withFileTypes: true }).catch(() => [])
@@ -303,6 +303,57 @@ function asRecord(v: unknown): Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {}
 }
 
+export async function readBoardWorktreePs(cli: string, signal: AbortSignal, execute = runOrcaJson): Promise<unknown> {
+  const args = ['worktree', 'ps', '--limit', '300', '--json']
+  const result = asRecord((await execute(cli, args, 8_000, signal)).result)
+  const scope = asRecord(result.hostScope)
+  const omitted = Array.isArray(scope.omittedHostIds) ? scope.omittedHostIds : []
+  const omittedSelectors = Array.isArray(scope.omittedHostSelectors) ? scope.omittedHostSelectors : []
+  const runtimePrefix = 'runtime:'
+  const runtimes = [...new Set([...omitted, ...omittedSelectors.map(item => asRecord(item).hostId)])].filter((id): id is string =>
+    typeof id === 'string' && id.startsWith(runtimePrefix) && id.length > runtimePrefix.length)
+  if (!Array.isArray(result.worktrees) || !runtimes.length) return result
+
+  // The remote runtime describes its own machine as local. Use the saved environment ID from the caller's scope.
+  const pages = await Promise.allSettled(runtimes.map(async runtimeId => {
+    const remote = asRecord((await execute(cli, [...args, '--environment', runtimeId.slice(runtimePrefix.length)], 8_000, signal)).result)
+    const remoteScope = asRecord(remote.hostScope)
+    const qualify = (id: unknown) => typeof id !== 'string' || !id || id === 'local' ? runtimeId : id
+    return {
+      hostIds: Array.isArray(remoteScope.hostIds) ? remoteScope.hostIds.map(qualify) : [],
+      worktrees: Array.isArray(remote.worktrees) ? remote.worktrees.map(item => {
+        const row = asRecord(item)
+        return { ...row, hostId: qualify(row.hostId) }
+      }) : []
+    }
+  }))
+  const hostIds = new Set(Array.isArray(scope.hostIds) ? scope.hostIds : [])
+  const worktrees = [...result.worktrees]
+  for (const page of pages) {
+    if (page.status !== 'fulfilled') continue
+    for (const id of page.value.hostIds) hostIds.add(id)
+    for (const row of page.value.worktrees) {
+      hostIds.add(row.hostId)
+      worktrees.push(row)
+    }
+  }
+  return {
+    worktrees,
+    hostScope: {
+      hostIds: [...hostIds],
+      omittedHostIds: omitted.filter(id => !hostIds.has(id)),
+      omittedHostSelectors: omittedSelectors.filter(item => !hostIds.has(asRecord(item).hostId))
+    }
+  }
+}
+
+function firstString(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return null
+}
+
 export function parseWorktreePsAgents(payload: unknown): WorktreeAgentInfo[] {
   const root = asRecord(asRecord(payload).result ?? payload)
   const records = Array.isArray(root.items) ? root.items : Array.isArray(root.worktrees) ? root.worktrees : Array.isArray(root.agents) ? [root] : []
@@ -310,35 +361,40 @@ export function parseWorktreePsAgents(payload: unknown): WorktreeAgentInfo[] {
   for (const item of records) {
     const worktree = asRecord(item)
     const workspace = asRecord(worktree.workspace)
-    const workspaceLabel = typeof worktree.workspace === 'string' ? worktree.workspace : (typeof workspace.name === 'string' ? workspace.name : null)
-    const hostId = typeof worktree.hostId === 'string' ? worktree.hostId : (typeof workspace.hostId === 'string' ? workspace.hostId : null)
-    const workspaceId = typeof worktree.workspaceId === 'string' ? worktree.workspaceId
-      : typeof worktree.worktreeId === 'string' ? worktree.worktreeId
-        : typeof workspace.id === 'string' ? workspace.id : null
+    const workspacePath = firstString(worktree.path, worktree.workspacePath, workspace.path)
+    const workspaceLabel = firstString(worktree.displayName, workspace.name, worktree.workspace, workspacePath)
+    const hostId = firstString(worktree.hostId, workspace.hostId, root.hostId)
+    const workspaceId = firstString(worktree.workspaceId, worktree.worktreeId, workspace.id)
     const agents = Array.isArray(worktree.agents) ? worktree.agents : []
     for (const raw of agents) {
       const agent = asRecord(raw)
-      const orcaSessionId = typeof agent.orcaSessionId === 'string' ? agent.orcaSessionId.trim()
-        : typeof agent.sessionId === 'string' ? agent.sessionId.trim() : ''
+      const paneKey = firstString(agent.paneKey, worktree.paneKey)
+      const sessionId = firstString(agent.sessionId)
+      const orcaSessionId = firstString(agent.orcaSessionId) ?? extractOrcaSessionIdFromPaneKey(paneKey) ?? sessionId
       if (!orcaSessionId) continue
       const rawState = typeof agent.state === 'string' ? agent.state : 'done'
       const state = rawState === 'working' || rawState === 'blocked' || rawState === 'waiting' || rawState === 'done' ? rawState : 'done'
+      const terminalId = firstString(agent.terminalId)
+      const kind = agent.kind === 'terminal' || (agent.kind !== 'chat' && terminalId) ? 'terminal' : 'chat'
       const places = Array.isArray(agent.places) ? agent.places : Array.isArray(worktree.places) ? worktree.places : undefined
+      const placementCount = places?.length ?? (hostId && hostId !== 'local' && kind === 'chat' ? 0 : undefined)
       output.push({
         orcaSessionId,
-        nativeId: typeof agent.nativeId === 'string' ? agent.nativeId : undefined,
+        nativeId: firstString(agent.nativeId) ?? (sessionId !== orcaSessionId ? sessionId ?? undefined : undefined),
         hostId,
         workspaceId,
-        kind: agent.kind === 'terminal' ? 'terminal' : 'chat',
-        agent: typeof agent.agent === 'string' ? agent.agent : 'unknown',
+        kind,
+        agent: firstString(agent.agentType, agent.agent) ?? 'unknown',
         state,
         worktreeId: workspaceId,
-        workspace: typeof agent.workspace === 'string' ? agent.workspace : workspaceLabel,
-        paneKey: typeof agent.paneKey === 'string' ? agent.paneKey : (typeof worktree.paneKey === 'string' ? worktree.paneKey : null),
-        terminalId: typeof agent.terminalId === 'string' ? agent.terminalId : null,
-        title: typeof agent.title === 'string' ? agent.title : null,
-        updatedAt: typeof agent.updatedAt === 'number' && Number.isFinite(agent.updatedAt) ? agent.updatedAt : 0,
-        ...(places ? { placementCount: places.length } : {})
+        workspace: firstString(agent.workspace, workspaceLabel),
+        ...(workspacePath ? { workspacePath } : {}),
+        paneKey,
+        terminalId,
+        title: firstString(agent.displayName, agent.title, agent.conversationName, agent.taskTitle),
+        updatedAt: typeof agent.updatedAt === 'number' && Number.isFinite(agent.updatedAt) ? agent.updatedAt
+          : typeof agent.stateStartedAt === 'number' && Number.isFinite(agent.stateStartedAt) ? agent.stateStartedAt : 0,
+        ...(placementCount !== undefined ? { placementCount } : {})
       })
     }
   }

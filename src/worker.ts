@@ -9,10 +9,10 @@ import { prepareAnalysisPrompt, routesFilePath } from './analysis'
 import {
   assembleLedger,
   extractOrcaSessionIdFromPaneKey,
+  hostSessionKey,
   localWorkspace,
   object,
   sessionKey,
-  qualifiedSessionKey,
   summarize,
   workspaceLookup,
   type LedgerSession,
@@ -31,9 +31,9 @@ import {
 import type { BoardQuery, BoardWindowState } from './protocol'
 import { boardOnline, buildBoardTopology, type BoardTopologyInput } from './board-topology'
 import {
-  createKernelBridge, normalizeCatalog, readBotAvatarCatalog, runOrcaJson,
+  createKernelBridge, normalizeCatalog, readBoardWorktreePs, readBotAvatarCatalog, runOrcaJson,
   parseWorktreePsAgents,
-  type BotAvatarMetadata, type BotChatInfo, type InjectionScopeIndex, type KernelBridge, type KernelDeps, type TerminalIdentity
+  type BotAvatarMetadata, type BotChatInfo, type InjectionScopeIndex, type KernelBridge, type KernelDeps, type TerminalIdentity, type WorktreeAgentInfo
 } from './kernel'
 import { readSessionLinks, type SessionLink } from './session-links'
 import {
@@ -129,6 +129,7 @@ export type WorkerDeps = {
   files?: FileAuditor
   kernel?: KernelBridge
   kernelDeps?: KernelDeps
+  execBoardJson?: typeof runOrcaJson
   readSessionLinks?: typeof readSessionLinks
   now?: () => number
   analysisHome?: string
@@ -461,7 +462,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let focus: Focus = null
   let focusRevision = 0
   let bindingRevision = 0
-  type DiscoveredHostAgent = HostAgent & { workspaceId?: string | null; hostId?: string | null }
+  type DiscoveredHostAgent = HostAgent & { workspaceId?: string | null; hostId?: string | null; orcaSessionId?: string | null }
   let hostAgents: DiscoveredHostAgent[] = []
   let cliLiveAgents: LiveAgentInfo[] = []
   let observedLinks = new Map<string, SessionLink>()
@@ -554,7 +555,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let floatingProgressVisible = false
   let boardWindowState: BoardWindowState = awaitBoardState()
   let boardRevision = 0
-  let boardCache: { at: number; worktreePs?: unknown; workerList?: unknown } = { at: 0 }
+  let boardCache: { at: number; worktreePs?: unknown; workerList?: unknown; remoteAgents: WorktreeAgentInfo[] } = { at: 0, remoteAgents: [] }
   const orcaBotsDir = deps.orcaBotsDir ?? join(homedir(), '.orca', 'bots')
   let botAvatarCatalog: Awaited<ReturnType<typeof readBotAvatarCatalog>> = { knownFolders: new Set(), byFolder: new Map<string, BotAvatarMetadata>() }
   let boardCacheFlight: Promise<void> | undefined
@@ -566,16 +567,24 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     boardCacheFlight = (async () => {
       try {
         const cli = kernel.resolveCli()
+        const execute = deps.execBoardJson ?? runOrcaJson
         const [worktreePs, workerList, avatars] = await Promise.all([
-          runOrcaJson(cli, ['worktree', 'ps', '--limit', '300', '--json'], 8_000, signal).catch(() => undefined),
-          runOrcaJson(cli, ['orchestration', 'worker-list', '--limit', '200', '--json'], 8_000, signal).catch(() => undefined),
+          readBoardWorktreePs(cli, signal, execute).catch(() => undefined),
+          execute(cli, ['orchestration', 'worker-list', '--limit', '100', '--json'], 8_000, signal).catch(() => undefined),
           readBotAvatarCatalog(orcaBotsDir).catch(() => ({ knownFolders: new Set<string>(), byFolder: new Map() }))
         ])
+        if (signal.aborted) return
+        const remoteAgents = parseWorktreePsAgents(worktreePs).filter(agent => agent.hostId && agent.hostId !== 'local')
+        const remoteChanged = JSON.stringify(remoteAgents) !== JSON.stringify(boardCache.remoteAgents)
         if (JSON.stringify([worktreePs, workerList]) !== JSON.stringify([boardCache.worktreePs, boardCache.workerList])) boardSnapshots.clear()
-        boardCache = { at: now(), worktreePs, workerList }
+        boardCache = { at: now(), worktreePs, workerList, remoteAgents }
         const avatarsChanged = JSON.stringify([...botAvatarCatalog.byFolder]) !== JSON.stringify([...avatars.byFolder])
         botAvatarCatalog = avatars
         if (avatarsChanged) boardSnapshots.clear()
+        if (remoteChanged) {
+          hostRevision++
+          if (!hostRefresh) publish()
+        }
       } finally { boardCacheFlight = undefined }
     })()
     return boardCacheFlight
@@ -885,7 +894,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     for (const row of ledger) {
       const id = row.sessionId.toLowerCase()
       sessionsById.set(id, sessionsById.has(id) ? null : row)
-      if (row.orcaSessionId) byOrcaSessionId.set(row.orcaSessionId.toLowerCase(), row)
+      if (row.orcaSessionId) {
+        const orcaId = row.orcaSessionId.toLowerCase()
+        if (!row.hostId || row.hostId === 'local' || !byOrcaSessionId.has(orcaId)) byOrcaSessionId.set(orcaId, row)
+      }
     }
 
     const bindings = new Map<string, Binding>(observed)
@@ -939,17 +951,28 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   function mergeLiveAgents(): LiveAgentInfo[] {
     const merged = new Map<string, LiveAgentInfo>()
-    for (const item of cliLiveAgents) {
+    const remoteAliases = new Map<string, string>()
+    for (const item of [...cliLiveAgents, ...boardCache.remoteAgents]) {
       const id = item.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(item.paneKey)
-      if (id) merged.set(id.toLowerCase(), item)
+      if (!id) continue
+      const key = hostSessionKey(id, item.hostId)
+      merged.set(key, item)
+      if (item.nativeId && item.hostId && item.hostId !== 'local') {
+        remoteAliases.set(hostSessionKey(item.nativeId, item.hostId), key)
+      }
     }
     for (const ha of hostAgents) {
+      const remote = Boolean(ha.hostId && ha.hostId !== 'local')
       const nativeId = ha.sessionId || undefined
-      const link = nativeId ? observedLinks.get(nativeId.toLowerCase()) : undefined
-      const hostWorkspace = workspaces.find(workspace => workspace.id === ha.workspaceId && workspace.hostId === ha.hostId)
-      if (!link && !ha.terminalId) continue
-      const key = link?.orcaSessionId.toLowerCase() ?? `${ha.hostId ?? ''}:terminal:${ha.terminalId}`
-      const kind = link?.kind ?? 'terminal'
+      const observedLink = nativeId ? observedLinks.get(nativeId.toLowerCase()) : undefined
+      const link = !remote || observedLink?.hostId === ha.hostId ? observedLink : undefined
+      const orcaSessionId = link?.orcaSessionId ?? (remote ? ha.orcaSessionId ?? null : null)
+      const id = orcaSessionId ?? (remote ? nativeId : undefined)
+      if (!id && !ha.terminalId) continue
+      const session = id ? hostSessionKey(id, ha.hostId ?? link?.hostId) : `${ha.hostId ?? ''}:terminal:${ha.terminalId}`
+      const key = remoteAliases.get(session) ?? (remote ? session
+        : link ? hostSessionKey(link.orcaSessionId, link.hostId) : `${ha.hostId ?? ''}:terminal:${ha.terminalId}`)
+      const kind = link?.kind ?? (ha.terminalId ? 'terminal' : 'chat')
       const terminalId = kind === 'terminal' ? ha.terminalId : null
       const existing = merged.get(key)
       if (existing) {
@@ -959,16 +982,18 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         }
         continue
       }
+      const hostWorkspace = workspaces.find(workspace => workspace.id === ha.workspaceId && workspace.hostId === ha.hostId)
       merged.set(key, {
-        orcaSessionId: link?.orcaSessionId ?? null,
+        orcaSessionId,
         nativeId,
         hostId: link?.hostId ?? ha.hostId ?? null,
         workspaceId: link?.workspaceId ?? ha.workspaceId ?? null,
         kind,
         agent: ha.agent ?? 'unknown',
         state: ha.state,
-        worktreeId: link?.workspaceId ?? ha.workspaceId ?? focus?.workspaceId ?? null,
-        workspace: hostWorkspace?.name ?? hostWorkspace?.path ?? focus?.displayName ?? null,
+        worktreeId: link?.workspaceId ?? ha.workspaceId ?? (remote ? null : focus?.workspaceId ?? null),
+        workspace: hostWorkspace?.name ?? hostWorkspace?.path ?? (remote ? null : focus?.displayName ?? null),
+        ...(remote && hostWorkspace?.path ? { workspacePath: hostWorkspace.path } : {}),
         paneKey: null,
         terminalId,
         title: ha.title,
@@ -1863,33 +1888,24 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }
 
   async function listAgentsAcrossWorkspaces(
-    listed: HostResult<'workspace.list'>,
-    focused: HostResult<'agents.list'> | undefined
+    listed: HostResult<'workspace.list'> | undefined,
+    focused: HostResult<'agents.list'> | undefined,
+    workspaceId: string | null
   ): Promise<DiscoveredHostAgent[]> {
-    const workspaceById = new Map(listed.workspaces.map(workspace => [workspace.id, workspace]))
-    const localAgents: DiscoveredHostAgent[] = focused?.agents?.map(agent => ({
+    const focusedHost = listed?.workspaces.find(workspace => workspace.id === workspaceId)?.hostId ?? 'local'
+    const collected: DiscoveredHostAgent[] = focused?.agents.map(agent => ({
       ...agent,
-      workspaceId: focus?.workspaceId ?? null,
-      hostId: focus?.workspaceId ? workspaceById.get(focus.workspaceId)?.hostId ?? 'local' : 'local'
+      workspaceId,
+      hostId: focusedHost
     })) ?? []
-    const remoteWorkspaces = listed.workspaces.filter(workspace => workspace.hostId && workspace.hostId !== 'local')
-    if (!remoteWorkspaces.length || !orca.host.has('agents.list')) return localAgents
+    const remoteWorkspaces = listed?.workspaces.filter(workspace => workspace.hostId && workspace.hostId !== 'local') ?? []
+    if (!orca.host.has('agents.list')) return collected
     const settled = await Promise.allSettled(remoteWorkspaces.map(async workspace => {
       const result = await orca.host.call('agents.list', { workspaceId: workspace.id })
       return result.agents.map(agent => ({ ...agent, workspaceId: workspace.id, hostId: workspace.hostId }))
     }))
-    const collected = [...localAgents]
     for (const result of settled) if (result.status === 'fulfilled') collected.push(...result.value)
-    const unique = new Map<string, DiscoveredHostAgent>()
-    for (const agent of collected) {
-      const terminal = typeof agent.terminalId === 'string' ? agent.terminalId : ''
-      const session = typeof agent.sessionId === 'string' ? agent.sessionId : ''
-      const key = terminal
-        ? `${terminal}|${session}|${agent.agent ?? ''}`
-        : `${session}|${agent.agent ?? ''}|${agent.title ?? ''}`
-      if (!unique.has(key)) unique.set(key, agent)
-    }
-    return [...unique.values()]
+    return collected
   }
 
   async function readSessionLinksIfNeeded(force: boolean): Promise<{ links?: Map<string, SessionLink>; fp?: string }> {
@@ -1930,20 +1946,26 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       ])
       if (signal.aborted) return
       await refreshBoardCache().catch(() => {})
-      const boardAgents = parseWorktreePsAgents(boardCache.worktreePs)
-      const discoveredAgents = nextAgents && nextWorkspaces
-        ? await listAgentsAcrossWorkspaces(nextWorkspaces, nextAgents).catch(() => nextAgents.agents.map(agent => ({ ...agent, workspaceId: focus?.workspaceId ?? null, hostId: 'local' })))
-        : nextAgents?.agents.map(agent => ({ ...agent, workspaceId: focus?.workspaceId ?? null, hostId: 'local' })) ?? []
-      discoveredAgents.push(...boardAgents)
-      const discoveredUnique = new Map<string, (typeof discoveredAgents)[number]>()
+      const focusedWorkspaceId = (nextFocus === undefined ? focus : nextFocus)?.workspaceId ?? null
+      const discoveredAgents = await listAgentsAcrossWorkspaces(nextWorkspaces, nextAgents, focusedWorkspaceId)
+      if (signal.aborted) return
+      for (const agent of parseWorktreePsAgents(boardCache.worktreePs)) {
+        if (!agent.terminalId || (agent.hostId && agent.hostId !== 'local')) continue
+        discoveredAgents.push({
+          orcaSessionId: agent.orcaSessionId, terminalId: agent.terminalId, title: agent.title, agent: agent.agent,
+          state: agent.state, stateStartedAt: agent.updatedAt, workspaceId: agent.workspaceId, hostId: agent.hostId
+        })
+      }
+      const discoveredUnique = new Map<string, DiscoveredHostAgent>()
       for (const agent of discoveredAgents) {
-        const sessionId = agent.sessionId ?? (agent as { orcaSessionId?: string | null }).orcaSessionId ?? ''
-        const key = sessionId
-          ? `${sessionId}|${agent.agent ?? ''}`
-          : `${agent.terminalId ?? ''}|${agent.agent ?? ''}`
+        const sessionId = agent.sessionId || agent.nativeId || agent.orcaSessionId || ''
+        const remote = agent.hostId && agent.hostId !== 'local'
+        const key = remote && sessionId ? hostSessionKey(sessionId, agent.hostId)
+          : agent.terminalId
+            ? `${agent.terminalId}|${sessionId}|${agent.agent ?? ''}`
+            : `${sessionId}|${agent.agent ?? ''}|${agent.title ?? ''}`
         if (!discoveredUnique.has(key)) discoveredUnique.set(key, agent)
       }
-      discoveredAgents.splice(0, discoveredAgents.length, ...discoveredUnique.values())
       let hostChanged = false
       if (nextHistory?.sessions) {
         const nextHistoryFp = fingerprintArray(nextHistory.sessions, s => [s.sessionId, s.updatedAt, s.running, s.totalTokens, s.messageCount, s.title])
@@ -1999,14 +2021,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
           hostChanged = true
         }
       }
-      if ((nextAgents || boardAgents.length) && (focusRevision === readFocusRevision || nextFocus?.workspaceId === focus?.workspaceId)) {
-        const previous = new Map(hostAgents.map(agent => [`${agent.hostId ?? ''}|${agent.workspaceId ?? ''}|${agent.terminalId}`, agent]))
-        const mergedAgents = discoveredAgents.map(agent => {
-          const prior = previous.get(`${agent.hostId ?? ''}|${agent.workspaceId ?? ''}|${agent.terminalId}`)
+      if ((nextAgents || discoveredUnique.size) && (focusRevision === readFocusRevision || nextFocus?.workspaceId === focus?.workspaceId)) {
+        const stateKey = (agent: DiscoveredHostAgent) => `${agent.hostId ?? ''}|${agent.workspaceId ?? ''}|${agent.terminalId || agent.orcaSessionId || agent.sessionId || ''}`
+        const previous = new Map(hostAgents.map(agent => [stateKey(agent), agent]))
+        const mergedAgents = [...discoveredUnique.values()].map(agent => {
+          const prior = previous.get(stateKey(agent))
           return prior && prior.sessionId === agent.sessionId && prior.stateStartedAt > agent.stateStartedAt
             ? { ...agent, state: prior.state, stateStartedAt: prior.stateStartedAt } : agent
         })
-        const nextHostAgentsFp = fingerprintArray(mergedAgents, a => [a.hostId, a.workspaceId, a.terminalId, a.sessionId, a.state, a.stateStartedAt, a.agent])
+        const nextHostAgentsFp = fingerprintArray(mergedAgents, a => [a.hostId, a.workspaceId, a.terminalId, a.orcaSessionId, a.sessionId, a.state, a.stateStartedAt, a.agent])
         if (nextHostAgentsFp !== lastHostAgentsFp) {
           lastHostAgentsFp = nextHostAgentsFp
           hostAgents = mergedAgents
@@ -2025,7 +2048,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         }
       }
       if (hostChanged) hostRevision++
-      if (hostChanged || !lastPublishedTuple) publish()
+      publish()
     })().finally(() => {
       hostRefresh = undefined
       if (hostDirty) scheduleHost(0)

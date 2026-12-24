@@ -303,6 +303,28 @@ function asRecord(v: unknown): Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {}
 }
 
+function withRemoteWorktreeBots(worktrees: unknown[]): unknown[] {
+  // An environment-scoped page omits the Bot name for worktrees attached to a local Bot home.
+  const localBotHomes = new Map<string, string>()
+  for (const item of worktrees) {
+    const row = asRecord(item)
+    const hostId = firstString(row.hostId)
+    if (row.botHome !== true || (hostId && hostId !== 'local')) continue
+    const id = firstString(row.worktreeId)
+    const bot = firstString(row.bot, row.botName)
+    if (id && bot) localBotHomes.set(id, bot)
+  }
+  return worktrees.map(item => {
+    const row = asRecord(item)
+    const hostId = firstString(row.hostId)
+    if (!hostId || hostId === 'local' || firstString(row.bot, row.botName)) return item
+    const parent = asRecord(asRecord(row.crossStoreParent).parent)
+    const workspaceKey = firstString(parent.workspaceKey)
+    const bot = parent.botOwned === true && workspaceKey ? localBotHomes.get(workspaceKey) : undefined
+    return bot ? { ...row, bot } : item
+  })
+}
+
 export async function readBoardWorktreePs(cli: string, signal: AbortSignal, execute = runOrcaJson): Promise<unknown> {
   const args = ['worktree', 'ps', '--limit', '300', '--json']
   const result = asRecord((await execute(cli, args, 8_000, signal)).result)
@@ -312,7 +334,8 @@ export async function readBoardWorktreePs(cli: string, signal: AbortSignal, exec
   const runtimePrefix = 'runtime:'
   const runtimes = [...new Set([...omitted, ...omittedSelectors.map(item => asRecord(item).hostId)])].filter((id): id is string =>
     typeof id === 'string' && id.startsWith(runtimePrefix) && id.length > runtimePrefix.length)
-  if (!Array.isArray(result.worktrees) || !runtimes.length) return result
+  if (!Array.isArray(result.worktrees)) return result
+  if (!runtimes.length) return { ...result, worktrees: withRemoteWorktreeBots(result.worktrees) }
 
   // The remote runtime describes its own machine as local. Use the saved environment ID from the caller's scope.
   const pages = await Promise.allSettled(runtimes.map(async runtimeId => {
@@ -338,7 +361,7 @@ export async function readBoardWorktreePs(cli: string, signal: AbortSignal, exec
     }
   }
   return {
-    worktrees,
+    worktrees: withRemoteWorktreeBots(worktrees),
     hostScope: {
       hostIds: [...hostIds],
       omittedHostIds: omitted.filter(id => !hostIds.has(id)),

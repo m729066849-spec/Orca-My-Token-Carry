@@ -54,6 +54,7 @@ function indexBy<T>(items: T[], key: (row: T) => string) {
 }
 
 type WorktreeInfo = { id: string; path: string | null; repo: string; botName: string | null; parentId: string; branch: string; main: boolean; botFolder: string | null; isBotHome: boolean; hostId: string | null; workspaceId: string | null }
+type BotHome = { workspaceId: string; path: string | null; hostId: string | null }
 export function boardIndex(input: Pick<BoardTopologyInput, 'workspaces' | 'worktreePs' | 'workerList'>) {
   const workspaces = input.workspaces ?? []
   const metadata = [...records(input.worktreePs), ...records(input.workerList)]
@@ -125,13 +126,13 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   const online = input.ledger.filter(row => boardOnline(row, generatedAt))
   const infos = new Map<BoardLedgerRow, WorktreeInfo>()
   const owners = new Map<string, string>()
-  const homes = new Map<string, { id: string; path: string | null }>()
+  const homes = new Map<string, BotHome>()
   const children = new Map<string, Set<string>>()
-  function register(id: string, parent: string, bot: string | null, home: boolean, path: string | null) {
+  function register(id: string, parent: string, bot: string | null, home: BotHome | null) {
     if (!id) return
     if (bot) {
       if (!owners.has(id)) owners.set(id, bot)
-      if (home) homes.set(bot, { id, path })
+      if (home) homes.set(bot, home)
     }
     if (parent) {
       if (!children.has(parent)) children.set(parent, new Set())
@@ -140,13 +141,17 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
   }
   // Homes without a live chat still identify their managed repositories and jump targets.
   for (const m of [...records(input.worktreePs), ...records(input.workerList), ...records(input.workspaces)]) {
-    register(qualifiedId(m.hostId, stringValue(m.worktreeId || m.workspaceId || m.id)), qualifiedId(m.hostId, stringValue(m.parentWorktreeId)),
-      nullableString(m.bot || m.botName), m.botHome === true || m.isBotHome === true, nullableString(m.path || m.workspacePath))
+    const workspaceId = stringValue(m.worktreeId || m.workspaceId || m.id)
+    const hostId = nullableString(m.hostId)
+    const home = m.botHome === true || m.isBotHome === true
+      ? { workspaceId, path: nullableString(m.path || m.workspacePath), hostId } : null
+    register(qualifiedId(hostId, workspaceId), qualifiedId(hostId, stringValue(m.parentWorktreeId)), nullableString(m.bot || m.botName), home)
   }
   for (const row of online) {
     const info = lookup(row)
     infos.set(row, info)
-    register(info.id, info.parentId, info.botName, info.isBotHome, info.path)
+    const home = info.isBotHome ? { workspaceId: info.workspaceId ?? info.id, path: info.path, hostId: info.hostId } : null
+    register(info.id, info.parentId, info.botName, home)
   }
   // Map iteration includes newly assigned descendants. Existing entries break cycles.
   for (const [id, bot] of owners) {
@@ -183,8 +188,9 @@ export function buildBoardTopology(input: BoardTopologyInput): BoardTopologySnap
     let bot = bots.get(rootId)
     if (botName && !bot) {
       const home = homes.get(botName)
-      bot = { id: rootId, hostId: info.hostId, botName, ...emptyCounts(), managedWorktreeCount: 0,
-        homeWorktreeId: home?.id ?? null, botFolder: home?.path ?? info.botFolder, hasRedlineAlert: false, hiddenIdleCount: 0 }
+      // The first active session can be on a different host from the Bot home.
+      bot = { id: rootId, hostId: home ? home.hostId : info.hostId, botName, ...emptyCounts(), managedWorktreeCount: 0,
+        homeWorktreeId: home?.workspaceId || null, botFolder: home?.path ?? info.botFolder, hasRedlineAlert: false, hiddenIdleCount: 0 }
       bots.set(rootId, bot)
     }
     const status = statusFor(row)

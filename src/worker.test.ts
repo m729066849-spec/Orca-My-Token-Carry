@@ -1904,6 +1904,48 @@ test('board worktree collection qualifies omitted runtimes and isolates a failed
   })
 })
 
+test('board worktree collection fills only verified cross-store Bot ownership', async () => {
+  const hostId = 'runtime:paired'
+  const home = { hostId: 'local', worktreeId: 'folder:paired', botHome: true, bot: 'Paired Bot' }
+  const local = [home, ...Array.from({ length: 63 }, (_, i) => ({ hostId: 'local', worktreeId: 'old-local-' + i }))]
+  const linked = (worktreeId: string, workspaceKey: string, botOwned: unknown = true) => ({
+    hostId, worktreeId, crossStoreParent: { parent: { workspaceKey, botOwned } }
+  })
+  const remote = [
+    linked('managed', home.worktreeId),
+    { ...linked('explicit', home.worktreeId), bot: 'Explicit Bot' },
+    { ...linked('named', home.worktreeId), botName: 'Named Bot' },
+    linked('unknown-home', 'folder:unknown'),
+    linked('not-bot-owned', home.worktreeId, false),
+    linked('invalid-bot-owned', home.worktreeId, 'true'),
+    { hostId, worktreeId: 'no-lineage' },
+    { hostId, worktreeId: 'invalid-lineage', crossStoreParent: { parent: null } },
+    { hostId, worktreeId: 'remote-home', botHome: true, bot: 'Remote Bot' },
+    linked('remote-parent', 'remote-home')
+  ]
+  const baseArgs = ['worktree', 'ps', '--limit', '300', '--json']
+  for (const separateRemote of [false, true]) {
+    const calls: string[][] = []
+    const result = await readBoardWorktreePs('orca', new AbortController().signal, async (_cli, args) => {
+      calls.push(args)
+      if (args.includes('--environment')) return { result: {
+        worktrees: remote.map(row => ({ ...row, hostId: 'local' })), hostScope: { hostIds: ['local'] }
+      } }
+      return { result: {
+        worktrees: separateRemote ? local : [...local, ...remote],
+        hostScope: { hostIds: separateRemote ? ['local'] : ['local', hostId], omittedHostIds: separateRemote ? [hostId] : [] }
+      } }
+    }) as { worktrees: Record<string, unknown>[] }
+    assert.deepEqual(calls, separateRemote ? [baseArgs, [...baseArgs, '--environment', 'paired']] : [baseArgs])
+    assert.deepEqual(result.worktrees.slice(0, local.length), local)
+    assert.equal(result.worktrees.length, local.length + remote.length)
+    const collected = result.worktrees.slice(local.length)
+    assert.deepEqual(collected[0], { ...remote[0], bot: 'Paired Bot' })
+    assert.deepEqual(collected.slice(1), remote.slice(1))
+    assert.equal(Object.hasOwn(remote[0], 'bot'), false)
+  }
+})
+
 test('board and overview collect remote worktree Chat without a terminal or a local session link', async () => {
   const hostId = 'runtime:paired'
   const workspacePath = '/srv/project/worktrees/feature'
@@ -1998,6 +2040,76 @@ test('board and overview collect remote worktree Chat without a terminal or a lo
     } finally {
       await worker.deactivate()
     }
+  }
+})
+
+test('board attaches cross-store worktrees to their local Bot home', async () => {
+  const hostId = 'runtime:paired'
+  const botName = 'Paired Bot'
+  const botId = 'bot:' + botName
+  const home: Workspace = { id: 'folder:paired-bot-home', hostId: 'local', path: 'C:/bots/paired', kind: 'folder', branch: null, name: botName }
+  const time = 2_000_000
+  const remoteRow = (id: string, workspaceKey: string, botOwned = true) => ({
+    hostId: 'local', worktreeId: id, path: '/srv/project/' + id, displayName: id,
+    crossStoreParent: { parent: { workspaceKey, botOwned } },
+    agents: [{ orcaSessionId: id + '-chat', agentType: 'claude', state: 'working', updatedAt: time }]
+  })
+  const managed = Array.from({ length: 6 }, (_, i) => remoteRow('checkout-' + (i + 1), home.id))
+  const standalone = [remoteRow('missing-home', 'folder:unknown'), remoteRow('parent-not-bot-owned', home.id, false)]
+  const remoteAgents: LiveAgentInfo[] = [...managed, ...standalone].map(row => ({
+    orcaSessionId: row.worktreeId + '-chat', hostId, workspaceId: row.worktreeId, kind: 'terminal', agent: 'claude',
+    state: 'working', worktreeId: row.worktreeId, workspace: row.displayName, workspacePath: row.path,
+    paneKey: null, terminalId: row.worktreeId + '-terminal', title: row.displayName, updatedAt: time
+  }))
+  const { worker, host } = await createFixture({
+    now: () => time,
+    workspaces: [...workspaces, home],
+    liveAgents: remoteAgents,
+    results: { 'workspace.open': { opened: true } },
+    boardWindow: fakeBoardWindowController().controller,
+    async execBoardJson(_cli, args) {
+      if (args[0] === 'orchestration') return { result: { workers: [] } }
+      if (args.includes('--environment')) return { result: { worktrees: [...managed, ...standalone] } }
+      return { result: {
+        worktrees: [{ hostId: home.hostId, worktreeId: home.id, path: home.path, botHome: true, bot: botName }],
+        hostScope: { hostIds: ['local'], omittedHostIds: [hostId] }
+      } }
+    }
+  })
+  try {
+    for (const scope of ['active', 'all']) {
+      const board = await worker.request('board.getState', { scope })
+      assertJsonResponse(board)
+      const bot = board.bots.find((row: any) => row.id === botId)
+      const sessions = board.sessions.filter((row: any) => row.hostId === hostId)
+      assert.equal(sessions.length, 8)
+      assert.equal(bot?.homeWorktreeId, home.id)
+      assert.equal(bot?.botFolder, home.path)
+      assert.equal(bot?.hostId, 'local')
+      assert.equal(bot?.managedWorktreeCount, 6)
+      assert.equal(bot?.runningCount, 6)
+      for (const { worktreeId } of managed) {
+        const tree = board.managedWorktrees.find((row: any) => row.worktreeId === worktreeId)
+        assert.equal(tree?.botName, botName)
+        assert.equal(tree?.rootId, botId)
+        assert.equal(tree?.parentBotId, botId)
+        assert.equal(tree?.hostId, hostId)
+        assert.equal(tree?.runningCount, 1)
+        const session = board.sessions.find((row: any) => row.orcaSessionId === worktreeId + '-chat')
+        assert.equal(session?.worktreeNodeId, tree.id)
+        assert.equal(session?.botName, botName)
+        assert.equal(session?.rootId, botId)
+      }
+      assert.deepEqual(board.standaloneWorktrees.map((row: any) => row.worktreeId).sort(),
+        standalone.map(row => row.worktreeId).sort())
+      assert.equal(board.managedWorktrees.length, 6)
+    }
+
+    const opened = await worker.request('board.openNode', { kind: 'bot', id: botId })
+    assert.equal(opened.mode, 'opened_workspace')
+    assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: home.id }])
+  } finally {
+    await worker.deactivate()
   }
 })
 

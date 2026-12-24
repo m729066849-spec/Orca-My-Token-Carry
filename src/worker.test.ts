@@ -336,6 +336,13 @@ function fakeBoardWindowController(): { controller: BoardWindowController; calls
   return { controller, calls, get hotkey() { return hotkey }, resize(width) { update({ width }) } }
 }
 
+function assertJsonResponse(value: unknown, path = '$'): void {
+  assert.notEqual(value, undefined, path)
+  if (typeof value === 'number') assert.ok(Number.isFinite(value), path)
+  if (value === null || typeof value !== 'object') return
+  for (const [key, entry] of Object.entries(value)) assertJsonResponse(entry, `${path}.${key}`)
+}
+
 async function createFixture(options?: {
   raw?: Measurement[]
   extraHistory?: HistorySession[]
@@ -351,6 +358,7 @@ async function createFixture(options?: {
   now?: () => number
   onScan?: () => Measurement[] | Promise<Measurement[]>
   workspaces?: Workspace[]
+  bots?: { id: string; name: string; avatarRevision?: number }[]
   results?: Record<string, unknown>
   storage?: Record<string, JsonValue>
   settings?: Record<string, JsonValue>
@@ -423,6 +431,11 @@ async function createFixture(options?: {
   const analysisHome = await mkdtemp(join(tmpdir(), 'omcz-worker-'))
   const orcaBotsDir = join(analysisHome, 'bots')
   await mkdir(orcaBotsDir)
+  for (const bot of options?.bots ?? []) {
+    const folder = join(orcaBotsDir, bot.id)
+    await mkdir(folder)
+    await writeFile(join(folder, 'bot.json'), JSON.stringify(bot))
+  }
   const ownsCodexDir = options?.codexConfigPath === undefined
   const codexConfigPath = options?.codexConfigPath ?? join(await mkdtemp(join(tmpdir(), 'omtc-codex-')), 'config.toml')
   let runtime!: ReturnType<typeof main.createWorker>
@@ -1913,6 +1926,7 @@ test('board and overview collect remote worktree Chat without a terminal or a lo
       links: new Map([[nativeId, chatLink(sharedId, nativeId)]]),
       liveAgents: [{ ...liveChat(sharedId, 'claude'), updatedAt: time }],
       workspaces: includeRemote ? [...workspaces, remoteWorkspace] : workspaces,
+      bots: [{ id: 'local-bot', name: 'Local Bot', avatarRevision: 4 }, { id: 'paired-bot', name: 'Paired Bot' }],
       results: {
         'agents.list': (params?: { workspaceId?: string }) => ({ agents: params?.workspaceId === worktreeId
           ? [{ sessionId: sharedId.toUpperCase(), terminalId: null, agent: 'claude', title: 'Host session', state: 'done', stateStartedAt: time - 1 }]
@@ -1928,11 +1942,16 @@ test('board and overview collect remote worktree Chat without a terminal or a lo
           assert.equal(args[args.indexOf('--environment') + 1], 'paired')
           return { result: { hostScope: { hostIds: ['local'] }, worktrees: [remoteRow] } }
         }
-        return { result: { worktrees: [], hostScope: { hostIds: ['local'], omittedHostIds: includeRemote ? [hostId] : [] } } }
+        return { result: {
+          worktrees: [{ hostId: 'local', worktreeId: workspaces[0].id, path: workspaces[0].path, bot: 'Local Bot' }],
+          hostScope: { hostIds: ['local'], omittedHostIds: includeRemote ? [hostId] : [] }
+        } }
       }
     })
     try {
-      const { sessions } = await worker.request('dispatch.get')
+      const page = await worker.request('dispatch.get', { pageSize: 5 })
+      assertJsonResponse(page)
+      const { sessions } = page
       const remote = sessions.filter((row: any) => row.hostId === hostId)
       assert.equal(remote.length, includeRemote ? 2 : 0)
       assert.equal(sessions.length, includeRemote ? 3 : 1)
@@ -1946,13 +1965,19 @@ test('board and overview collect remote worktree Chat without a terminal or a lo
         assert.equal(entry.terminalId, null)
         assert.equal(entry.targetable, false)
         assert.ok(entry.targetReason)
+        assert.equal(Object.hasOwn(entry, 'tpsPrecision'), false)
       }
 
       for (const scope of ['active', 'all']) {
         const board = await worker.request('board.getState', { scope })
+        assertJsonResponse(board)
         assert.equal(board.sessions.length, includeRemote ? 3 : 1)
+        assert.equal(board.bots.find((bot: any) => bot.botName === 'Local Bot')?.avatarRevision, 4)
         assert.equal(board.sessions.find((row: any) => row.hostId === 'local')?.boardStatus, 'running')
         if (!includeRemote) continue
+        const remoteBot = board.bots.find((bot: any) => bot.botName === 'Paired Bot')
+        assert.ok(remoteBot)
+        assert.equal(Object.hasOwn(remoteBot, 'avatarRevision'), false)
         const tree = board.managedWorktrees.find((row: any) => row.hostId === hostId)
         assert.equal(tree?.id, 'worktree:' + hostId + ':' + worktreeId)
         assert.equal(tree?.workspacePath, workspacePath)

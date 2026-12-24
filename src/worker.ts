@@ -618,7 +618,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       bot.mascotId = avatar.mascotId
       bot.avatarColor = avatar.color
       bot.avatarOutfit = avatar.outfit
-      bot.avatarRevision = avatar.revision
+      if (avatar.revision !== undefined) bot.avatarRevision = avatar.revision
     }
     snapshot.tpsGaugeMax = globalSettings.tpsGaugeMax
     snapshot.refetchHotMultiplier = globalSettings.refetchHotMultiplier

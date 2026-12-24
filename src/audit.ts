@@ -1683,7 +1683,7 @@ export function assembleLedger(
       pendingToolCalls,
       awaitingAgentReply,
       safePoint,
-      fileMtimeMs: measurement?.fileMtimeMs,
+      ...(measurement?.fileMtimeMs !== undefined ? { fileMtimeMs: measurement.fileMtimeMs } : {}),
       running,
       workspaceId,
       workspacePath: sessionWorkspacePath,
@@ -1716,7 +1716,7 @@ export function assembleLedger(
       netLlmDurationMs: measurement?.netLlmDurationMs ?? 0,
       tpsOutputTokens: measurement?.tpsOutputTokens ?? 0,
       strippedToolDurationMs: measurement?.strippedToolDurationMs ?? 0,
-      tpsPrecision: measurement ? (agent === 'antigravity' ? 'estimated' : 'measured') : undefined,
+      ...(measurement ? { tpsPrecision: agent === 'antigravity' ? 'estimated' as const : 'measured' as const } : {}),
       activeHopStartedAt: measurement?.activeHopStartedAt ?? null,
       activeHopIndex: measurement?.activeHopIndex ?? null,
       ...(measurement?.claudeMessageUsage

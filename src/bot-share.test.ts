@@ -473,9 +473,9 @@ test('SSE sends a 25 second heartbeat and closes its interval with the visitor',
   assert.equal(sse.text(), text)
 })
 
-async function rawRequest(port: number, host?: string, origin?: string, method = 'GET') {
+async function rawRequest(port: number, host?: string, origin?: string, method = 'GET', path = '/share/api/sessions') {
   return new Promise<{ status: number; cors?: string | string[] }>((resolve, reject) => {
-    const req = request({ host: '127.0.0.1', port, path: '/share/api/sessions', method, setHost: false, agent: false,
+    const req = request({ host: '127.0.0.1', port, path, method, setHost: false, agent: false,
       headers: { ...(host === undefined ? {} : { Host: host }), ...(origin ? { Origin: origin } : {}) } }, res => {
       res.resume()
       res.once('end', () => resolve({ status: res.statusCode!, cors: res.headers['access-control-allow-origin'] }))
@@ -506,14 +506,30 @@ test('exact Host and Origin allowlists include actual ports and separate session
     assert.throws(() => new BotShareServer({ ...options, origin }).listen())
   }
   for (const port of [0, -1, 65536, 1.5]) assert.throws(() => new BotShareServer({ ...options, lan: true, port, origin: 'https://share.test' }).listen())
-  assert.throws(() => new BotShareServer({ ...options, lan: true, port: 12345 }).listen())
+})
+
+test('LAN sharing needs a fixed port and accepts local hosts without a configured Origin', async t => {
+  const f = await httpFixture(t)
+  const options = { lan: true, origin: '', store: f.store, connection: f.connection as never, botId: 'bot-one' }
+  assert.throws(() => new BotShareServer({ ...options, port: 0 }).listen(), /LAN sharing requires a fixed port$/)
   await f.server.close()
-  const lan = new BotShareServer({ ...options, lan: true, port: f.port, origin: 'https://share.test' })
+  const lan = new BotShareServer({ ...options, port: f.port })
   t.after(() => lan.close())
   await lan.listen()
+  const host = '127.0.0.1:' + f.port
+  assert.equal((await rawRequest(f.port, host, undefined, 'GET', '/share')).status, 200)
+  assert.equal((await rawRequest(f.port, host, 'http://' + host)).status, 401)
+  assert.equal((await rawRequest(f.port, 'outside.test:' + f.port)).status, 403)
+  assert.equal((await rawRequest(f.port)).status, 403)
+  assert.equal((await rawRequest(f.port, host, 'https://outside.test')).status, 403)
+  const preflight = await rawRequest(f.port, host, 'http://' + host, 'OPTIONS')
+  assert.equal(preflight.status, 405)
+  assert.equal(preflight.cors, undefined)
   for (const entries of Object.values(networkInterfaces())) for (const entry of entries || []) if (!entry.internal) {
     const address = entry.family === 'IPv6' ? '[' + entry.address + ']' : entry.address
-    assert.equal((await rawRequest(f.port, address + ':' + f.port)).status, 401)
+    const lanHost = address + ':' + f.port
+    assert.equal((await rawRequest(f.port, lanHost, 'http://' + lanHost)).status, 401)
+    assert.equal((await rawRequest(f.port, lanHost, 'https://outside.test')).status, 403)
   }
 })
 
@@ -696,6 +712,59 @@ test('pairing while disabled saves the mock device without starting a listener',
   assert.deepEqual(status.bots, [])
   assert.equal(starts, 0)
   assert.deepEqual(await new BotShareStore(dir).readDevice(), mockDevice)
+})
+
+test('pairing saves the device and reports listener failures while pairing failures still reject', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'omtc-share-pair-'))
+  const settings = { ...defaultShareSettings, botShareEnabled: true, botShareBotId: 'bot-one', botShareLanEnabled: true }
+  const connection = new MockConnection()
+  const pairRuntime = t.mock.fn(async (): Promise<typeof mockDevice> => { throw new Error('Pairing unavailable') })
+  const changed: Array<{ paired: boolean; running: boolean; error: string | null }> = []
+  const controller = createBotShareController({ dataDir: dir, settings: () => settings, pairRuntime,
+    listBots: async () => [], createConnection: () => connection as never, onChanged: status => changed.push(status) })
+  t.after(async () => { await controller.dispose(); await rm(dir, { recursive: true, force: true }) })
+  const store = new BotShareStore(dir)
+  await assert.rejects(controller.pair(), /Pairing unavailable/)
+  assert.equal(await store.readDevice(), null)
+  assert.equal((await controller.getStatus()).paired, false)
+  pairRuntime.mock.mockImplementation(async () => mockDevice)
+  const status = await controller.pair()
+  assert.equal(status.paired, true)
+  assert.equal(status.running, false)
+  assert.equal(status.connected, false)
+  assert.equal(status.error, 'LAN sharing requires a fixed port')
+  assert.deepEqual(await store.readDevice(), mockDevice)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(changed.at(-1)?.paired, true)
+  assert.equal(changed.at(-1)?.error, status.error)
+})
+
+test('LAN controller publishes a local IPv4 visitor URL without a configured Origin', async t => {
+  const f = await httpFixture(t)
+  await f.server.close()
+  const settings = { ...defaultShareSettings, botShareEnabled: true, botShareBotId: 'bot-one', botShareLanEnabled: true, botSharePort: f.port }
+  const controller = createBotShareController({ dataDir: f.dir, settings: () => settings, pairRuntime: async () => mockDevice,
+    listBots: async () => [], createConnection: () => new MockConnection() as never })
+  t.after(() => controller.dispose())
+  const status = await controller.pair()
+  const addresses = Object.values(networkInterfaces()).flatMap(entries => entries || [])
+    .filter(entry => !entry.internal && entry.family === 'IPv4').map(entry => entry.address)
+  const privateAddresses = addresses.filter(ip => /^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(ip))
+  const host = privateAddresses[0] ?? addresses[0] ?? '127.0.0.1'
+  assert.equal(status.paired, true)
+  assert.equal(status.running, true)
+  assert.equal(status.error, null)
+  assert.equal(status.address, 'http://' + host + ':' + f.port)
+  assert.equal(status.bind, '0.0.0.0')
+  const created = await controller.createVisitor('LAN visitor')
+  assert.equal(created.url, status.address + '/share/?token=' + created.token)
+  const response = await fetch(status.address + '/share')
+  assert.equal(response.status, 200)
+  const configured = await controller.onSettingsChanged({ ...settings, botSharePublicOrigin: 'https://share.test, http://share-two.test:8080' })
+  assert.equal(configured.address, 'https://share.test')
+  assert.equal(configured.bind, '0.0.0.0')
+  const configuredVisitor = await controller.createVisitor('configured visitor')
+  assert.equal(configuredVisitor.url, 'https://share.test/share/?token=' + configuredVisitor.token)
 })
 
 test('unrelated settings do not restart sharing and controller status, reconnect and revocation stay wired', async t => {

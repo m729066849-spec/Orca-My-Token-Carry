@@ -1,3 +1,4 @@
+import { networkInterfaces } from 'node:os'
 import { resolvePluginDataPaths } from './plugin-data-paths.mjs'
 import { BotShareStore, type BotShareDevice } from './bot-share-store.ts'
 import { BotShareServer, type BotShareServerOptions } from './bot-share-server.ts'
@@ -94,6 +95,16 @@ export function createBotShareController(options: BotShareControllerOptions) {
   }
   async function getStatus(): Promise<BotShareStatus> {
     const address = server?.address() as { port: number } | null | undefined
+    let publicAddress = address ? 'http://127.0.0.1:' + address.port : null
+    if (address && settings.botShareLanEnabled) {
+      publicAddress = settings.botSharePublicOrigin.split(',')[0]!.trim()
+      if (!publicAddress) {
+        const addresses = Object.values(networkInterfaces()).flatMap(entries => entries || [])
+          .filter(entry => !entry.internal && entry.family === 'IPv4').map(entry => entry.address)
+        const host = addresses.find(ip => /^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(ip)) ?? addresses[0] ?? '127.0.0.1'
+        publicAddress = 'http://' + host + ':' + address.port
+      }
+    }
     let bots: BotShareBot[] = []
     if (connection?.ready) try {
       bots = projectBotList(await connection.request('bots.list'))
@@ -104,7 +115,7 @@ export function createBotShareController(options: BotShareControllerOptions) {
     return {
       enabled: settings.botShareEnabled, running: Boolean(address), connected: connection?.ready === true,
       paired: device !== null, botId: settings.botShareBotId,
-      address: address ? (settings.botShareLanEnabled ? settings.botSharePublicOrigin.split(',')[0]!.trim() : 'http://127.0.0.1:' + address.port) : null,
+      address: publicAddress,
       bind: address ? (settings.botShareLanEnabled ? '0.0.0.0' : '127.0.0.1') : null,
       port: address?.port ?? null, error, bots, visitors: await store.listVisitors()
     }
@@ -139,8 +150,13 @@ export function createBotShareController(options: BotShareControllerOptions) {
       const paired = await (options.pairRuntime ?? pairRuntime)()
       await store.saveDevice(paired)
       device = paired
-      if (settings.botShareEnabled && settings.botShareBotId) await start()
-      error = null
+      try {
+        if (settings.botShareEnabled && settings.botShareBotId) await start()
+        error = null
+      } catch (cause) {
+        error = cause instanceof Error ? cause.message : 'Sharing service could not start'
+        await stop()
+      }
       emit()
       return getStatus()
     }),

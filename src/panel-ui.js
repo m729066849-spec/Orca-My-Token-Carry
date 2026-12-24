@@ -3807,7 +3807,7 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
       </div>
       <div class="settings-toggle-list">
         ${toggle('botShareEnabled', '启用 Bot 外部共享', '默认关闭；默认仅监听 127.0.0.1，外部网页凭访客链接访问选定 Bot')}
-        ${toggle('botShareLanEnabled', '允许局域网访问 (0.0.0.0)', '需固定非 0 端口并配置 Origin 白名单；勿直接暴露公网')}
+        ${toggle('botShareLanEnabled', '允许局域网访问 (0.0.0.0)', '需固定非 0 端口，Origin 白名单可选，勿直接暴露公网')}
       </div>
       <div class="settings-num-grid">${numField('botSharePort', '回环监听端口', 'TCP', 0, 65535)}</div>
       <label class="bot-share-field">
@@ -3936,10 +3936,13 @@ async function runBotShareAction(view, action, id) {
       if (typeof result?.url !== 'string' || !result.url) throw new Error('Missing visitor URL')
       if (state.settingsOpen) share.link = { url: result.url, id: result.visitor?.id }
     } else if (action === 'revokeVisitor' && result !== true) throw new Error('Visitor was not revoked')
-    showToast({ pair: '本机设备已配对', revoke: '共享设备已撤销', addVisitor: '访客链接已生成', revokeVisitor: '访客链接已撤销' }[action])
+    if (action === 'pair' && result?.error) showToast(`已配对，但服务未启动：${result.error}`, 'err')
+    else showToast({ pair: '本机设备已配对', revoke: '共享设备已撤销', addVisitor: '访客链接已生成', revokeVisitor: '访客链接已撤销' }[action])
     await fetchBotShareStatus()
-  } catch {
-    showToast({ pair: '自动配对失败', revoke: '设备撤销失败', addVisitor: '访客链接生成失败', revokeVisitor: '访客撤销失败', copy: '复制访客链接失败' }[action] || '共享操作失败', 'err')
+  } catch (cause) {
+    const msg = cause?.message || String(cause)
+    const label = { pair: '自动配对失败', revoke: '设备撤销失败', addVisitor: '访客链接生成失败', revokeVisitor: '访客撤销失败', copy: '复制访客链接失败' }[action] || '共享操作失败'
+    showToast(`${label}：${msg}`, 'err')
     await fetchBotShareStatus()
   } finally {
     share.busy = ''

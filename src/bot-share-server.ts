@@ -60,7 +60,7 @@ export class BotShareServer {
     if (!Number.isInteger(this.options.port) || this.options.port < 0 || this.options.port > 65535) throw new Error('Invalid sharing port')
     this.closed = false
     this.allowedOrigins.clear()
-    if (this.options.lan && (this.options.port === 0 || !this.options.origin.trim())) throw new Error('LAN sharing requires a fixed port and Origin')
+    if (this.options.lan && this.options.port === 0) throw new Error('LAN sharing requires a fixed port')
     if (this.options.origin.trim()) for (const value of this.options.origin.split(',').map(origin => origin.trim())) {
       const origin = new URL(value)
       if (!['http:', 'https:'].includes(origin.protocol) || origin.origin !== value || origin.username || origin.password || value.includes('*')) throw new Error('Invalid sharing Origin')

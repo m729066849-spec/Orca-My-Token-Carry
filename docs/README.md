@@ -1,4 +1,10 @@
-# omtc v0.9.8
+# omtc v0.9.9
+
+## v0.9.9
+
+- Bot 外部共享：在 omtc 设置页新增「Bot 外部共享」卡片，零新增 capability/panel/command（仅追加 5 项 settings，默认关闭、默认仅监听 127.0.0.1，可选 0.0.0.0 局域网与 Origin 白名单）。
+- 零第三方依赖 E2EE v2（AES-256-GCM）WS 6768 客户端、命名管道自动自配对与设备管理、独立 `omtc_share_session` Cookie 的 HTTP/SSE 网关与访客会话 SPA（流式 `textAppend`/`toolOutputAppend` 合并、模型/effort、图片分块上传、Items 决策卡直答、Workers 状态、沙箱预览）。
+- 补充运行时 Bot 列表回退（未就绪时走命名管道）、局域网无 Origin 启动支持与自动访问地址，以及 231+ 项离线测试。
 
 ## v0.9.8
 

@@ -545,12 +545,10 @@
       if (!fromState && nextHidden !== boardHiddenByHost) void load()
       return false
     }
-    const wasHidden = boardHiddenByHost || !snapshot
     revision = data.revision ?? revision
     cfg=data.oceanSettings||data.globalSettings||cfg
     boardHiddenByHost = nextHidden
     if (boardHiddenByHost) cancelRepaint()
-    if (wasHidden && !boardHiddenByHost) { age = 0; cycle = 0; oceanFiberCenterX = 0 }
     canvas.classList.toggle('paused',boardHiddenByHost||document.hidden)
     return true
   }
@@ -593,7 +591,18 @@
     if(!raf)raf=requestAnimationFrame(tick)
   }
   const ctx = edges.getContext('2d')
-  let edgeFrame, flows = []
+  let edgeFrame, flows = [], edgeClock = 0, edgeStamp = 0
+  // Accumulate only active flow time so pause/resume keeps dot phase continuous.
+  function edgeFreeze(now = performance.now()) {
+    if (edgeStamp) { edgeClock += now - edgeStamp; edgeStamp = 0 }
+    return edgeClock
+  }
+  function edgeTime(now = performance.now()) {
+    if (boardHiddenByHost || document.hidden) return edgeFreeze(now)
+    if (!edgeStamp) edgeStamp = now
+    else { edgeClock += now - edgeStamp; edgeStamp = now }
+    return edgeClock
+  }
   function traceEdge({ parent, node, lane }) {
     if (direction === 'lr') {
       const x = parent.x + parent.width, y = parent.y + parent.height / 2
@@ -681,7 +690,7 @@
         }
       }
     }
-    if (active.length && !boardHiddenByHost && !document.hidden) edgeFrame = setTimeout(() => paintEdges(performance.now()), 50)
+    if (active.length && !boardHiddenByHost && !document.hidden) edgeFrame = setTimeout(() => paintEdges(edgeTime()), 50)
   }
 
   const icon = kind => kind === 'bot' ? '<svg viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2m16 0h2m-13-1v2m6-2v2"/></svg>' : '<svg viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 9h18"/></svg>'
@@ -937,7 +946,7 @@
   }
 
   function tickElapsed() {
-    if (!snapshot || document.hidden) return
+    if (!snapshot || document.hidden || boardHiddenByHost) return
     const now = Date.now()
     for (const [node, row] of clocks) {
       let seconds
@@ -1047,7 +1056,7 @@
       const top = Math.min(parent.y, node.y) - 120, bottom = Math.max(parent.y + parent.height, node.y + node.height) + 120
       return right >= box.left && left <= box.right && bottom >= box.top && top <= box.bottom
     })
-    paintEdges(performance.now())
+    paintEdges(edgeTime())
     readout.value = Math.round(scale * 100) + '%'
     canvas.style.backgroundPosition = panX + 'px ' + panY + 'px'
     applyHoverHighlight()
@@ -1230,7 +1239,7 @@
     hoveredWorktreeIds = new Set(hover.ids)
     hoverTone = hover.tone
     applyHoverHighlight()
-    if (layout) paintEdges(performance.now())
+    if (layout) paintEdges(edgeTime())
   })
   nodes.addEventListener('pointerout', event => {
     if (!hoveredWorktreeIds) return
@@ -1240,7 +1249,7 @@
     hoveredWorktreeIds = undefined
     hoverTone = undefined
     applyHoverHighlight()
-    if (layout) paintEdges(performance.now())
+    if (layout) paintEdges(edgeTime())
   })
   document.addEventListener('keydown', event => {
     if (event.key !== 'Enter' && event.key !== ' ') return
@@ -1362,6 +1371,8 @@
     clearInterval(timer)
     timer = undefined
     clearTimeout(edgeFrame)
+    edgeFrame = undefined
+    if (boardHiddenByHost || document.hidden) edgeFreeze()
     canvas.classList.toggle('paused', boardHiddenByHost || document.hidden)
     hubCard?.el.classList.toggle('paused', boardHiddenByHost || document.hidden)
     syncRhythm()

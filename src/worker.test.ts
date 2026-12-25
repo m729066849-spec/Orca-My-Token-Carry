@@ -9943,6 +9943,90 @@ test('ocean scheduler releases its buffer, suspends on host hide and reuses the 
   assert.ok(api.apply(data).raf && cv.width > 1)
 })
 
+test('ocean pauses on hide and resumes from the paused phase without a dt jump', () => {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const engine = source.slice(source.indexOf('const cv='), source.indexOf('const ctx = edges'))
+  let pending = 0
+  const context = new Proxy({ createLinearGradient() { return { addColorStop() {} } } }, {
+    get: (obj, key) => Reflect.get(obj, key) ?? (() => {})
+  })
+  const cv = { width: 300, height: 150, getContext: () => context }
+  const document = { hidden: false, querySelector: () => cv }
+  const snapshot = { orcaHub: { runningCount: 2, waitingCount: 0, totalActiveTps: 125 } }
+  const classList = { paused: false, toggle(_: string, value: boolean) { classList.paused = value } }
+  const api = runInNewContext(engine + `
+    W=3840; H=2160
+    ;({ tick, apply(data) { presentation(data); ocean(); return { raf, period } },
+      state: () => ({ raf, last, due, t, age, cycle, oceanFiberCenterX, speed }) })
+  `, {
+    document, snapshot, cancelRepaint() {}, devicePixelRatio: 2, panX: 0, panY: 0, canvas: { classList },
+    requestAnimationFrame() { return ++pending }, cancelAnimationFrame(id: number) { if (id) pending-- }
+  })
+  const data = { globalSettings: { ...DEFAULT_GLOBAL_SETTINGS }, windowState: { visible: true }, revision: 1 }
+  api.apply(data)
+  let now = 1000
+  for (let i = 0; i < 600; i++) { pending--; now += 1000 / 60; api.tick(now) }
+  const before = api.state()
+  assert.ok(before.age > 0 && before.cycle > 0 && before.t > 0 && before.oceanFiberCenterX > 0)
+  assert.equal(classList.paused, false)
+  assert.equal(api.apply({ ...data, windowState: { visible: false }, revision: 2 }).raf, 0)
+  assert.equal(classList.paused, true)
+  const paused = api.state()
+  assert.deepEqual([paused.age, paused.cycle, paused.t, paused.speed, paused.oceanFiberCenterX],
+    [before.age, before.cycle, before.t, before.speed, before.oceanFiberCenterX])
+  assert.equal(paused.last, 0)
+  assert.ok(api.apply({ ...data, windowState: { visible: true }, revision: 3 }).raf > 0)
+  assert.equal(classList.paused, false)
+  const resumed = api.state()
+  assert.deepEqual([resumed.age, resumed.cycle, resumed.t, resumed.speed, resumed.oceanFiberCenterX],
+    [before.age, before.cycle, before.t, before.speed, before.oceanFiberCenterX])
+  pending--; now += 600_000; api.tick(now)
+  const first = api.state()
+  assert.deepEqual([first.age, first.cycle, first.t], [before.age, before.cycle, before.t])
+  assert.equal(first.last, now)
+  pending--; now += 1000 / 60; api.tick(now)
+  pending--; now += 1000 / 60; api.tick(now)
+  const next = api.state()
+  assert.ok(next.age > before.age && next.age - before.age < .1)
+  assert.ok(next.t > before.t && next.t - before.t < .1)
+})
+
+test('edge flow phase pauses with the board and resumes continuously', () => {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const slice = source.slice(source.indexOf('const ctx = edges'), source.indexOf('const icon = kind =>'))
+  const timers = new Set<() => void>()
+  const context = new Proxy({}, {
+    get: (obj, key) => Reflect.get(obj, key) ?? (() => {}),
+    set: (obj: any, key: string, value: any) => { obj[key] = value; return true }
+  })
+  const sandbox: any = {
+    edges: { width: 0, height: 0, getContext: () => context }, window: { devicePixelRatio: 1 },
+    canvas: { clientHeight: 800, getBoundingClientRect: () => ({ left: 0, top: 0 }) }, document: { hidden: false },
+    boardHiddenByHost: false, direction: 'lr', scale: 1, panX: 0, panY: 0, hoveredWorktreeIds: undefined, hoverTone: undefined,
+    layout: { output: [] }, cards: new Map(), hubCard: undefined,
+    setTimeout(fn: () => void) { timers.add(fn); return fn }, clearTimeout(fn: () => void) { timers.delete(fn) }
+  }
+  const api = runInNewContext(slice + '\n;({ edgeTime, edgeFreeze })', sandbox)
+  assert.equal(api.edgeTime(1000), 0)
+  assert.equal(api.edgeTime(1100), 100)
+  sandbox.boardHiddenByHost = true
+  assert.equal(api.edgeFreeze(1150), 150)
+  assert.equal(api.edgeTime(60_000), 150)
+  sandbox.boardHiddenByHost = false
+  assert.equal(api.edgeTime(120_000), 150)
+  assert.equal(api.edgeTime(120_050), 200)
+  sandbox.document.hidden = true
+  assert.equal(api.edgeFreeze(120_075), 225)
+  assert.equal(api.edgeTime(500_000), 225)
+  sandbox.document.hidden = false
+  assert.equal(api.edgeTime(600_000), 225)
+  assert.equal(api.edgeTime(600_025), 250)
+  assert.equal(source.includes('paintEdges(performance.now())'), false)
+  assert.equal((source.match(/paintEdges\(edgeTime\(\)\)/g) || []).length, 4)
+  assert.match(source, /setTimeout\(\(\) => paintEdges\(edgeTime\(\)\), 50\)/)
+  assert.match(source, /if \(boardHiddenByHost \|\| document\.hidden\) edgeFreeze\(\)/)
+})
+
 test('ocean is a passive grayscale layer below the four-level board', () => {
   const html = readFileSync('src/board.html', 'utf8')
   assert.match(html, /board-viewport[\s\S]*<canvas class="board-ocean" aria-hidden="true"><\/canvas>\s*<canvas class="board-edges"[\s\S]*id="board-nodes"/)
@@ -10295,6 +10379,34 @@ test('board repaints existing layouts without reloading, losing user view or unl
   assert.equal(api.view(), view)
   assert.equal(calls.loads, 0)
   assert.equal(calls.fits, 1)
+})
+
+test('board hide and restore keeps viewport, layout and timers suspended without refitting', () => {
+  const { api, data, calls, timers, step, present, document, callbacks } = boardViewportFixture()
+  api.render(data(true, 0))
+  assert.equal(calls.fits, 1)
+  api.move()
+  const view = api.view(), layout = api.state().layout
+  present(data(false, 1))
+  assert.equal(api.state().boardHiddenByHost, true)
+  assert.equal(timers.size, 0)
+  present(data(true, 2))
+  assert.equal(api.state().boardHiddenByHost, false)
+  step()
+  assert.equal(calls.fits, 1)
+  assert.equal(calls.loads, 0)
+  assert.equal(api.state().layout, layout)
+  assert.equal(api.view(), view)
+  document.hidden = true
+  callbacks.visibilitychange!()
+  assert.equal(timers.size, 0)
+  document.hidden = false
+  callbacks.visibilitychange!()
+  step()
+  assert.equal(calls.fits, 1)
+  assert.equal(calls.loads, 0)
+  assert.equal(api.state().layout, layout)
+  assert.equal(api.view(), view)
 })
 
 test('board wake before presentation builds layout, then visibility and bounded retries restore painting', async () => {

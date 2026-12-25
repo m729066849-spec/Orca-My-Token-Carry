@@ -1279,7 +1279,13 @@
     const wasHidden = boardHiddenByHost
     presentation(data)
     syncTimer()
-    if (wasHidden && !boardHiddenByHost) void load()
+    if (wasHidden && !boardHiddenByHost && snapshot && !layout) {
+      if (fitPending && !userViewportDirty) fitToView()
+      else {
+        layout = buildLayout(snapshot, compactAt(scale), direction)
+        viewport()
+      }
+    }
   })
   plugin.on('board.changed', load)
   plugin.on('board.fit', fitToView)

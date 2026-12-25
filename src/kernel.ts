@@ -17,7 +17,7 @@ export type KernelBridge = {
   readInjectionScopeIndex(orcaDataDir?: string, options?: { force?: boolean }): InjectionScopeIndex
   lookupTerminalIdentitySync(terminalId: string, orcaDataDir?: string): TerminalIdentity
   botChatsOpen(orcaSessionId: string, botName: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }>
-  sendChatMessage(orcaSessionId: string, text: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }>
+  sendChatMessage(orcaSessionId: string, text: string, signal?: AbortSignal, environment?: string): Promise<{ ok: boolean; detail: string }>
 }
 
 export type TerminalIdentity = { kind: CallerIdentityKind; creatorSessionId?: string }
@@ -907,11 +907,11 @@ export function createKernelBridge(deps: KernelDeps = {}): KernelBridge {
         return { ok: false, detail: error instanceof Error ? error.message : '无法聚焦 Bot 对话' }
       }
     },
-    async sendChatMessage(orcaSessionId: string, text: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }> {
+    async sendChatMessage(orcaSessionId: string, text: string, signal?: AbortSignal, environment = 'local'): Promise<{ ok: boolean; detail: string }> {
       const cli = resolveOrcaCli()
       const target = orcaSessionId.startsWith('orca_session_id:') ? orcaSessionId : `orca_session_id:${orcaSessionId}`
       try {
-        const payload = await execute(cli, ['agent', 'send', target, text, '--environment', 'local', '--json'], 12_000, signal)
+        const payload = await execute(cli, ['agent', 'send', target, text, '--environment', environment, '--json'], 12_000, signal)
         if (payload.ok === false) return { ok: false, detail: cliError(payload) ?? 'Orca 未接受压缩指令' }
         return { ok: true, detail: '已提交压缩指令，忙碌时在当前轮结束后执行' }
       } catch (err) {

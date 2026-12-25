@@ -1,9 +1,9 @@
 import type { SessionRow } from './protocol'
 import { compactAgent } from './compact-rules'
 
-type Target = Pick<SessionRow, 'agent' | 'liveKind' | 'botName' | 'terminalId' | 'orcaSessionId'>
+type Target = Pick<SessionRow, 'agent' | 'liveKind' | 'botName' | 'terminalId' | 'orcaSessionId'> & { hostId?: string | null }
 
-export function planCompact({ agent, liveKind, botName, terminalId, orcaSessionId }: Target) {
+export function planCompact({ agent, liveKind, botName, terminalId, orcaSessionId, hostId }: Target) {
   const client = compactAgent(agent)
   if (liveKind === 'terminal' && terminalId && !botName) {
     return { transport: 'terminal', terminalId, text: '/compact', enter: true } as const
@@ -13,6 +13,7 @@ export function planCompact({ agent, liveKind, botName, terminalId, orcaSessionI
       transport: 'chat',
       target: 'orca_session_id:' + orcaSessionId,
       now: false,
+      ...(hostId && hostId !== 'local' ? { environment: hostId.replace(/^runtime:/, '') } : {}),
       text: '/compact'
     } as const
   }

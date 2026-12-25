@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import type { HostResult } from 'orca/host'
 import type { BotChatInfo } from './kernel'
 import type { SessionLink } from './session-links'
+import type { RemoteContext } from './remote-context'
 import { compactAgent, getRuleForAgent, waterlineTone, type CompactRulesByAgent } from './compact-rules'
 import {
   depthTiers,
@@ -1486,7 +1487,8 @@ export function assembleLedger(
   liveAgents: LiveAgentInfo[],
   config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'> & { compactRulesByAgent?: CompactRulesByAgent; minTurnsContextFloor?: number },
   links?: Map<string, SessionLink>,
-  botChats?: Map<string, BotChatInfo>
+  botChats?: Map<string, BotChatInfo>,
+  remoteContexts?: Map<string, RemoteContext>
 ): LedgerSession[] {
   const findWorkspace = workspaceLookup(workspaces)
   type Identity = {
@@ -1599,8 +1601,12 @@ export function assembleLedger(
     const knownTurns = measurement?.turns ?? aggregate?.turns
     const turns = knownTurns ?? Math.ceil((hist?.messageCount ?? 0) / 2)
     const estimatedTurns = knownTurns === undefined
-    const currentContext = measurement?.currentContext ?? null
-    const peakContext = measurement?.peakContext ?? currentContext
+    const remoteId = link?.orcaSessionId ?? live?.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live?.paneKey)
+    const remoteHost = workspaceObj?.hostId ?? hostId
+    const isRemote = Boolean(remoteHost && remoteHost !== 'local')
+    const remote = isRemote && remoteId ? remoteContexts?.get(hostSessionKey(remoteId, remoteHost)) : undefined
+    const currentContext = isRemote ? remote?.currentContext ?? null : measurement?.currentContext ?? null
+    const peakContext = isRemote ? Math.max(remote?.currentContext ?? 0, measurement?.peakContext ?? 0) : measurement?.peakContext ?? currentContext
     const measuredUsage = measurement?.totalTokens !== undefined && measurement.hasRecordedTokenUsage !== false
     const usage = measuredUsage ? measurement : aggregate?.totalTokens !== undefined ? aggregate : undefined
     const histUsage = object(hist)
@@ -1679,7 +1685,7 @@ export function assembleLedger(
       liveKind,
       liveState,
       isActivelyRunning,
-      lastAgentReplyAt: measurement?.lastAgentReplyAt || measurement?.fileMtimeMs || aggregate?.updatedAt || 0,
+      lastAgentReplyAt: Math.max(measurement?.lastAgentReplyAt || measurement?.fileMtimeMs || aggregate?.updatedAt || 0, remote?.updatedAt ?? 0),
       pendingToolCalls,
       awaitingAgentReply,
       safePoint,

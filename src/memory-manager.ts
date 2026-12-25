@@ -2040,14 +2040,19 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
     let abort: (() => void) | undefined
     const timer = setTimeout(() => controller.abort(), SESSION_RECHECK_TIMEOUT_MS)
     try {
-      const aborted = new Promise<never>((_, reject) => {
-        abort = () => reject(combinedSignal.reason)
+      const abortSentinel = Symbol('session-recheck-aborted')
+      const aborted = new Promise<typeof abortSentinel>(resolve => {
+        abort = () => resolve(abortSentinel)
         combinedSignal.addEventListener('abort', abort, { once: true })
       })
-      const safetyRequest = collector.collectSessionSafety(meta.sessionId, combinedSignal)
+      const safetyRequest = collector.collectSessionSafety(meta.sessionId, combinedSignal).then(
+        snapshot => ({ ok: true as const, snapshot }),
+        () => ({ ok: false as const })
+      )
       if (combinedSignal.aborted) return false
-      const snapshot = await Promise.race([safetyRequest, aborted])
-      if (combinedSignal.aborted || snapshot.workersHealthy === false) return false
+      const result = await Promise.race([safetyRequest, aborted])
+      if (result === abortSentinel || !result.ok || combinedSignal.aborted || result.snapshot.workersHealthy === false) return false
+      const snapshot = result.snapshot
       const safety = collectChatSafety(withLiveAudit(snapshot)).forSession(meta.sessionId, [item.worktreeId, item.worktreePath])
       return !safety.activeReason && (trigger !== 'auto_t1_pressure' ||
         hasAutoT1Silence(Math.max(meta.lastActivityAt ?? 0, safety.lastActivityAt), now()))
@@ -2517,7 +2522,7 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
     hydrate(raw) {
       storage = normalizeMemoryGovernanceStorage(raw)
       if (heavySnapshot) {
-        const built = buildItems(heavySnapshot, storage, processId, deps.hostContext?.())
+        const built = buildItems(withLiveAudit(heavySnapshot), storage, processId, deps.hostContext?.())
         execMeta = built.execMeta
         listeningProtectedPids = built.listeningProtectedPids
         applyItems(built.items, false, false)

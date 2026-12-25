@@ -6579,7 +6579,7 @@ test('memory T1 uses unfinished turns, local audit and the latest journal timest
 })
 
 test('memory T1 live recheck refuses changed state, new activity, and failed or aborted queries', async () => {
-  for (const change of ['working', 'new-event', 'workers-failed', 'exception', 'abort']) {
+  for (const change of ['working', 'new-event', 'workers-failed', 'exception', 'abort', 'async-abort']) {
     const controller = new AbortController()
     let reviewed = 0
     const fixture = memoryT1Fixture(['candidate'], deps => {
@@ -6591,6 +6591,12 @@ test('memory T1 live recheck refuses changed state, new activity, and failed or 
           controller.abort()
           assert.equal(signal?.aborted, true)
           return new Promise(() => {})
+        }
+        if (change === 'async-abort') {
+          setTimeout(() => controller.abort(), 0)
+          return new Promise((_, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+          })
         }
         return {
           agents: [{ ...fixture.agents[0], state: change === 'working' ? 'working' : 'done' }],

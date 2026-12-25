@@ -323,7 +323,6 @@ function sendText(res: ServerResponse, contentType: string, value: string): void
 
 const FROZEN_SSE_EVENTS = new Set([
   'state',
-  'board.presentation',
   'dispatch.changed',
   'guard.changed',
   'dispatch.config.changed',
@@ -346,6 +345,7 @@ export function createFloatingHttpServer(options: {
   events: EventFanout
   getWindowState(): FloatingWindowSnapshot
   shouldFreezeSse?: () => boolean
+  onClientReady?: () => void
   signal?: AbortSignal
 }) {
   const instanceTag = randomBytes(8).toString('hex')
@@ -410,6 +410,7 @@ export function createFloatingHttpServer(options: {
     })
     res.once('error', () => dropSse(res))
     writeEvent(res, 'ready', {})
+    try { options.onClientReady?.() } catch {}
     broadcastWindowState()
   }
 
@@ -878,11 +879,6 @@ public static class OmtcWindow {
     return CalculatePlacement(work, new RECT { Right = right, Top = top }, dpi, saved, x, y, height, resized);
   }
 
-  public static RECT PlaceAtAnchor(IntPtr host, int right, int top, int height, bool resized) {
-    IntPtr screen = MonitorFromWindow(host, 2);
-    return CalculatePlacement(MonitorInfo(screen), new RECT { Right = right, Top = top }, MonitorDpi(screen, host), false, 0, 0, height, resized);
-  }
-
   public static RECT CalculatePlacement(RECT work, RECT anchor, uint dpi, bool saved, int x, int y, int heightDip, bool resized) {
     int width = Scale(480, dpi);
     int available = Math.Max(1, work.Bottom - work.Top - (resized ? 0 : Scale(24, dpi)));
@@ -1037,7 +1033,7 @@ public static class OmtcWindow {
     throw error;
   }
 
-  public static void StartEdge(IntPtr job, string path, string args) {
+  public static uint StartEdge(IntPtr job, string path, string args) {
     var startup = new StartupInfo();
     startup.Size = Marshal.SizeOf(typeof(StartupInfo));
     // Request a hidden first show, then establish shell/frame styles before exposing the card.
@@ -1051,6 +1047,7 @@ public static class OmtcWindow {
     try {
       if (!AssignProcessToJobObject(job, process.Process) || ResumeThread(process.Thread) == UInt32.MaxValue)
         throw new Win32Exception();
+      return process.ProcessId;
     } catch {
       TerminateProcess(process.Process, 1);
       throw;
@@ -1224,7 +1221,7 @@ public sealed class OmtcHostWindow : IDisposable {
   public bool HasEdge { get { return OmtcWindow.IsWindow(edge); } }
   public bool HasEvents { get { return !events.IsEmpty; } }
   const uint WM_CLOSE = 0x0010;
-  void CloseFromChrome() { if (boardMode) events.Enqueue("manual-tuck"); else { Hide(); events.Enqueue("close"); } }
+  void CloseFromChrome() { if (boardMode) events.Enqueue("manual-tuck"); else { Hide(); events.Enqueue("tuck"); } }
   public void SlideOpen(OmtcWindow.RECT target) {
     int width = target.Right - target.Left;
     var initial = target;
@@ -1471,7 +1468,7 @@ public sealed class OmtcHostWindow : IDisposable {
     if (!OmtcWindow.GetWindowRect(edge, out outer) || !OmtcWindow.GetWindowRect(clip, out container)) return;
     if (outer.Left - container.Left != viewport.Left || outer.Top - container.Top != viewport.Top ||
         outer.Right - container.Left != viewport.Right || outer.Bottom - container.Top != viewport.Bottom) {
-      OmtcWindow.SetWindowPos(edge, IntPtr.Zero, viewport.Left, viewport.Top, viewport.Right - viewport.Left, viewport.Bottom - viewport.Top, 0x4014);
+      OmtcWindow.SetWindowPos(edge, IntPtr.Zero, viewport.Left, viewport.Top, viewport.Right - viewport.Left, viewport.Bottom - viewport.Top, 0x0014);
     }
   }
 
@@ -1906,27 +1903,35 @@ $script:restoreBoard = $false
 $script:boardUrl = $null
 $script:anchorWindow = [OmtcWindow]::OrcaWindow()
 
-function Find-EdgeWindow {
-  foreach ($candidate in [OmtcWindow]::FindCandidates($script:title)) {
+function Find-EdgeWindow([uint32]$edgeProcId, [hashtable]$checkedPids) {
+  $candidates = [OmtcWindow]::FindCandidates($script:title)
+  foreach ($candidate in $candidates) {
+    if ([OmtcWindow]::Owner($candidate) -eq $edgeProcId -and (Get-Process -Id $edgeProcId -ErrorAction SilentlyContinue).ProcessName -eq 'msedge') { return $candidate }
+  }
+  foreach ($candidate in $candidates) {
     $ownerId = [OmtcWindow]::Owner($candidate)
-    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerId AND Name='msedge.exe'" -OperationTimeoutSec 2
-    if ($proc -and [OmtcWindow]::UsesProfile($proc.CommandLine, $ProfileDir)) { return $candidate }
+    if (-not $checkedPids.ContainsKey($ownerId)) {
+      $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerId AND Name='msedge.exe'" -OperationTimeoutSec 2
+      $checkedPids[$ownerId] = $proc -and [OmtcWindow]::UsesProfile($proc.CommandLine, $ProfileDir)
+    }
+    if ($checkedPids[$ownerId]) { return $candidate }
   }
   return [IntPtr]::Zero
 }
 
 function Stop-ProfileEdge {
+  if (-not (Get-Process -Name msedge -ErrorAction SilentlyContinue)) { return }
   $edgeProcesses = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -OperationTimeoutSec 2 | Where-Object {
     [OmtcWindow]::UsesProfile($_.CommandLine, $ProfileDir)
   })
-  foreach ($process in $edgeProcesses) {
+  if (-not $edgeProcesses.Count) { return }
+  $killedIds = @(foreach ($process in $edgeProcesses) {
     Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction SilentlyContinue
-  }
+    [int]$process.ProcessId
+  })
   $watch = [Diagnostics.Stopwatch]::StartNew()
   do {
-    $remaining = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -OperationTimeoutSec 2 | Where-Object {
-      [OmtcWindow]::UsesProfile($_.CommandLine, $ProfileDir)
-    })
+    $remaining = @(Get-Process -Id $killedIds -ErrorAction SilentlyContinue)
     if (-not $remaining.Count) { return }
     Start-Sleep -Milliseconds 50
   } while ($watch.ElapsedMilliseconds -lt 3000)
@@ -1978,28 +1983,7 @@ function Get-Bounds {
   $resized = [bool]$script:prefs.resizedByUser
   $height = if ($saved -and ($resized -or $positioned)) { [int]$saved.h } else { 820 }
   $script:anchorWindow = [OmtcWindow]::OrcaWindow()
-  $rect = [OmtcWindow]::Placement($script:anchorWindow, $positioned, $(if ($positioned) { $saved.x } else { 0 }), $(if ($positioned) { $saved.y } else { 0 }), $height, $resized)
-  if (-not $positioned) {
-    try {
-      Add-Type -AssemblyName UIAutomationClient
-      Add-Type -AssemblyName UIAutomationTypes
-      $root = [System.Windows.Automation.AutomationElement]::FromHandle($script:anchorWindow)
-      $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
-      $buttons = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
-      $hostRect = New-Object OmtcWindow+RECT
-      [OmtcWindow]::GetWindowRect($script:anchorWindow, [ref]$hostRect) | Out-Null
-      foreach ($button in $buttons) {
-        $current = $button.Current
-        $anchor = $current.BoundingRectangle
-        if ($current.Name -match 'omtc' -and -not $current.IsOffscreen -and $anchor.Width -gt 0 -and
-            $anchor.Top -ge $hostRect.Bottom - 100 -and $anchor.Bottom -le $hostRect.Bottom) {
-          $rect = [OmtcWindow]::PlaceAtAnchor($script:anchorWindow, [int][Math]::Round($anchor.Right), [int][Math]::Round($anchor.Top), $height, $resized)
-          break
-        }
-      }
-    } catch {}
-  }
-  return $rect
+  return [OmtcWindow]::Placement($script:anchorWindow, $positioned, $(if ($positioned) { $saved.x } else { 0 }), $(if ($positioned) { $saved.y } else { 0 }), $height, $resized)
 }
 
 function Destroy-Floating {
@@ -2030,12 +2014,13 @@ function Launch-Window([string]$url) {
     if ($script:boardMode) { $script:hostWindow.SetBoardLayout($script:boardWidth, $script:boardHeight, $script:boardDockMode -eq 'vertical') }
     if ($script:boardMode) { $script:hostWindow.SlideOpen($bounds) }
     $script:edgeJob = [OmtcWindow]::CreateEdgeJob()
-    [OmtcWindow]::StartEdge($script:edgeJob, $script:edgePath, ($arguments -join ' '))
+    $edgeProcId = [OmtcWindow]::StartEdge($script:edgeJob, $script:edgePath, ($arguments -join ' '))
+    $checkedPids = @{}
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
-      $edge = Find-EdgeWindow
+      $edge = Find-EdgeWindow $edgeProcId $checkedPids
       if ($edge -ne [IntPtr]::Zero) { break }
-      Start-Sleep -Milliseconds 60
+      Start-Sleep -Milliseconds 30
     } while ($watch.ElapsedMilliseconds -lt 15000)
     if ($edge -eq [IntPtr]::Zero) { throw 'window_launch_timeout' }
     $script:hostWindow.Attach($edge)
@@ -2135,11 +2120,6 @@ function Read-NativeEvents {
         $script:prefs | Add-Member -NotePropertyName positionedByUser -NotePropertyValue $true -Force
         $script:prefs | Add-Member -NotePropertyName resizedByUser -NotePropertyValue $true -Force
       }
-      'close' {
-        [Console]::WriteLine('{"event":"command","cmd":"close"}')
-        Destroy-Floating
-        return $true
-      }
     }
     if ($message -eq 'refresh' -or $message -eq 'fit') { continue }
     if ($message -eq 'settings-open' -or $message -eq 'settings-close') {
@@ -2154,7 +2134,7 @@ function Read-NativeEvents {
     Save-Bounds
     if ($message -like 'topmost-*') {
       $event = @{ event = 'command'; cmd = 'topmost'; topmost = $script:prefs.topmost; state = (Get-Snapshot) }
-    } elseif ($message -eq 'minimize' -or $message -eq 'tuck') {
+    } elseif ($message -eq 'minimize' -or $message -eq 'tuck' -or $message -eq 'close') {
       $event = @{ event = 'state'; state = (Get-Snapshot) }
     } else {
       $event = @{ event = 'placement'; state = (Get-Snapshot) }
@@ -2364,6 +2344,7 @@ function connectController(controllerPath: string, profileDir: string, assemblyC
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
   const diagnostics = createInterface({ input: child.stderr, crlfDelay: Infinity })
   let sequence = 0
+  let consecutiveStateTimeouts = 0
   let readySignal: ((ready: boolean) => void) | undefined
   const ready = new Promise<boolean>(resolve => { readySignal = resolve })
   const pending = new Map<number, (reply: ControllerReply | undefined) => void>()
@@ -2412,9 +2393,13 @@ function connectController(controllerPath: string, profileDir: string, assemblyC
       const reply = new Promise<ControllerReply | undefined>(resolve => pending.set(id, resolve))
       try {
         write({ id, cmd, params })
-        const result = await within(reply, cmd === 'toggle' || cmd === 'show' ? 18_000 : 5000, unavailable)
+        const result = await within(reply, cmd === 'toggle' || cmd === 'show' ? 18_000 : 5000, () => {
+          if (cmd === 'state' && ++consecutiveStateTimeouts < 3) throw rpcError('window_state_timeout')
+          return unavailable()
+        })
         if (!result) unavailable()
         if (!result.state) throw rpcError(result.error ?? 'window_operation_failed')
+        consecutiveStateTimeouts = 0
         return result.state
       } finally {
         pending.delete(id)
@@ -2543,18 +2528,22 @@ export function createFloatingWindowController(options: {
     return result
   }
 
+  let pendingShows = 0
   function action(cmd: string, params?: object) {
+    const showing = cmd === 'toggle' || cmd === 'show'
+    if (showing) pendingShows++
     return run(async () => {
       const next = update(await (await ensureConnected()).request(cmd, params))
       watchWindow()
       return next
-    })
+    }).finally(() => { if (showing) pendingShows-- })
   }
 
   function watchWindow(): void {
     if (!state.hwnd || watchTimer || disposed || (options.boardMode && !state.visible)) return
     watchTimer = setTimeout(() => {
-      void run(async () => connection && state.hwnd ? update(await connection.request('state')) : state)
+      if (pendingShows) { watchTimer = undefined; watchWindow(); return }
+      void run(async () => !pendingShows && connection && state.hwnd ? update(await connection.request('state')) : state)
         .catch(() => {}).finally(() => {
           watchTimer = undefined
           watchWindow()
@@ -2574,9 +2563,10 @@ export function createFloatingWindowController(options: {
       watchTimer = undefined
       const current = connection
       if (current) {
-        update(await current.request('destroy'))
-        await current.dispose()
-        if (connection === current) connection = undefined
+        try { update(await current.request('destroy')) } finally {
+          await current.dispose()
+          if (connection === current) connection = undefined
+        }
       }
       return update({ ...state, ...EMPTY_WINDOW })
     }),

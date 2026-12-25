@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { env } from 'node:process'
 import { object } from './audit'
+import { sqliteFingerprint } from './kernel'
 
 export type SessionLink = {
   orcaSessionId: string
@@ -16,13 +17,21 @@ export type SessionLink = {
 
 const stringOrNull = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : null
 
+let cached: { path: string; fingerprint: string; expires: number; links: Map<string, SessionLink> } | undefined
+
 export async function readSessionLinks(
-  dataDir = env.ORCA_USER_DATA_PATH || join(env.APPDATA || '', 'orca')
+  dataDir = env.ORCA_USER_DATA_PATH || join(env.APPDATA || '', 'orca'),
+  options?: { force?: boolean }
 ): Promise<Map<string, SessionLink>> {
   const links = new Map<string, SessionLink>()
+  const path = join(dataDir, 'agent-session-domain.db')
   try {
     const { DatabaseSync } = await import('node:sqlite')
-    const database = new DatabaseSync(join(dataDir, 'agent-session-domain.db'), { readOnly: true })
+    const fingerprint = sqliteFingerprint(path)
+    if (!options?.force && cached?.path === path && cached.expires > Date.now() && cached.fingerprint === fingerprint) {
+      return new Map(cached.links)
+    }
+    const database = new DatabaseSync(path, { readOnly: true })
     try {
       const tabs = new Map<string, string>()
       for (const row of database.prepare('SELECT session_id, tab_id FROM agent_session_tabs ORDER BY tab_id').iterate()) {
@@ -74,6 +83,7 @@ export async function readSessionLinks(
           links.set(key, link)
         }
       }
+      cached = { path, fingerprint, expires: Date.now() + 5000, links: new Map(links) }
       return links
     } finally {
       database.close()

@@ -926,6 +926,7 @@ function renderOverview() {
   if (!el) return
   const s = state.ledger?.summary
   if (!s) {
+    if (state.ledger || el.querySelector?.('.overview-header-actions')) return
     el.innerHTML = `<div class="muted-text">正在扫描本机 Claude / Codex / Antigravity 会话日志…</div>`
     return
   }
@@ -3230,6 +3231,7 @@ async function fetchLedger() {
     const defaultOverview = query.sortBy === 'recent' && !query.search && !query.depthTier &&
       !query.taskCategory && !query.dominantOccupancy && query.page === 0
     if (sequence !== ledgerFetchSequence) return
+    if (!ledger?.summary && state.ledger?.summary) return
     state.ledger = ledger
     if (ledger?.globalSettings) {
       mergeGlobalSettings(ledger.globalSettings, ledger.globalSettingsRevision, { skipRefetch: true, skipRenderCockpit: true })
@@ -3528,6 +3530,20 @@ function applyLowPowerClass() {
   app?.classList?.toggle?.('low-power-render', lowPower)
 }
 
+let reloadFlight
+function scheduleReload() {
+  clearTimeout(reloadTimer)
+  reloadTimer = setTimeout(() => {
+    if (isPanelFrozen()) return
+    if (reloadFlight) {
+      void reloadFlight.then(scheduleReload)
+      return
+    }
+    reloadFlight = Promise.all([fetchLedger(), state.activeTab === 'guard' && fetchGuard()])
+      .finally(() => { reloadFlight = undefined })
+  }, 100)
+}
+
 function setWindowVisible(visible) {
   const next = Boolean(visible)
   const prev = state.windowVisible
@@ -3537,19 +3553,16 @@ function setWindowVisible(visible) {
     clearGuardTicker()
     return
   }
+  if (next && !state.settingsOpen && typeof orca !== 'undefined' && orca?.plugin?.request) scheduleReload()
   if (!prev && next && !state.settingsOpen) {
     if (state.activeTab === 'guard') {
       if (state.guard) renderGuardTab()
-      if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchGuard()
     } else if (state.activeTab === 'memory') {
       renderMemoryTab()
       if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchMemoryState(false)
     } else if (state.activeTab === 'mcp') {
       renderMcpHubTab()
       if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchMcpHubState(false)
-    } else if (state.activeTab === 'anatomy') {
-      syncTpsTicker()
-      if (typeof orca !== 'undefined' && orca?.plugin?.request) void fetchLedger()
     } else {
       syncTpsTicker()
     }
@@ -5845,7 +5858,8 @@ function setActiveTab(tab) {
   if (tab === 'guard') void fetchGuard()
   if (tab === 'memory') {
     renderMemoryTab()
-    if (!state.memoryState || state.memoryState.summary?.lastScanAt === null) {
+    const lastScan = state.memoryState?.summary?.lastScanAt
+    if (lastScan == null || Date.now() - lastScan >= state.globalSettings.memoryScanIntervalSec * 1000) {
       void fetchMemoryState(false)
     }
   }
@@ -6391,14 +6405,6 @@ function bindEvents() {
 
 function subscribeWorker() {
   if (!window.orca) return
-
-  const scheduleReload = () => {
-    clearTimeout(reloadTimer)
-    reloadTimer = setTimeout(() => {
-      void fetchLedger()
-      if (state.activeTab === 'guard') void fetchGuard()
-    }, 150)
-  }
 
   orca.plugin.on('dispatch.changed', scheduleReload)
   orca.plugin.on('guard.changed', scheduleReload)

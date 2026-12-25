@@ -10,6 +10,9 @@ import { pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
+import { stripTypeScriptTypes } from 'node:module'
+import { mock } from 'node:test'
+import { BotShareStore } from './bot-share-store'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -345,6 +348,7 @@ function assertJsonResponse(value: unknown, path = '$'): void {
 }
 
 async function createFixture(options?: {
+  wrapWorker?: (orca: OrcaWorkerApi) => OrcaWorkerApi
   collectRemoteContexts?: main.WorkerDeps['collectRemoteContexts']
   raw?: Measurement[]
   extraHistory?: HistorySession[]
@@ -452,6 +456,7 @@ async function createFixture(options?: {
   })()
   const worker = await mountWorker({
     default: (orca: OrcaWorkerApi) => {
+      orca = options?.wrapWorker?.(orca) ?? orca
       bridge = options?.panelBridge ?? createPanelBridge(orca)
       runtime = main.createWorker(orca, {
         collectRemoteContexts: options?.collectRemoteContexts ?? (async () => new Map()),
@@ -466,6 +471,7 @@ async function createFixture(options?: {
         readSessionLinks: async () => options?.links ?? new Map(),
         now: options?.now,
         analysisHome,
+        botShareDataDir: analysisHome,
         orcaBotsDir,
         codexConfigPath,
         floating: options?.floating ?? fakeFloatingController().controller,
@@ -486,7 +492,7 @@ async function createFixture(options?: {
   })
 
   try {
-    if (!options?.skipPanelRequests) await worker.request('dispatch.get')
+    if (!options?.skipPanelRequests) await runtime.ready
     if (rawList.length || options?.onScan) await worker.request('dispatch.refresh')
   } catch (error) {
     await worker.deactivate()
@@ -571,13 +577,210 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   ])
 })
 
+test('floating commands and first-screen reads do not wait for Bot sharing or a blocked host refresh', async () => {
+  const floating = fakeFloatingController(), board = fakeBoardWindowController()
+  let releaseShare!: () => void, releaseHost!: () => void, releaseToggle!: () => void
+  const sharing = new Promise<void>(resolve => { releaseShare = resolve })
+  const hostRefresh = new Promise<void>(resolve => { releaseHost = resolve })
+  const toggle = new Promise<void>(resolve => { releaseToggle = resolve })
+  let shareStarted = false, hostStarted = false, toggleStarted = false
+  const read = mock.method(BotShareStore.prototype, 'readDevice', async () => { shareStarted = true; await sharing; return null })
+  let command!: () => unknown
+  floating.controller.toggle = async () => { toggleStarted = true; await toggle; return floating.controller.show() }
+  const { worker, runtime, bridge } = await createFixture({ floating: floating.controller, boardWindow: board.controller,
+    skipPanelRequests: true, settings: { maxContextTokens: 123456 }, storage: { globalSettings: { overviewPageSize: 20 } },
+    wrapWorker(orca) {
+      return { ...orca, commands: { ...orca.commands, register(name, handler) {
+        if (name === 'dispatch.toggleFloating') command = handler as () => unknown
+        return orca.commands.register(name, handler)
+      } } }
+    },
+    results: { 'agent.listSessions': async () => { hostStarted = true; await hostRefresh; return { sessions: [], truncated: false } } }
+  }).catch(error => { releaseShare(); releaseHost(); read.mock.restore(); throw error })
+  const request = (name: string) => within(bridge.rpc.invoke(name, undefined, new AbortController().signal), 1000,
+    () => { throw new Error(name + ' blocked on ' + (hostStarted ? 'host refresh' : 'Bot sharing')) }) as Promise<any>
+  const firstScreen = () => Promise.all(['dispatch.get', 'guard.getState', 'settings.get', 'dispatch.config.get', 'board.getState'].map(request))
+  try {
+    await waitForFixture(() => shareStarted, 'Bot sharing hydration did not start')
+    assert.equal(runtime.floatingHttp.listening, true)
+    const [ledger, guard, settings, config] = await firstScreen()
+    assert.equal(ledger.pageSize, 20)
+    assert.ok(guard.compactRulesByAgent)
+    assert.equal(settings.globalSettings.overviewPageSize, 20)
+    assert.equal(config.maxContextTokens, 123456)
+    assert.equal(command(), '已提交 omtc 悬浮窗切换')
+    await waitForFixture(() => toggleStarted, 'toggle blocked on hydration')
+    await worker.command('dispatch.toggleBoard')
+    await waitForFixture(() => board.calls.open === 1, 'board blocked by pending floating toggle')
+    releaseShare()
+    await waitForFixture(() => hostStarted, 'host refresh did not start')
+    await firstScreen()
+    releaseToggle()
+    assert.equal((await request('window.getState')).visible, true)
+  } finally {
+    releaseToggle(); releaseShare(); releaseHost(); read.mock.restore()
+    await runtime.ready
+    await worker.deactivate()
+  }
+})
+
+test('hidden windows skip board and memory timers, visible windows reuse a fresh board cache and scan on demand', async () => {
+  let scans = 0, commands = 0, clock = 100_000
+  const floating = fakeFloatingController()
+  const ticks = new Map<number, () => void>()
+  const original = globalThis.setInterval
+  const intervals = mock.method(globalThis, 'setInterval', (fn: () => void, ms: number) => {
+    if (ms === 10_000 || ms === 90_000) ticks.set(ms, fn)
+    return original(fn, ms)
+  })
+  const { worker } = await createFixture({ floating: floating.controller, now: () => clock,
+    enableBackgroundMemoryScan: true, memoryAdapter: { async collect() { scans++; return {} } },
+    storage: { globalSettings: { memoryAutoT0Enabled: false, memoryAutoT1Enabled: false, memoryScanIntervalSec: 90 } },
+    execBoardJson: async () => { commands++; return { result: {} } }
+  }).finally(() => intervals.mock.restore())
+  try {
+    const initial = commands
+    assert.ok(initial >= 2)
+    clock += 5000
+    await worker.request('board.getState')
+    assert.equal(commands, initial)
+    clock += 90_000
+    ticks.get(10_000)!(); ticks.get(90_000)!()
+    assert.equal(commands, initial)
+    assert.equal(scans, 0)
+    await floating.controller.show()
+    ticks.get(10_000)!()
+    assert.ok(commands > initial)
+    await waitForFixture(() => scans === 1, 'stale memory data was not refreshed after showing')
+    await floating.controller.hide()
+    clock += 90_000
+    ticks.get(90_000)!()
+    assert.equal(scans, 1)
+  } finally { await worker.deactivate() }
+})
+
+test('CLI joins identical reads, cools down timeouts, and immediately retries other failures', async () => {
+  const args = ['-e', 'console.log(JSON.stringify({result:process.pid}))']
+  const first = runOrcaJson(process.execPath, args)
+  const second = runOrcaJson(process.execPath, [...args])
+  assert.equal(first, second)
+  const result = await first
+  assert.ok(result.result)
+  const slow = ['-e', 'setTimeout(()=>console.log(JSON.stringify({result:1})),250)']
+  await nodeAssert.rejects(runOrcaJson(process.execPath, slow, 30), /等待响应超时/)
+  await nodeAssert.rejects(runOrcaJson(process.execPath, slow, 2000), /等待响应超时/)
+  const invalid = ['-e', 'console.log("{}")']
+  const failed = runOrcaJson(process.execPath, invalid)
+  await nodeAssert.rejects(failed, /未返回有效结果/)
+  const retry = runOrcaJson(process.execPath, invalid)
+  assert.notEqual(retry, failed)
+  await nodeAssert.rejects(retry, /未返回有效结果/)
+})
+
+test('native close keeps Edge warm, explicit destruction owns the Job and launch avoids repeated CIM and UIA', () => {
+  const script = CONTROLLER_SCRIPT
+  const native = script.slice(script.indexOf('function Read-NativeEvents'), script.indexOf('$profileLock = [IO.File]::Open'))
+  assert.match(script, /case WM_CLOSE: CloseFromChrome\(\)/)
+  assert.match(script, /void CloseFromChrome\(\).*Hide\(\); events.Enqueue\("tuck"\)/)
+  assert.match(native, /'tuck'.*'close'[\s\S]*event = 'state'; state = \(Get-Snapshot\)/)
+  assert.doesNotMatch(native, /Destroy-Floating|return \$true/)
+  assert.match(script, /'destroy' \{ Destroy-Floating \}/)
+  assert.match(script, /CloseHandle\(\$script:edgeJob\)/)
+  assert.match(script, /SetWindowPos\(edge, .*0x0014\)/)
+  assert.doesNotMatch(script, /SetWindowPos\(edge, .*0x4|UIAutomation|\.FindAll\(/)
+  const stop = script.slice(script.indexOf('function Stop-ProfileEdge'), script.indexOf('function Get-Snapshot'))
+  assert.equal(stop.match(/Get-CimInstance/g)?.length, 1)
+  assert.match(stop, /Get-Process -Name msedge.*return[\s\S]*Get-CimInstance[\s\S]*if \(-not \$edgeProcesses.Count\) \{ return \}/)
+  assert.match(stop, /Stop-Process[\s\S]*Get-Process -Id \$killedIds[\s\S]*ElapsedMilliseconds -lt 3000/)
+  const find = script.slice(script.indexOf('function Find-EdgeWindow'), script.indexOf('function Stop-ProfileEdge'))
+  assert.match(find, /Owner\(\$candidate\) -eq \$edgeProcId.*'msedge'[\s\S]*\$checkedPids.ContainsKey[\s\S]*Get-CimInstance/)
+  assert.match(script, /\$edgeProcId = \[OmtcWindow\]::StartEdge[\s\S]*\$checkedPids = @\{\}[\s\S]*Find-EdgeWindow \$edgeProcId \$checkedPids[\s\S]*Milliseconds 30/)
+})
+
+test('state timeout threshold resets after success and queued show skips the watch poll', async () => {
+  const source = readFileSync('src/floating-window.ts', 'utf8')
+  const connect = source.slice(source.indexOf('function connectController'), source.indexOf('export function createFloatingWindowController'))
+  let line!: (value: string) => void, kills = 0, respond = false
+  const child = { stdout: {}, stderr: {}, on() {}, once() {}, kill() { kills++ },
+    stdin: { writable: true, on() {}, write(packet: string) {
+      if (respond) line(JSON.stringify({ id: JSON.parse(packet).id, state: { visible: true } }))
+    } } }
+  const controller = runInNewContext(stripTypeScriptTypes(connect) + '\nconnectController()', {
+    spawn: () => child, process: { once() {} }, rpcError: (code: string) => new Error(code),
+    createInterface: ({ input }: any) => ({ on(_: string, fn: typeof line) { if (input === child.stdout) line = fn } }),
+    within: (reply: Promise<unknown>, ms: number, timeout: () => never) => {
+      assert.equal(ms, 5000)
+      return respond ? reply : timeout()
+    }
+  })
+  const timeout = () => nodeAssert.rejects(controller.request('state'), /window_state_timeout/)
+  await timeout(); await timeout()
+  assert.equal(kills, 0)
+  respond = true
+  assert.equal((await controller.request('state')).visible, true)
+  respond = false
+  await timeout(); await timeout()
+  assert.equal(kills, 0)
+  await nodeAssert.rejects(controller.request('state'), /window_controller_unavailable/)
+  assert.equal(kills, 1)
+
+  const queue = source.slice(source.indexOf('function run(task:'), source.indexOf('    setBoardHotkey: (shortcut'))
+  let tick!: () => void, polls = 0, finish!: () => void
+  const shown = new Promise<void>(resolve => { finish = resolve })
+  const connection = { request(cmd: string) { if (cmd === 'state') polls++; return shown } }
+  const api = runInNewContext(stripTypeScriptTypes('function setup() { let queue = Promise.resolve(), watchTimer, disposed; ' + queue +
+    'action, watchWindow } }') + '\nsetup()', {
+    state: { visible: true, hwnd: '1' }, options: {}, connection, ensureConnected: () => connection, update() {},
+    setTimeout(fn: () => void) { tick = fn; return { unref() {} } }
+  })
+  api.watchWindow()
+  const pending = api.action('show')
+  tick()
+  await delay(0)
+  tick()
+  finish()
+  await pending
+  await delay(0)
+  assert.equal(polls, 0)
+  tick()
+  await delay(0)
+  assert.equal(polls, 1)
+})
+
+test('visibility and changed events coalesce panel reloads without clearing the last overview', async () => {
+  const source = readFileSync('src/panel-ui.js', 'utf8')
+  const reload = source.slice(source.indexOf('let reloadFlight'), source.indexOf('function getActiveTpsPresetKey'))
+  const subscribe = source.slice(source.indexOf('function subscribeWorker'), source.indexOf("  orca.plugin.on('state', (payload)"))
+  const callbacks: Record<string, () => void> = {}
+  const timers = new Set<() => void>()
+  const state = { activeTab: 'guard', windowVisible: false, ledger: { summary: {} } }
+  let ledger = 0, guard = 0
+  const api = runInNewContext('let reloadTimer; ' + reload + subscribe + '} subscribeWorker(); ({ setWindowVisible })', {
+    state, window: { orca: {} }, isPanelFrozen: () => false,
+    orca: { plugin: { request() {}, on(name: string, fn: () => void) { callbacks[name] = fn } } },
+    async fetchLedger() { ledger++ }, async fetchGuard() { guard++ },
+    setTimeout(fn: () => void) { timers.add(fn); return fn }, clearTimeout(fn: () => void) { timers.delete(fn) }
+  })
+  const prior = state.ledger
+  api.setWindowVisible(true)
+  api.setWindowVisible(true)
+  callbacks['dispatch.changed']!()
+  callbacks['guard.changed']!()
+  assert.equal(timers.size, 1)
+  for (const fn of timers) fn()
+  await delay(0)
+  assert.equal(ledger, 1)
+  assert.equal(guard, 1)
+  assert.equal(state.ledger, prior)
+})
+
 test('status bar toggles a single floating window and keeps refresh independent', async () => {
   const fake = fakeFloatingController()
   const { worker, host, runtime } = await createFixture({ floating: fake.controller })
   try {
-    assert.equal(runtime.floatingHttp.listening, false)
+    assert.equal(runtime.floatingHttp.listening, true)
     await worker.command('dispatch.refresh')
-    assert.equal(runtime.floatingHttp.listening, false)
+    assert.equal(runtime.floatingHttp.listening, true)
     assert.equal(fake.calls.toggle, 0)
     assert.equal(await worker.command('dispatch.toggleFloating'), '已提交 omtc 悬浮窗切换')
     const shown = await worker.request('window.getState')
@@ -774,7 +977,7 @@ test('floating window persists only compact coordinates and topmost; minimize re
   } finally { await worker.deactivate() }
   const restarted = await createFixture({ storage: host.data().storage as unknown as Record<string, JsonValue> })
   try {
-    assert.equal(restarted.runtime.floatingHttp.listening, false)
+    assert.equal(restarted.runtime.floatingHttp.listening, true)
     assert.deepEqual(floatingPrefs(await restarted.worker.request('window.getState')), { topmost: false, compactBounds, heightVersion: 3 })
   } finally { await restarted.worker.deactivate() }
 })
@@ -815,6 +1018,55 @@ async function readEventStream(http: FloatingHttp, cookie: string) {
     }
   }
 }
+
+test('board presentation survives frozen hide, replays on SSE reconnect and publishes tucked changes on reopen', async () => {
+  const board = fakeBoardWindowController(), floating = fakeFloatingController()
+  const { worker, runtime, bridge } = await createFixture({ boardWindow: board.controller, floating: floating.controller,
+    extraHistory: [history('board-sse')], storage: { globalSettings: { freezeWhenHidden: true } } })
+  const http = runtime.floatingHttp
+  let stream: Awaited<ReturnType<typeof readEventStream>> | undefined
+  try {
+    await floating.controller.show()
+    await floating.controller.hide()
+    await worker.request('board.openWindow')
+    const initial = await worker.request('board.getState')
+    const cookie = await floatingCookie(http)
+    const readPresentation = async () => {
+      const event = await stream!.next()
+      assert.match(event, /^event: board\.presentation\ndata: /)
+      return JSON.parse(event.split('data: ')[1]!)
+    }
+    stream = await readEventStream(http, cookie)
+    assert.match(await stream.next(), /^event: ready/)
+    const replay = await readPresentation()
+    assert.match(replay.epoch, /^[0-9a-f]{12}$/)
+    assert.equal(replay.epoch, initial.epoch)
+    assert.equal(replay.revision, initial.revision)
+    assert.equal(replay.boardPresentation.visible, true)
+    assert.deepEqual(replay.oceanSettings, initial.oceanSettings)
+    assert.match(await stream.next(), /^event: window\.state\.changed/)
+    await worker.request('board.tuckWindow')
+    const hidden = await readPresentation()
+    assert.equal(hidden.boardPresentation.visible, false)
+    const changes: string[] = []
+    bridge.events.subscribe(name => { if (name === 'board.changed') changes.push(name) })
+    await worker.emit('agent.status.changed', { workspaceId: 'local', paneKey: 'pane-board-sse', terminalId: 't-board-sse',
+      sessionId: 'board-sse', state: 'working', receivedAt: Date.now() })
+    assert.equal(changes.length, 0)
+    await stream.reader.cancel()
+    stream = await readEventStream(http, cookie)
+    assert.match(await stream.next(), /^event: ready/)
+    assert.deepEqual(await readPresentation(), hidden)
+    await worker.request('board.openWindow')
+    assert.equal(changes.length, 1)
+    const reopened = await worker.request('board.getState')
+    assert.equal(reopened.revision, hidden.revision + 1)
+    assert.equal(reopened.orcaHub.runningCount, 1)
+  } finally {
+    await stream?.reader.cancel().catch(() => {})
+    await worker.deactivate()
+  }
+})
 
 test('loopback HTTP authenticates its whitelist and fans out RPC and SSE on an ephemeral port', async () => {
   const { worker, runtime, bridge } = await createFixture()
@@ -885,9 +1137,12 @@ test('loopback HTTP authenticates its whitelist and fans out RPC and SSE on an e
 
     first = await readEventStream(http, cookie)
     assert.equal(await first.next(), 'event: ready\ndata: {}')
+    assert.match(await first.next(), /^event: board\.presentation/)
     assert.match(await first.next(), /^event: window\.state\.changed\ndata: .*"connected":true/)
     second = await readEventStream(http, cookie)
     assert.equal(await second.next(), 'event: ready\ndata: {}')
+    assert.match(await second.next(), /^event: board\.presentation/)
+    assert.match(await first.next(), /^event: board\.presentation/)
     assert.match(await second.next(), /^event: window\.state\.changed/)
     assert.match(await first.next(), /^event: window\.state\.changed/)
     bridge.events.emit('dispatch.changed', { revision: 101 })
@@ -957,6 +1212,7 @@ test('async deactivation closes SSE, the listener and sessions and disposes the 
     const cookie = await floatingCookie(http)
     stream = await readEventStream(http, cookie)
     assert.equal(await stream.next(), 'event: ready\ndata: {}')
+    assert.match(await stream.next(), /^event: board\.presentation/)
     assert.match(await stream.next(), /^event: window\.state\.changed/)
     assert.equal(http.sseClientCount, 1)
     assert.equal(http.sessionCount, 1)
@@ -1392,6 +1648,10 @@ test('reads main PTY identities from read-only orchestration SQLite with consist
 
     const original = await readFile(path)
     const index = kernel.readInjectionScopeIndex(dataDir)
+    const firstIdentity = index.byTerminal.get('t-direct')
+    assert.ok(firstIdentity)
+    assert.equal(kernel.readInjectionScopeIndex(dataDir).byTerminal.get('t-direct'), firstIdentity)
+    assert.notEqual(kernel.readInjectionScopeIndex(dataDir, { force: true }).byTerminal.get('t-direct'), firstIdentity)
     assert.deepEqual([...index.botSessionIds], ['bot-session'])
     const expected = {
       'orca_session_id:bot-session': 'bot',
@@ -1783,6 +2043,10 @@ test('links native transcript and Orca Chat through the session-domain WAL witho
     }
     db.prepare('INSERT INTO agent_session_tabs VALUES (?, ?)').run(orcaId, tabId)
     const links = await readSessionLinks(home)
+    assert.equal((await readSessionLinks(home)).get(native), links.get(native))
+    assert.notEqual((await readSessionLinks(home, { force: true })).get(native), links.get(native))
+    db.prepare('UPDATE agent_session_tabs SET tab_id = ? WHERE session_id = ?').run('moved-tab', orcaId)
+    assert.equal((await readSessionLinks(home)).get(native)?.tabId, 'moved-tab')
     assert.deepEqual(links.get(native), {
       ...chatLink(orcaId, native, { title: '数据库会话标题' }),
       nativeIds: [native.toUpperCase(), 'synthetic-leaf']
@@ -5620,6 +5884,7 @@ test('v0.6.1 scanIntervalMs 2/3-arg modes, historyWindowDays physical disk trunc
     const cookie = await floatingCookie(runtime.floatingHttp)
     stream = await readEventStream(runtime.floatingHttp, cookie)
     assert.equal(await stream.next(), 'event: ready\ndata: {}')
+    assert.match(await stream.next(), /^event: board\.presentation/)
     assert.match(await stream.next(), /^event: window\.state\.changed/)
 
     await worker.request('window.minimize')
@@ -5634,6 +5899,7 @@ test('v0.6.1 scanIntervalMs 2/3-arg modes, historyWindowDays physical disk trunc
     // Emit frozen events while hidden, then an unfrozen ui sentinel
     bridge.events.emit('dispatch.changed', { revision: 901 })
     await worker.request('settings.patch', { patch: { overviewPageSize: 20 } })
+    assert.match(await stream.next(), /^event: board\.presentation/)
     bridge.events.emit('ui', { type: 'ui', event: 'settings-toggle', open: true })
     const nextWhileHidden = await stream.next()
     assert.match(nextWhileHidden, /^event: ui\ndata: \{"type":"ui","event":"settings-toggle","open":true\}$/)
@@ -5651,6 +5917,7 @@ test('v0.6.1 scanIntervalMs 2/3-arg modes, historyWindowDays physical disk trunc
       if (hasVis && hasState && hasDispatch && hasGuard) break
     }
     assert.ok(resumeEvents.some(e => e.startsWith('event: ui\n') && e.includes('"visible":true')))
+    assert.ok(resumeEvents.some(e => e.startsWith('event: board.presentation\n')))
     assert.ok(resumeEvents.some(e => e.startsWith('event: state\n')))
     assert.ok(resumeEvents.some(e => e.startsWith('event: dispatch.changed\n')))
     assert.ok(resumeEvents.some(e => e.startsWith('event: guard.changed\n')))
@@ -6676,6 +6943,7 @@ test('v0.7.0 RPC registration, non-blocking dispatch.get/state memorySummary, an
     const cookie = await floatingCookie(runtime.floatingHttp)
     stream = await readEventStream(runtime.floatingHttp, cookie)
     assert.equal(await stream.next(), 'event: ready\ndata: {}')
+    assert.match(await stream.next(), /^event: board\.presentation/)
     assert.match(await stream.next(), /^event: window\.state\.changed/)
 
     // Hide window -> memory.changed must be frozen while hidden
@@ -9623,7 +9891,7 @@ test('ocean scheduler releases its buffer, suspends on host hide and reuses the 
   const snapshot = { orcaHub: { runningCount: 2, waitingCount: 0, totalActiveTps: 125 } }
   const api = runInNewContext(engine +
     '\nW=3840; H=2160; ({ tick, apply(data) { presentation(data); ocean(); return { raf, period } } })', {
-    document, snapshot, devicePixelRatio: 2, panX: 0, panY: 0, canvas: { classList: { toggle() {} } },
+    document, snapshot, cancelRepaint() {}, devicePixelRatio: 2, panX: 0, panY: 0, canvas: { classList: { toggle() {} } },
     requestAnimationFrame() { return ++pending }, cancelAnimationFrame(id: number) { if (id) pending-- }
   })
   const data = { globalSettings: { ...DEFAULT_GLOBAL_SETTINGS }, windowState: { visible: true }, revision: 1 }
@@ -9947,13 +10215,130 @@ test('board session context abbreviates local and remote rows while its tooltip 
   }
 })
 
+function boardViewportFixture() {
+  const source = readFileSync('src/board-ui.js', 'utf8')
+  const callbacks: Record<string, (...args: any[]) => any> = {}
+  const listen = (name: string, fn: () => void) => { callbacks[name] = fn }
+  const timers = new Set<() => void>()
+  const canvas = { clientWidth: 1200, clientHeight: 800, addEventListener: listen,
+    classList: { toggle() {} }, style: {}, querySelector: () => ({}), getContext: () => ({}) }
+  const document = { hidden: false, querySelector: () => canvas, querySelectorAll: () => [], addEventListener: listen }
+  const data = (visible: boolean, revision = 1, epoch = 'a') => ({
+    epoch, revision, boardPresentation: { visible }, windowState: { visible, dockMode: 'vertical', directionByMode: { vertical: 'tb' } },
+    orcaHub: {}, counts: { running: 1, waiting: 0, idle: 0, foldedIdle: 0 }, bots: [], managedWorktrees: [],
+    standaloneWorktrees: [{ id: 'w' }], sessions: [{ key: 's', worktreeNodeId: 'w', boardStatus: 'running' }]
+  })
+  const calls = { loads: 0, mounts: 0, fits: 0, cards: 0, response: data(true) }
+  const plugin = { on: listen, async request() { calls.loads++; return calls.response } }
+  const api = runInNewContext(source.slice(0, source.lastIndexOf('  syncControls()')) + `
+    mountHub = ocean = paintEdges = applyHoverHighlight = () => {}
+    mount = items => { calls.mounts++; calls.cards = items.length }
+    const fit = fitToView
+    fitToView = () => { calls.fits++; fit() }
+    return { render, viewport, wakeBoard,
+      move() { scale = 1.2; panX = 100; panY = 50; userViewportDirty = true; fitPending = false; expandedBotWs.test = true; expandedLimits.w = 12 },
+      view: () => [scale, panX, panY, userViewportDirty, expandedBotWs.test, expandedLimits.w].join(','),
+      state: () => ({ layout, direction, revision, epoch, boardHiddenByHost, fitPending, W, H, width: edges.width, height: edges.height }) }
+  })()`, {
+    document, calls, performance, window: { orca: { plugin }, addEventListener: listen, innerWidth: 1200, innerHeight: 800 },
+    ResizeObserver: class { constructor(fn: () => void) { listen('resize', fn) } observe() {} },
+    setTimeout(fn: () => void) { timers.add(fn); return fn }, clearTimeout(fn: () => void) { timers.delete(fn) }, clearInterval() {}
+  })
+  function step() { for (const fn of [...timers]) { timers.delete(fn); fn() } }
+  return { api, data, document, canvas, timers, step, calls, callbacks, present: callbacks['board.presentation']! }
+}
+
+test('board repaints existing layouts without reloading, losing user view or unloading cards at 0/1px', () => {
+  const { api, data, canvas, calls, callbacks, timers, step, present } = boardViewportFixture()
+  api.render(data(false))
+  assert.ok(api.state().layout && api.state().fitPending)
+  assert.equal(calls.fits, 0)
+  present(data(true, 2))
+  assert.equal(calls.fits, 1)
+  assert.equal(api.state().fitPending, false)
+  api.move()
+  const before = api.state(), view = api.view(), mounted = calls.mounts
+  for (const size of [0, 1]) {
+    canvas.clientWidth = canvas.clientHeight = size
+    callbacks.resize!()
+    api.viewport()
+    assert.deepEqual(api.state(), before)
+    assert.equal(calls.mounts, mounted)
+    assert.equal(timers.size, 1)
+  }
+  canvas.clientWidth = 1366; canvas.clientHeight = 1296
+  step()
+  assert.equal(api.state().width, 1366)
+  assert.equal(calls.mounts, mounted + 1)
+  present(data(false, 3))
+  present(data(true, 4))
+  step()
+  assert.ok(calls.cards > 0)
+  assert.equal(calls.mounts, mounted + 2)
+  assert.equal(api.state().layout, before.layout)
+  assert.equal(api.view(), view)
+  assert.equal(calls.loads, 0)
+  assert.equal(calls.fits, 1)
+})
+
+test('board wake before presentation builds layout, then visibility and bounded retries restore painting', async () => {
+  const { api, data, canvas, calls, document, callbacks, timers, step, present } = boardViewportFixture()
+  present(data(false, 0))
+  api.move()
+  const view = api.view()
+  await api.wakeBoard()
+  assert.equal(api.state().direction, 'tb')
+  assert.ok(api.state().layout && calls.cards > 0)
+  present(data(true, 1))
+  const mounted = calls.mounts
+  present(data(false, 2))
+  document.hidden = true
+  present(data(true, 3))
+  for (let i = 0; i < 12; i++) step()
+  assert.equal(timers.size, 0)
+  assert.equal(calls.mounts, mounted)
+  document.hidden = false
+  callbacks.visibilitychange!()
+  assert.equal(timers.size, 1)
+  step()
+  assert.ok(calls.mounts > mounted)
+  canvas.clientWidth = 1
+  api.viewport()
+  present(data(false, 4))
+  assert.equal(timers.size, 0)
+  assert.equal(calls.fits, 0)
+  assert.equal(api.view(), view)
+})
+
+test('board resynchronizes after worker epoch changes and stale visibility flips', async () => {
+  const { api, data, calls, present, step } = boardViewportFixture()
+  api.render(data(false, 9))
+  calls.response = data(true, 0, 'b')
+  present(calls.response)
+  assert.equal(api.state().epoch, 'b')
+  assert.equal(api.state().revision, 0)
+  assert.equal(api.state().boardHiddenByHost, false)
+  await delay(0)
+  present(data(true, 3, 'b'))
+  calls.response = data(false, 4, 'b')
+  present(data(false, 2, 'b'))
+  await delay(0)
+  step()
+  assert.equal(calls.loads, 2)
+  assert.equal(api.state().revision, 4)
+  assert.equal(api.state().boardHiddenByHost, true)
+})
+
 test('board auto LOD fit converges before its first viewport and bounds threshold reversal to two layouts', () => {
   const source = readFileSync('src/board-ui.js', 'utf8')
   const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('const MAX_CARDS'))
   const compact = source.slice(source.indexOf('const compactAt ='), source.indexOf('const clamp ='))
   const fit = source.slice(source.indexOf('function safeInsets'), source.indexOf('function focusCard'))
+  const layoutHelpers = source.slice(source.indexOf('function rebuildLayout'), source.indexOf('function cancelRepaint'))
   const api = runInNewContext(`
     let snapshot, layout, scale, cardMode, direction, fitPending, userViewportDirty, panX, panY
+    let layoutSnapshot, layoutDirection, boardHiddenByHost = false, document = { hidden: false }
+    ${layoutHelpers}
     let builds, frames
     let dockMode = 'horizontal', hubCard = null
     const canvas = { clientWidth: 0, clientHeight: 0 }
@@ -10053,10 +10438,10 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
     assert.match(boardUi, /boardHiddenByHost=false/)
     assert.match(boardUi, /boardOceanEnabled===false/)
     const presentationHandler = boardUi.slice(boardUi.indexOf("plugin.on('board.presentation'"), boardUi.indexOf("plugin.on('board.changed'"))
-    assert.doesNotMatch(presentationHandler, /void load\(\)/)
-    assert.match(presentationHandler, /wasHidden && !boardHiddenByHost && snapshot && !layout/)
+    assert.match(presentationHandler, /if \(!ensureLayout\(\)\).*void load\(\)/)
+    assert.match(presentationHandler, /wasHidden \|\| !canvasReady\(\)\) scheduleRepaint\(\)/)
     assert.match(presentationHandler, /fitPending && !userViewportDirty/)
-    assert.match(presentationHandler, /layout = buildLayout\(snapshot, compactAt\(scale\), direction\)/)
+    assert.match(boardUi, /w < 64 \|\| h < 64/)
     const initial = await worker.request('board.getState')
     assert.deepEqual(initial.boardPresentation, { visible: false, dockMode: 'horizontal', pinned: false })
     assert.equal(initial.oceanSettings.boardOceanEnabled, true)

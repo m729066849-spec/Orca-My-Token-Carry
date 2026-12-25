@@ -1010,6 +1010,7 @@ export type BoardDirection = 'lr' | 'tb'
 export type BoardOceanSettings = Pick<GlobalSettings, 'boardOceanEnabled' | 'boardOceanLayout' | 'boardOceanTempo' | 'boardOceanTone' | 'boardOceanFps' | 'lowPowerRender'>
 export type BoardPresentationState = Pick<BoardWindowState, 'visible' | 'dockMode' | 'pinned'>
 type BoardPresentation = {
+  epoch: string
   windowState: BoardWindowState
   globalSettings: GlobalSettings
   boardPresentation: BoardPresentationState

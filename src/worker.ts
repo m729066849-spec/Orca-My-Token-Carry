@@ -1,8 +1,8 @@
+import { randomBytes } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { watch, type FSWatcher } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { env } from 'node:process'
 import type { HostResult, JsonValue, PluginEvents } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { prepareAnalysisPrompt, routesFilePath } from './analysis'
@@ -491,7 +491,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let rulesRevision = 0
   let lastAuditFileRevision = -1
   let lastPublishedTuple = ''
-  let lastSessionLinksFp = ''
   let lastHistoryFp = ''
   let lastWorkspacesFp = ''
   let lastFocusFp = ''
@@ -566,10 +565,13 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   })
   let windowState = initialFloatingState()
   let floatingTogglesPending = 0
+  let pendingPublication: boolean | undefined
   let floatingProgressTimer: ReturnType<typeof setTimeout> | undefined
   let floatingProgressVisible = false
   let boardWindowState: BoardWindowState = awaitBoardState()
+  const boardEpoch = randomBytes(6).toString('hex')
   let boardRevision = 0
+  let boardChangedRevision = 0
   let boardCache: { at: number; worktreePs?: unknown; workerList?: unknown; remoteAgents: WorktreeAgentInfo[] } = { at: 0, remoteAgents: [] }
   const orcaBotsDir = deps.orcaBotsDir ?? join(homedir(), '.orca', 'bots')
   let botAvatarCatalog: Awaited<ReturnType<typeof readBotAvatarCatalog>> = { knownFolders: new Set(), byFolder: new Map<string, BotAvatarMetadata>() }
@@ -577,8 +579,11 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   function awaitBoardState(): BoardWindowState {
     return { visible: false, drawerState: 'closed' as const, pinned: false, handleArmed: false, width: 0, height: 0, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, bounds: null }
   }
-  async function refreshBoardCache(): Promise<void> {
-    if (now() - boardCache.at < 10_000 || boardCacheFlight) return boardCacheFlight ?? Promise.resolve()
+  function boardCacheFresh(maxAge: number) {
+    return boardCache.worktreePs !== undefined && boardCache.workerList !== undefined && now() - boardCache.at <= maxAge
+  }
+  async function refreshBoardCache(maxAge = 9999): Promise<void> {
+    if (boardCacheFlight || boardCacheFresh(maxAge)) return boardCacheFlight ?? Promise.resolve()
     boardCacheFlight = (async () => {
       try {
         const cli = kernel.resolveCli()
@@ -651,7 +656,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const { signature } = boardSnapshot()
     if (lastBoardSignature === signature) return
     lastBoardSignature = signature
-    bridge.events.emit('board.changed', { revision: ++boardRevision, windowState: boardWindowState })
+    bridge.events.emit('board.changed', { revision: ++boardChangedRevision, windowState: boardWindowState })
   }
   async function persistBoardState(): Promise<void> {
     await orca.storage.set(STORAGE_BOARD, boardWindowState as unknown as JsonValue).catch(error => logError('看板窗口设置保存', error))
@@ -663,6 +668,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     port: deps.floatingHttpPort,
     signal,
     getWindowState: () => windowState,
+    onClientReady: broadcastPresentation,
     shouldFreezeSse: () => globalSettings.freezeWhenHidden && Boolean(windowState.hwnd) && !windowState.visible && !boardWindowState.visible,
     log: message => orca.log(message)
   })
@@ -678,6 +684,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
   })
   const presentation = () => ({
+    epoch: boardEpoch,
     windowState: boardWindowState,
     globalSettings,
     boardPresentation: {
@@ -695,9 +702,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     },
     revision: boardRevision
   })
+  function broadcastPresentation() {
+    bridge.events.emit('board.presentation', presentation())
+  }
   function pushPresentation() {
     boardRevision++
-    bridge.events.emit('board.presentation', presentation())
+    broadcastPresentation()
   }
   boardWindow.onEvent(next => {
     const prefsChanged = boardWindowState.pinned !== next.pinned || boardWindowState.width !== next.width ||
@@ -713,7 +723,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (signal.aborted || !boardWindow.setHotkey || (!deps.boardWindow && (process.platform !== 'win32' || deps.panelBridge || deps.floating))) return
     await ensureFloatingStarted()
     await boardWindow.setHotkey(globalSettings.boardShortcut, boardWindowState.pinned, boardWindowState.dockMode ?? 'horizontal', boardWindowState.width ?? 0, boardWindowState.height ?? 0)
-    if (tuckOnStart) boardWindowState = await boardWindow.tuck()
+    if (tuckOnStart && !boardWindowState.visible && !openingBoard) boardWindowState = await boardWindow.tuck()
   }
   let botSyncStatus: BotSyncStatus = { syncedBots: 0, totalBots: 0, watching: false, lastError: null }
   let committedBotText: string | null | undefined
@@ -737,6 +747,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }
 
   let windowActions = Promise.resolve()
+  let windowPersistence = Promise.resolve()
 
   function logError(action: string, error: unknown): void {
     orca.log(`omtc ${action}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
@@ -806,8 +817,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       bridge.events.emit('ui', { type: 'ui', event: 'visibility', visible: false })
     } else if (!prevVisible && normalized.visible) {
       bridge.events.emit('ui', { type: 'ui', event: 'visibility', visible: true })
+      if (backgroundMemoryScanEnabled) scheduleMemoryScan()
       emitStateBroadcast()
       if (floatingHttp.consumeFrozenDirty()) {
+        broadcastPresentation()
         bridge.events.emit('dispatch.changed', { revision: ++revision })
         bridge.events.emit('guard.changed', { revision: ++guardRevision })
         bridge.events.emit('memory.changed', memoryManager.getState())
@@ -828,21 +841,21 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       bridge.events.emit('ui', { type: 'ui', event: 'settings-toggle', open: event.open })
     }
     if (event.type === 'placement' || (event.type === 'command' && event.cmd === 'topmost')) {
-      windowActions = windowActions.then(() => persistWindow(event.type === 'placement' ? event.snapshot : { ...event.snapshot, topmost: event.topmost }))
+      void persistWindow(event.type === 'placement' ? event.snapshot : { ...event.snapshot, topmost: event.topmost })
     }
   })
 
-  async function persistWindow(snapshot: FloatingWindowSnapshot) {
+  function persistWindow(snapshot: FloatingWindowSnapshot) {
     if (signal.aborted) return
-    await orca.storage.set(STORAGE_FLOATING, floatingPrefs(snapshot)).catch(error => {
+    windowPersistence = windowPersistence.then(async () => {
+      await orca.storage.set(STORAGE_FLOATING, floatingPrefs(snapshot))
+    }).catch(error => {
       if (!signal.aborted) logError('悬浮窗设置保存', error)
     })
   }
 
   async function ensureFloatingStarted() {
-    await hydrate
-    signal.throwIfAborted()
-    await floatingHttp.start()
+    await fastReady
     signal.throwIfAborted()
   }
 
@@ -852,7 +865,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const next = await action()
       signal.throwIfAborted()
       updateWindowState(next)
-      if (persist) await persistWindow(next)
+      if (persist) void persistWindow(next)
       signal.throwIfAborted()
       return floatingHttp.windowState()
     })
@@ -1020,6 +1033,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   function publish(force = false): void {
     if (signal.aborted) return
+    if (floatingTogglesPending > 0) {
+      pendingPublication = force || !!pendingPublication
+      return
+    }
     const tuple = `${measurementsRevision}:${hostRevision}:${rulesRevision}:${globalSettingsRevision}`
     if (!force && lastPublishedTuple === tuple) return
     lastPublishedTuple = tuple
@@ -1243,6 +1260,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
 
     if (previous.freezeWhenHidden && !next.freezeWhenHidden && floatingHttp.consumeFrozenDirty()) {
+      broadcastPresentation()
       bridge.events.emit('dispatch.changed', { revision: ++revision })
       bridge.events.emit('guard.changed', { revision: ++guardRevision })
       bridge.events.emit('memory.changed', memoryManager.getState())
@@ -1975,26 +1993,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return collected
   }
 
-  async function readSessionLinksIfNeeded(force: boolean): Promise<{ links?: Map<string, SessionLink>; fp?: string }> {
-    if (deps.readSessionLinks || force) {
-      return { links: await loadSessionLinks().catch(() => undefined) }
-    }
-    const dataDir = env.ORCA_USER_DATA_PATH || (env.APPDATA && join(env.APPDATA, 'orca'))
-    if (!dataDir) {
-      return { links: await loadSessionLinks().catch(() => undefined) }
-    }
-    const dbPath = join(dataDir, 'agent-session-domain.db')
-    const stamp = async (file: string) => {
-      const info = await stat(file).catch(() => undefined)
-      return info ? `${info.mtimeMs}:${info.size}:${info.ctimeMs}` : 'missing'
-    }
-    const fp = `${await stamp(dbPath)}|${await stamp(`${dbPath}-wal`)}`
-    if (lastSessionLinksFp && fp === lastSessionLinksFp) {
-      return {}
-    }
-    return { links: await loadSessionLinks().catch(() => undefined), fp }
-  }
-
   function refreshHost(forceLive = false): Promise<void> {
     refreshBotChats()
     if (hostRefresh) return hostRefresh
@@ -2003,13 +2001,13 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const readBindingRevision = bindingRevision
     hostRefresh = (async () => {
       const shouldFetchLive = forceLive || (now() - lastLiveFetchAt >= 3000)
-      const [nextHistory, nextWorkspaces, nextFocus, nextAgents, nextLive, linksProbe] = await Promise.all([
+      const [nextHistory, nextWorkspaces, nextFocus, nextAgents, nextLive, links] = await Promise.all([
         orca.host.has('agent.listSessions') ? orca.host.call('agent.listSessions', { limit: 200 }).catch(() => undefined) : undefined,
         orca.host.has('workspace.list') ? orca.host.call('workspace.list').catch(() => undefined) : undefined,
         orca.host.has('workspace.readContext') ? orca.host.call('workspace.readContext').catch(() => undefined) : undefined,
         orca.host.has('agents.list') ? orca.host.call('agents.list').catch(() => undefined) : undefined,
         shouldFetchLive ? kernel.listLiveAgents(signal).catch(() => undefined) : undefined,
-        readSessionLinksIfNeeded(forceLive)
+        loadSessionLinks(undefined, { force: forceLive }).catch(() => undefined)
       ])
       if (signal.aborted) return
       await refreshBoardCache().catch(() => {})
@@ -2042,15 +2040,14 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
           hostChanged = true
         }
       }
-      if (linksProbe.links !== undefined) {
-        if (linksProbe.fp) lastSessionLinksFp = linksProbe.fp
-        const nextLinksFp = `${linksProbe.links.size}:` + Array.from(
-          linksProbe.links.entries(),
+      if (links !== undefined) {
+        const nextLinksFp = `${links.size}:` + Array.from(
+          links.entries(),
           ([k, v]) => `${k}=${v.orcaSessionId}:${v.tabId ?? ''}:${v.title ?? ''}`
         ).join(';')
         if (nextLinksFp !== lastLinksFp) {
           lastLinksFp = nextLinksFp
-          observedLinks = linksProbe.links
+          observedLinks = links
           hostChanged = true
         }
       }
@@ -2144,12 +2141,34 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     scanTimer.unref?.()
   }
 
+  function memoryScanEnabled() {
+    return windowState.visible || globalSettings.memoryAutoT0Enabled || globalSettings.memoryAutoT1Enabled
+  }
+
+  function scheduleMemoryScan(delay = 150): void {
+    if (signal.aborted) return
+    clearTimeout(memoryBootTimer)
+    memoryBootTimer = setTimeout(() => {
+      memoryBootTimer = undefined
+      if (signal.aborted || !memoryScanEnabled()) return
+      if (floatingTogglesPending) return scheduleMemoryScan()
+      const { lastScanAt, scanning } = memoryManager.getSummary()
+      if (scanning || (lastScanAt !== null && now() - lastScanAt < globalSettings.memoryScanIntervalSec * 1000)) return
+      void memoryManager.refresh({ signal }).then(() => {
+        persistMemory()
+        publishMemory()
+      }).catch(error => { if (!signal.aborted) logError('memory.scan', error) })
+    }, delay)
+    memoryBootTimer.unref?.()
+  }
+
   function rescheduleMemoryTimer(): void {
     clearInterval(memoryTimer)
     memoryTimer = undefined
     if (!backgroundMemoryScanEnabled || signal.aborted) return
-    memoryTimer = setInterval(() => {
-      if (signal.aborted) return
+    memoryTimer = setInterval(async () => {
+      if (floatingTogglesPending) await windowActions
+      if (signal.aborted || !memoryScanEnabled()) return
       const quick = memoryManager.quickCheck()
       const hidden = globalSettings.freezeWhenHidden && Boolean(windowState.hwnd) && !windowState.visible
       if (hidden && !(quick.pressureActive && globalSettings.memoryAutoT1Enabled)) return
@@ -2572,7 +2591,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         await orca.storage.set(STORAGE_KERNEL, catalog as unknown as JsonValue).catch(() => {})
       }
     })
-  const hydrate = queueSettings(async () => {
+  const fastReady = (async () => {
     const [
       storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime,
       storedStageFence, storedPrompts, storedInjectionScope, storedWindow, storedBoard, storedGuardEnabled, storedCompactRules, storedManaged, storedBot, storedHarness, storedGlobalSettings, storedMemory, storedMcpHub
@@ -2608,10 +2627,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       if (typeof saved.height === 'number' && Number.isSafeInteger(saved.height) && saved.height >= 240 && saved.height <= 100000) boardWindowState.height = saved.height === 420 ? 0 : saved.height
       boardWindowState.dockMode = saved.dockMode === 'vertical' ? 'vertical' : 'horizontal'
       boardWindowState.directionByMode = { horizontal: saved.directionByMode?.horizontal === 'tb' ? 'tb' : 'lr', vertical: saved.directionByMode?.vertical === 'tb' ? 'tb' : 'lr' }
-      if (saved.height === 420) await persistBoardState()
+      if (saved.height === 420) void persistBoardState()
     }
-    if (storedWindow != null && !(Number(object(storedWindow).heightVersion) >= 3)) await persistWindow(restoredWindow)
-    injectionScopeIndex = kernel.readInjectionScopeIndex()
+    if (storedWindow != null && !(Number(object(storedWindow).heightVersion) >= 3)) void persistWindow(restoredWindow)
     compactLogs = normalizeCompactLogs(storedLogs)
     cooldowns = normalizeCooldowns(storedCooldowns)
     compactAssistAt = normalizeCooldowns(storedAssistAt)
@@ -2619,16 +2637,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     memoryManager.hydrate(storedMemory)
     if (typeof storedMtime === 'number' && Number.isFinite(storedMtime)) lastAgentRoutesMtimeMs = storedMtime
     lastSettingsGuard = storedSettings.autoCompactEnabled
-      savedGuardEnabled = typeof storedGuardEnabled === 'boolean' ? storedGuardEnabled : undefined
-    if (savedGuardEnabled !== undefined && savedGuardEnabled !== lastSettingsGuard) {
-      await orca.settings.set('autoCompactEnabled', savedGuardEnabled).catch(error => logError('自动压缩设置同步', error))
-      lastSettingsGuard = savedGuardEnabled
-    }
+    savedGuardEnabled = typeof storedGuardEnabled === 'boolean' ? storedGuardEnabled : undefined
     const compactRulesByAgent = normalizeCompactRules(storedCompactRules, storedSettings.syncCodexAutoCompactLimit)
-    // Commit the complete map before any native configuration side effect.
-    if (JSON.stringify(storedCompactRules) !== JSON.stringify(compactRulesByAgent)) {
-      await orca.storage.set(STORAGE_COMPACT_RULES, compactRulesByAgent as unknown as JsonValue)
-    }
     const managed = object(storedManaged)
     if (typeof managed.path === 'string' && typeof managed.lastWrittenLimit === 'number' && Number.isSafeInteger(managed.lastWrittenLimit)) {
       codexManaged = { path: managed.path, lastWrittenLimit: managed.lastWrittenLimit }
@@ -2637,39 +2647,47 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       ? normalizeGlobalSettings(storedGlobalSettings)
       : normalizeGlobalSettings(undefined, { guardShowWaiting: storedSettings.guardShowWaiting === true })
     globalSettings = normalizeGlobalSettings({ ...globalSettings, ...botShareSettingOverrides(storedSettings) }, globalSettings)
-    await orca.storage.set(STORAGE_GLOBAL_SETTINGS, globalSettings as unknown as JsonValue)
-    await botShareController.hydrate()
-    if (storedGlobalSettings != null && globalSettings.guardShowWaiting !== (storedSettings.guardShowWaiting === true)) {
-      await orca.settings.set('guardShowWaiting', globalSettings.guardShowWaiting).catch(error => logError('guardShowWaiting 初始化同步', error))
-    }
     mcpHubManager.hydrate(storedMcpHub)
     const hydrated = normalizeConfig({
       ...storedSettings,
       guardShowWaiting: globalSettings.guardShowWaiting,
       autoCompactEnabled: savedGuardEnabled ?? storedSettings.autoCompactEnabled
     }, storedRules, storedStageFence, storedPrompts, storedInjectionScope, storedBot, storedHarness)
+    const initial = { ...hydrated, compactRulesByAgent }
+    advanceEpochs(config, initial)
+    config = { ...initial, guardConfigRevision: ++guardConfigRevision }
+    await floatingHttp.start()
+    return { storedSettings, storedGlobalSettings, storedCompactRules, storedBot, storedHarness, storedLogs, storedRules }
+  })()
+
+  const hydrate = queueSettings(async () => {
+    const stored = await fastReady
+    if (!stored || signal.aborted) return
+    const { storedSettings, storedGlobalSettings, storedCompactRules, storedBot, storedHarness, storedLogs, storedRules } = stored
+    const hydrated = config
+    if (savedGuardEnabled !== undefined && savedGuardEnabled !== lastSettingsGuard) {
+      await orca.settings.set('autoCompactEnabled', savedGuardEnabled).catch(error => logError('自动压缩设置同步', error))
+      lastSettingsGuard = savedGuardEnabled
+    }
+    // Commit the complete map before any native configuration side effect.
+    if (JSON.stringify(storedCompactRules) !== JSON.stringify(hydrated.compactRulesByAgent)) {
+      await orca.storage.set(STORAGE_COMPACT_RULES, hydrated.compactRulesByAgent as unknown as JsonValue)
+    }
+    await orca.storage.set(STORAGE_GLOBAL_SETTINGS, globalSettings as unknown as JsonValue)
+    await botShareController.hydrate()
+    if (signal.aborted) return
+    if (storedGlobalSettings != null && globalSettings.guardShowWaiting !== (storedSettings.guardShowWaiting === true)) {
+      await orca.settings.set('guardShowWaiting', globalSettings.guardShowWaiting).catch(error => logError('guardShowWaiting 初始化同步', error))
+    }
     if (storedBot == null) await orca.storage.set(STORAGE_BOT_INJECTION, hydrated.botInjection as unknown as JsonValue).catch(error => logError('迁移 Bot 注入', error))
     if (storedHarness == null) await orca.storage.set(STORAGE_HARNESS_INJECTION, hydrated.harnessInjection as unknown as JsonValue).catch(error => logError('迁移 Harness 注入', error))
-    await applySettingsConfig({ ...hydrated, compactRulesByAgent }, true)
+    await applySettingsConfig(hydrated, true)
     if (Array.isArray(storedLogs) && storedLogs.length !== compactLogs.length) await persistLogsAndCooldowns()
     if (Array.isArray(storedRules) && storedRules.some(rule => typeof object(rule).agent === 'string')) {
       await orca.storage.set(STORAGE_RULES, config.routingRules as unknown as JsonValue).catch(() => {})
     }
     rescheduleMemoryTimer()
-    if (backgroundMemoryScanEnabled && !signal.aborted) {
-      clearTimeout(memoryBootTimer)
-      memoryBootTimer = setTimeout(() => {
-        memoryBootTimer = undefined
-        if (signal.aborted) return
-        void memoryManager.refresh({ signal }).then(() => {
-          persistMemory()
-          publishMemory()
-        }).catch(error => {
-          if (!signal.aborted) logError('memory.bootScan', error)
-        })
-      }, 1500)
-      ;(memoryBootTimer as unknown as { unref?: () => void }).unref?.()
-    }
+    if (backgroundMemoryScanEnabled && memoryScanEnabled() && !memoryBootTimer) scheduleMemoryScan(1500)
     if (backgroundMcpHubEnabled && globalSettings.mcpHubEnabled && !signal.aborted) {
       clearTimeout(mcpHubBootTimer)
       mcpHubBootTimer = setTimeout(() => {
@@ -2694,6 +2712,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }).then(() => refreshHost(true)).then(async () => {
     if (!signal.aborted) {
       remoteContextTimer = setInterval(() => {
+        if (boardWindowState.drawerState !== 'expanded' && !windowState.visible) return
         void refreshBoardCache().then(() => refreshRemoteContexts()).catch(() => {})
       }, 10_000)
       remoteContextTimer.unref?.()
@@ -2710,7 +2729,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }).catch(() => {})
 
   bridge.rpc.register('dispatch.get', async (input: LedgerQuery = {}): Promise<LedgerPage> => {
-    await ready
+    await fastReady
     const q = (input.search ?? '').trim().toLowerCase()
     const filtered = ledger.filter(row => {
       if (input.depthTier) {
@@ -2769,7 +2788,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   })
 
   bridge.rpc.register('dispatch.config.get', async () => {
-    await settingsQueue
+    await fastReady
     return config
   })
 
@@ -2911,7 +2930,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   })
 
   bridge.rpc.register('settings.get', async () => {
-    await ready
+    await fastReady
     return {
       globalSettings,
       globalSettingsRevision,
@@ -2941,19 +2960,23 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   })
 
   bridge.rpc.register('board.getState', async input => {
-    await ready
+    await fastReady
     boardQuery = input?.scope === 'all' ? { scope: 'all', idleLimit: input.idleLimit, expandedLimits: input.expandedLimits } : { scope: 'active' }
     const { snapshot, signature } = boardSnapshot()
     lastBoardSignature = signature
     boardTrees = new Map([...snapshot.standaloneWorktrees, ...snapshot.managedWorktrees].map(tree => [tree.id, tree]))
     boardBots = new Map(snapshot.bots.map(bot => [bot.id, bot]))
-    void refreshBoardCache().then(publishBoard).catch(() => {})
+    if (!boardCacheFresh(5000)) void refreshBoardCache(5000).then(publishBoard).catch(() => {})
     return { ...snapshot, ...presentation() }
   })
+  let openingBoard = false
   async function openBoard() {
     await ensureFloatingStarted()
-    if (boardWindowState.pinned) await boardWindow.setPinned(true)
-    boardWindowState = await boardWindow.open()
+    openingBoard = true
+    try {
+      if (boardWindowState.pinned) await boardWindow.setPinned(true)
+      boardWindowState = await boardWindow.open()
+    } finally { openingBoard = false }
     await persistBoardState()
     return boardWindowState
   }
@@ -3062,7 +3085,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   })
 
   bridge.rpc.register('guard.getState', async (): Promise<GuardState> => {
-    await ready
+    await fastReady
     if (guardInitializationError) throw guardInitializationError
     const waiting = (row: LedgerSession) => (row.liveState === 'waiting' || row.liveState === 'blocked') &&
       Boolean(row.terminalId || row.orcaSessionId)
@@ -3106,20 +3129,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   bridge.rpc.register('memory.getState', () => {
     const current = memoryManager.getState()
-    if (current.summary.lastScanAt === null &&
-        (backgroundMemoryScanEnabled || Boolean(deps.memoryAdapter)) &&
-        !current.summary.scanning &&
-        !signal.aborted) {
-      void hydrate.catch(() => {}).then(async () => {
-        if (signal.aborted) return
-        const latest = memoryManager.getState()
-        if (latest.summary.lastScanAt !== null || latest.summary.scanning) return
-        await memoryManager.refresh({ signal })
-        persistMemory()
-        publishMemory()
-      }).catch(error => {
-        if (!signal.aborted) logError('memory.getState.refresh', error)
-      })
+    if ((backgroundMemoryScanEnabled || deps.memoryAdapter) && !current.summary.scanning) {
+      void fastReady.then(() => scheduleMemoryScan()).catch(() => {})
     }
     return current
   })
@@ -3127,6 +3138,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   bridge.rpc.register('memory.refresh', async (input, { signal: requestSignal }) => {
     await hydrate.catch(() => {})
     const reqSignal = AbortSignal.any([signal, requestSignal])
+    if (floatingTogglesPending) await windowActions
     await memoryManager.refresh({ force: input?.force !== false, signal: reqSignal })
     persistMemory()
     publishMemory()
@@ -3281,6 +3293,11 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     } finally {
       if (--floatingTogglesPending === 0) {
         clearTimeout(floatingProgressTimer)
+        if (pendingPublication !== undefined) {
+          const force = pendingPublication
+          pendingPublication = undefined
+          setImmediate(() => publish(force))
+        }
         if (floatingProgressVisible) {
           floatingProgressVisible = false
           if (!signal.aborted) updateStatus()
@@ -3333,7 +3350,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let boardActions = Promise.resolve()
   orca.commands.register('dispatch.toggleBoard', () => {
     boardActions = boardActions.then(async () => {
-      await ready
+      await fastReady
       if (boardWindowState.visible) {
         boardWindowState = await boardWindow.tuck()
         await persistBoardState()
@@ -3349,6 +3366,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let stopping: Promise<void> | undefined
   return {
     floatingHttp,
+    ready,
     dispose() {
       return stopping ??= (async () => {
         controller.abort()
@@ -3358,6 +3376,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         mcpHubBootTimer = undefined
         try {
           await Promise.all([
+            within(windowPersistence, 1200, () => {}),
             floatingHttp.close(),
             boardWindow.dispose(),
             botSync.close(),

@@ -254,12 +254,32 @@ function cliError(payload: Record<string, unknown>): string | undefined {
   return typeof message === 'string' && message.trim() ? message.trim() : undefined
 }
 
+const cliFlights = new Map<string, Promise<Record<string, unknown>>>()
+const cliTimeouts = new Map<string, number>()
+
 export function runOrcaJson(cli: string, args: string[], timeoutMs = 12_000, signal?: AbortSignal): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error('Orca CLI 请求已取消'))
-      return
+  if (signal?.aborted) return Promise.reject(new Error('Orca CLI 请求已取消'))
+  // Repeated user commands must still execute independently.
+  if (args[1] === 'send' || args.includes('--focus') || args[1] === 'activate') return executeOrcaJson(cli, args, timeoutMs, signal)
+  const key = JSON.stringify([cli, ...args])
+  const existing = cliFlights.get(key)
+  if (existing) return existing
+  if ((cliTimeouts.get(key) ?? 0) > Date.now()) return Promise.reject(new Error('Orca CLI 等待响应超时'))
+  cliTimeouts.delete(key)
+  const flight = executeOrcaJson(cli, args, timeoutMs, signal).catch(error => {
+    if (error.message === 'Orca CLI 等待响应超时') {
+      const now = Date.now()
+      for (const [command, until] of cliTimeouts) if (until <= now) cliTimeouts.delete(command)
+      cliTimeouts.set(key, now + 30_000)
     }
+    throw error
+  }).finally(() => { cliFlights.delete(key) })
+  cliFlights.set(key, flight)
+  return flight
+}
+
+function executeOrcaJson(cli: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
     const cliEnv = { ...env }
     delete cliEnv.ELECTRON_RUN_AS_NODE
     delete cliEnv.NODE_OPTIONS
@@ -547,7 +567,7 @@ function workerIdentity(originRef: unknown, creatorSessionId: unknown, botCreato
   return { kind, ...(typeof creatorSessionId === 'string' ? { creatorSessionId } : {}) }
 }
 
-const scopeIndexCache = new Map<string, { fingerprint: string; index: InjectionScopeIndex }>()
+const scopeIndexCache = new Map<string, { fingerprint: string; expires: number; index: InjectionScopeIndex }>()
 const botFoldersCache = new Map<string, { fingerprint: string; folders: Map<string, { name: unknown; path: string }> }>()
 
 function statStampSync(path: string): string {
@@ -559,7 +579,7 @@ function statStampSync(path: string): string {
   }
 }
 
-function sqliteFingerprint(dbPath: string): string {
+export function sqliteFingerprint(dbPath: string): string {
   return `${statStampSync(dbPath)}|${statStampSync(`${dbPath}-wal`)}`
 }
 
@@ -570,7 +590,7 @@ export function readInjectionScopeIndex(orcaDataDir?: string, options?: { force?
   const dbPath = join(dataDir, 'orchestration.db')
   const fp = sqliteFingerprint(dbPath)
   const cached = scopeIndexCache.get(dataDir)
-  if (!options?.force && cached && cached.fingerprint === fp) {
+  if (!options?.force && cached && cached.expires > Date.now() && cached.fingerprint === fp) {
     return {
       byTerminal: new Map(cached.index.byTerminal),
       botSessionIds: new Set(cached.index.botSessionIds)
@@ -629,7 +649,7 @@ export function readInjectionScopeIndex(orcaDataDir?: string, options?: { force?
     const oldest = scopeIndexCache.keys().next().value
     if (oldest !== undefined) scopeIndexCache.delete(oldest)
   }
-  scopeIndexCache.set(dataDir, { fingerprint: fp, index: fresh })
+  if (fresh !== fallbackIndex) scopeIndexCache.set(dataDir, { fingerprint: fp, expires: Date.now() + 5000, index: fresh })
   return {
     byTerminal: new Map(fresh.byTerminal),
     botSessionIds: new Set(fresh.botSessionIds)

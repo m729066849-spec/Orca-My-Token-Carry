@@ -12,6 +12,7 @@
   const storedScope = (() => { try { const value = localStorage.getItem('omtc.board.scope'); return value === 'all' || value === 'active' ? value : 'active' } catch { return 'active' } })()
   const storedCardMode = (() => { try { const value = localStorage.getItem('omtc.board.cardMode'); return value === 'full' || value === 'telemetry' ? 'full' : value === 'compact' ? 'compact' : 'lod' } catch { return 'lod' } })()
   let snapshot, layout, hubCard, scope = storedScope, cardMode = storedCardMode, dockMode = 'horizontal'
+  let layoutSnapshot, layoutDirection, repaintTimer
   let directionByMode = { horizontal: 'lr', vertical: 'lr' }
   let direction = 'lr'
   let panX = 0, panY = 0, scale = 1, userViewportDirty = false, fitPending = true
@@ -530,26 +531,42 @@
     scene()
   }
   let cfg={boardOceanEnabled:true,boardOceanLayout:'horizon',boardOceanTempo:'linked',boardOceanTone:'subtle',boardOceanFps:30,lowPowerRender:false},revision=-1,boardHiddenByHost=false
-  function presentation(data){
-    if(!data||typeof data!=='object')return
-    if(data.revision<revision)return
+  let epoch = null
+  function presentation(data, fromState = false) {
+    if (!data || typeof data !== 'object') return false
+    const nextHidden = data.boardPresentation ? data.boardPresentation.visible === false : data.windowState?.visible === false
+    if (data.epoch && epoch && data.epoch !== epoch) {
+      revision = -1
+      layoutSnapshot = undefined
+      if (!fromState) { queryRevision++; void load() }
+    }
+    if (data.epoch) epoch = data.epoch
+    if (data.revision < revision) {
+      if (!fromState && nextHidden !== boardHiddenByHost) void load()
+      return false
+    }
     const wasHidden = boardHiddenByHost || !snapshot
-    revision=data.revision
+    revision = data.revision ?? revision
     cfg=data.oceanSettings||data.globalSettings||cfg
-    boardHiddenByHost=data.boardPresentation?data.boardPresentation.visible===false:data.windowState?.visible===false
+    boardHiddenByHost = nextHidden
+    if (boardHiddenByHost) cancelRepaint()
     if (wasHidden && !boardHiddenByHost) { age = 0; cycle = 0; oceanFiberCenterX = 0 }
     canvas.classList.toggle('paused',boardHiddenByHost||document.hidden)
+    return true
   }
   let wakeFlight
   function wakeBoard(){
     if (!boardHiddenByHost || document.hidden || window.innerWidth <= 64 || window.innerHeight <= 64) return
-    if (wakeFlight) return
+    if (wakeFlight) return wakeFlight
+    const requested = queryRevision
     wakeFlight = plugin.request('board.getState', { scope, idleLimit: 6, expandedLimits: { ...expandedLimits } }).then(next => {
-      if (next?.boardPresentation?.visible === false || next?.windowState?.visible === false) return
-      presentation(next)
-      snapshot = next
+      if (requested !== queryRevision || !presentation(next, true)) return
+      applySnapshotMeta(next)
+      ensureLayout()
       syncTimer()
+      if (!boardHiddenByHost && !canvasReady()) scheduleRepaint()
     }).catch(() => {}).finally(() => { wakeFlight = undefined })
+    return wakeFlight
   }
   function ocean(){
     const explicitlyDisabled=cfg?.boardOceanEnabled===false
@@ -898,6 +915,7 @@
   }
 
   function syncRhythm() {
+    if (!snapshot?.orcaHub) return
     const segments = hubCard?.segments
     const active = segments && !document.hidden && !boardHiddenByHost
     if (!active) {
@@ -970,9 +988,45 @@
   }
 
   let inFlight, reloadQueued = false
+  function rebuildLayout(compact = compactAt(scale)) {
+    layout = buildLayout(snapshot, compact, direction)
+    layoutSnapshot = snapshot
+    layoutDirection = direction
+  }
+
+  function ensureLayout() {
+    if (!snapshot) return false
+    if (!layout || layoutSnapshot !== snapshot || layoutDirection !== direction) rebuildLayout()
+    return true
+  }
+
+  function canvasReady() {
+    return !document.hidden && canvas.clientWidth >= 64 && canvas.clientHeight >= 64
+  }
+
+  function cancelRepaint() {
+    clearTimeout(repaintTimer)
+    repaintTimer = undefined
+  }
+
+  function scheduleRepaint(attempt = 0) {
+    if (boardHiddenByHost) return cancelRepaint()
+    if (repaintTimer != null || attempt >= 12) return
+    repaintTimer = setTimeout(() => {
+      repaintTimer = undefined
+      if (boardHiddenByHost) return
+      if (!canvasReady()) return scheduleRepaint(attempt + 1)
+      if (!ensureLayout()) return
+      if (fitPending && !userViewportDirty) fitToView()
+      else syncTimer()
+    }, 50)
+  }
+
   function viewport() {
+    if (!layout && snapshot) ensureLayout()
     if (!layout || boardHiddenByHost || document.hidden) return
     const w = canvas.clientWidth, h = canvas.clientHeight, ratio = window.devicePixelRatio || 1
+    if (w < 64 || h < 64) { scheduleRepaint(); return }
     W=w; H=h
     const activeRows = layout.output.filter(item => item.kind === 'session' && item.status === 'running')
     activeFiberCenterX = activeRows.length
@@ -1017,8 +1071,8 @@
   function fitToView(overview = false) {
     fitPending = true
     const w = canvas.clientWidth, h = canvas.clientHeight
-    if (!snapshot?.orcaHub || !w || !h) return
-    layout = buildLayout(snapshot, compactAt(1), direction)
+    if (!snapshot?.orcaHub || boardHiddenByHost || !canvasReady()) return
+    rebuildLayout(compactAt(1))
     mountHub(layout.hub)
     const inset = safeInsets(), availableWidth = Math.max(1, w - inset.left - 24), availableHeight = Math.max(1, h - inset.top - 24)
     const available = () => Math.min(availableWidth / Math.max(1, layout.width), availableHeight / Math.max(1, layout.height))
@@ -1028,7 +1082,7 @@
       : Math.max(overview ? 0.42 : comfortMin, Math.min(1, available()))
     scale = fitScale()
     if (layout.compact !== compactAt(scale)) {
-      layout = buildLayout(snapshot, compactAt(scale), direction)
+      rebuildLayout()
       const refinedScale = fitScale()
       // Keep the first safe fit if the smaller layout would cross back over the LOD threshold.
       if (layout.compact === compactAt(refinedScale)) scale = refinedScale
@@ -1041,7 +1095,7 @@
 
   function focusCard(key) {
     scale = Math.max(0.9, scale)
-    layout = buildLayout(snapshot, compactAt(scale), direction)
+    rebuildLayout()
     const item = layout.byKey.get(key)
     if (!item) return fitToView()
     selected = key
@@ -1052,9 +1106,8 @@
     viewport()
   }
 
-  function render(next) {
+  function applySnapshotMeta(next) {
     snapshot = next
-    presentation(next)
     dockMode = next.windowState?.dockMode === 'vertical' ? 'vertical' : 'horizontal'
     directionByMode = next.windowState?.directionByMode || { horizontal: 'lr', vertical: 'lr' }
     direction = directionByMode[dockMode] === 'tb' ? 'tb' : 'lr'
@@ -1062,7 +1115,6 @@
     canvas.classList.toggle('is-horizontal', dockMode === 'horizontal')
     for (const button of document.querySelectorAll('[data-board-dock]')) attr(button, 'aria-pressed', button.dataset.boardDock === dockMode)
     for (const button of document.querySelectorAll('[data-board-direction]')) attr(button, 'aria-pressed', button.dataset.boardDirection === direction)
-    if (boardHiddenByHost || document.hidden) syncTimer()
     notice.hidden = true
     const c = next.counts
     for (const [name, value] of Object.entries({ running: c.running, waiting: c.waiting, idle: c.idle + c.foldedIdle, tps: rate(c.totalActiveTps) })) {
@@ -1071,14 +1123,25 @@
     syncControls()
     empty.hidden = next.sessions.length > 0
     empty.querySelector('[data-board-toggle-idle]').hidden = true
+  }
+
+  function render(next) {
+    presentation(next, true)
+    applySnapshotMeta(next)
+    if (boardHiddenByHost || !canvasReady()) {
+      ensureLayout()
+      if (boardHiddenByHost || document.hidden) syncTimer()
+      scheduleRepaint()
+      return
+    }
     if (focusBranch) {
       const { id, offset } = focusBranch
       focusBranch = null
       const rows = next.sessions.filter(row => (row.rootId === id || row.worktreeNodeId === id) && row.boardStatus === 'idle')
       focusCard('session:' + rows[offset]?.key)
-    } else if (fitPending && !userViewportDirty && next.orcaHub && canvas.clientWidth && canvas.clientHeight) fitToView()
+    } else if (fitPending && !userViewportDirty && next.orcaHub) fitToView()
     else {
-      layout = buildLayout(next, compactAt(scale), direction)
+      ensureLayout()
       viewport()
     }
   }
@@ -1112,7 +1175,7 @@
     userViewportDirty = true
     if (beforeCompact !== compactAt(scale) && snapshot) {
       const anchor = layout.output.find(item => wx >= item.x && wx <= item.x + item.width && wy >= item.y && wy <= item.y + item.height)
-    layout = buildLayout(snapshot, compactAt(scale), direction)
+      rebuildLayout()
       if (anchor) {
         const nextItem = layout.byKey.get(anchor.key)
         panX = px - (nextItem.x + (wx - anchor.x) * nextItem.width / anchor.width) * scale
@@ -1191,7 +1254,7 @@
     if (toggle) {
       const id = toggle.dataset.boardToggleBotWs
       expandedBotWs[id] = !expandedBotWs[id]
-      if (snapshot) { layout = buildLayout(snapshot, compactAt(scale), direction); viewport() }
+      if (snapshot) { rebuildLayout(); viewport() }
       return
     }
     const wsItem = event.target.closest?.('[data-board-open-worktree]')
@@ -1273,19 +1336,20 @@
       } finally { jumping = false }
     }
   })
-  new ResizeObserver(() => { wakeBoard(); if (fitPending && !userViewportDirty) fitToView(); else viewport() }).observe(canvas)
+  new ResizeObserver(() => {
+    if (boardHiddenByHost || !canvasReady()) return
+    if (fitPending && !userViewportDirty) fitToView()
+    else if (ensureLayout()) viewport()
+  }).observe(canvas)
   plugin.on('ready', load)
   plugin.on('board.presentation', data => {
     const wasHidden = boardHiddenByHost
-    presentation(data)
-    syncTimer()
-    if (wasHidden && !boardHiddenByHost && snapshot && !layout) {
-      if (fitPending && !userViewportDirty) fitToView()
-      else {
-        layout = buildLayout(snapshot, compactAt(scale), direction)
-        viewport()
-      }
-    }
+    if (!presentation(data)) return
+    if (boardHiddenByHost) return syncTimer()
+    if (!ensureLayout()) { if (!inFlight) void load(); return }
+    if (fitPending && !userViewportDirty && canvasReady()) fitToView()
+    else if (wasHidden || !canvasReady()) scheduleRepaint()
+    else viewport()
   })
   plugin.on('board.changed', load)
   plugin.on('board.fit', fitToView)
@@ -1304,7 +1368,10 @@
     ocean()
     viewport()
   }
-  document.addEventListener('visibilitychange', syncTimer)
+  document.addEventListener('visibilitychange', () => {
+    syncTimer()
+    if (!document.hidden && !boardHiddenByHost) scheduleRepaint()
+  })
   window.addEventListener('focus', wakeBoard)
   syncControls()
   syncTimer()

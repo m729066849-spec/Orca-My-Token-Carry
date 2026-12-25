@@ -27,9 +27,13 @@ import {
 const execFileAsync = promisify(execFile)
 const HEAVY_CACHE_TTL_MS = 120_000
 const T1_COOLDOWN_MS = 10 * 60_000
+const AUTO_T1_SILENT_MS = 300_000
+const AUTO_T1_BACKOFF_MS = 60_000
+const MAX_AUTO_T1_PER_ROUND = 1
+const SESSION_RECHECK_TIMEOUT_MS = 15_000
+const SESSION_RECHECK_REFUSAL = '会话仍活跃或状态未确认，已拒绝休眠'
 const HISTORY_LIMIT = 40
 const CODEX_START_TIME_TOLERANCE_MS = 3_000
-const HYSTERESIS_MARGIN_PCT = 3
 const AGENT_PROCESS_NAMES = new Set(['agy.exe', 'claude.exe', 'codex.exe'])
 
 export const HARD_PROCESS_BLACKLIST = new Set([
@@ -86,13 +90,22 @@ export type MemoryProcessAttribution = {
   detail: string
 }
 
+export type MemoryAuditActivity = {
+  sessionId: string
+  lastActivityAt?: number
+  awaitingAgentReply?: boolean
+  pendingToolCalls?: number
+}
+
 export type MemoryCollectorSnapshot = {
   diagnostics?: unknown
   agents?: unknown
+  agentsHealthy?: boolean
   terminals?: unknown
   tabs?: unknown
   annotations?: Record<string, unknown>
   workers?: unknown
+  workersHealthy?: boolean
   ports?: unknown
   automations?: unknown
   cleanup?: unknown
@@ -101,6 +114,8 @@ export type MemoryCollectorSnapshot = {
   botItems?: unknown
   botChats?: unknown
   sessionDomainRecords?: unknown[]
+  sessionDomainHealthy?: boolean
+  auditActivity?: readonly MemoryAuditActivity[]
   lookAround?: unknown
   processes?: ProcessSnapshotRow[]
   hostMemory?: HostMemorySample
@@ -121,9 +136,10 @@ export type MemoryExecutionAdapter = {
 
 export type MemoryCollectorAdapter = MemoryExecutionAdapter & {
   collect?: (signal?: AbortSignal) => Promise<MemoryCollectorSnapshot>
+  collectSessionSafety?: (sessionId: string, signal?: AbortSignal) => Promise<MemoryCollectorSnapshot>
   runJson?: (args: string[], timeoutMs?: number, signal?: AbortSignal) => Promise<Record<string, unknown>>
   readJson?: (path: string) => Promise<unknown>
-  readSqlite?: (path: string, query: string) => Promise<unknown[]>
+  readSqlite?: (path: string, query: string, sessionId?: string) => Promise<unknown[]>
   processSnapshot?: (signal?: AbortSignal) => Promise<ProcessSnapshotRow[]>
   hostMemory?: () => HostMemorySample
 }
@@ -138,6 +154,7 @@ export type MemoryManagerDeps = {
   processId?: number
   orcaDataDir?: string
   resolveCli?: () => string
+  auditActivity?: () => readonly MemoryAuditActivity[]
   hostContext?: () => { activeWorktreeId?: string | null; activeWorkspaceId?: string | null }
   openWorkspace?: (workspaceId: string) => Promise<{ opened: boolean }>
   openChangedDiff?: (worktreePath: string) => Promise<{ ok: boolean; detail: string }>
@@ -174,6 +191,7 @@ type ItemExecMeta = {
   rootPid?: number | null
   rootName?: string
   rootCreationTimeMs?: number
+  lastActivityAt?: number
 }
 
 function record(value: unknown): RecordValue {
@@ -274,6 +292,10 @@ function resultPayload(value: unknown): RecordValue {
 }
 
 function rows(value: unknown, ...keys: string[]): unknown[] {
+  return optionalRows(value, ...keys) ?? []
+}
+
+function optionalRows(value: unknown, ...keys: string[]): unknown[] | undefined {
   if (Array.isArray(value)) return value
   const root = record(value)
   const payload = resultPayload(value)
@@ -283,7 +305,145 @@ function rows(value: unknown, ...keys: string[]): unknown[] {
       if (Array.isArray(record(source[key]).items)) return record(source[key]).items as unknown[]
     }
   }
-  return []
+  return undefined
+}
+
+function sessionKey(value: unknown): string {
+  return text(value).toLowerCase().replace(/^orca_session_id:/, '')
+}
+
+function hasAutoT1Silence(lastActivityAt: number | undefined, now: number): boolean {
+  return Boolean(lastActivityAt && now - lastActivityAt >= AUTO_T1_SILENT_MS)
+}
+
+function agentSessionId(row: RecordValue): string {
+  return text(row.orcaSessionId || row.sessionId || row.id)
+}
+
+const ACTIVE_AGENT_STATES = new Set(['working', 'blocked', 'waiting', 'running', 'busy'])
+const ACTIVE_WORKER_STATES = new Set(['queued', 'starting', 'ready', 'active', ...ACTIVE_AGENT_STATES])
+
+function getAgentState(row: RecordValue): string {
+  const state = text(row.state).toLowerCase()
+  return state === 'done' || ACTIVE_AGENT_STATES.has(state) ? state : 'unknown'
+}
+
+function isLocalWorker(row: RecordValue): boolean {
+  const host = text(row.host).toLowerCase()
+  return !host || host === 'local'
+}
+
+function isActiveWorker(row: RecordValue): boolean {
+  const liveness = text(row.liveness).toLowerCase()
+  return liveness === 'live' || (liveness !== 'exited' && (
+    ACTIVE_WORKER_STATES.has(text(row.state).toLowerCase()) || text(row.terminalState).toLowerCase() === 'active'
+  ))
+}
+
+function workerWorkspaceKeys(row: RecordValue): string[] {
+  return [row.worktreeId, row.workspace, row.workspaceId, row.worktreePath, row.workspacePath, row.path].map(text)
+}
+
+function workerSessionId(worker: RecordValue, agents: readonly unknown[]): string {
+  const direct = text(worker.orcaSessionId || worker.sessionId)
+  if (direct) return direct
+  const handle = normKey(text(worker.terminal || worker.terminalHandle))
+  const dispatch = text(worker.dispatchId || worker.id).toLowerCase()
+  for (const value of agents) {
+    const agent = record(value)
+    if ((handle && handle === normKey(text(agent.terminalHandle || agent.terminalId || agent.paneKey))) ||
+        (dispatch && dispatch === text(agent.dispatchId).toLowerCase())) {
+      const id = text(agent.orcaSessionId || agent.sessionId)
+      if (id) return id
+    }
+  }
+  return ''
+}
+
+function chatWorkspaces(agent: RecordValue): string[] {
+  return [text(agent.worktreeId || agent.workspaceId || agent.workspace), text(agent.worktreePath || agent.workspacePath || agent.path)]
+}
+
+function collectChatSafety(snapshot: MemoryCollectorSnapshot) {
+  const agentRows = rows(snapshot.agents, 'agents', 'sessions')
+  const agentsBySession = new Map<string, RecordValue[]>()
+  const liveWorkerSessions = new Set<string>()
+  const liveWorkerWorkspaces = new Set<string>()
+  const liveWorkerTerminals = new Set<string>()
+  const activityBySession = new Map<string, { lastActivityAt: number; active: boolean }>()
+
+  function mergeActivity(key: string, lastActivityAt: number, active: boolean) {
+    if (!key) return
+    const previous = activityBySession.get(key)
+    activityBySession.set(key, {
+      lastActivityAt: Math.max(lastActivityAt, previous?.lastActivityAt ?? 0),
+      active: active || previous?.active === true
+    })
+  }
+
+  for (const value of agentRows) {
+    const agent = record(value)
+    const key = sessionKey(agentSessionId(agent))
+    if (!key) continue
+    const matches = agentsBySession.get(key) ?? []
+    matches.push(agent)
+    agentsBySession.set(key, matches)
+    mergeActivity(key, parseEpochMs(agent.updatedAt) ?? 0, false)
+  }
+  for (const value of rows(snapshot.workers, 'workers', 'items')) {
+    const worker = record(value)
+    if (!isLocalWorker(worker) || !isActiveWorker(worker)) continue
+    const handle = normKey(text(worker.terminal || worker.terminalHandle))
+    if (handle) liveWorkerTerminals.add(handle)
+    const key = sessionKey(workerSessionId(worker, agentRows))
+    if (key) liveWorkerSessions.add(key)
+    addWorktreeKeys(liveWorkerWorkspaces, ...workerWorkspaceKeys(worker))
+  }
+  for (const value of snapshot.sessionDomainRecords ?? []) {
+    const row = record(value)
+    const key = sessionKey(row.session_id || row.sessionId)
+    let active = false
+    try {
+      const payload = typeof row.record_json === 'string' ? record(JSON.parse(row.record_json)) : row
+      if (payload.lastTurn && typeof payload.lastTurn === 'object') {
+        const turnState = text(record(payload.lastTurn).state).toLowerCase()
+        active = turnState !== 'done' && turnState !== 'settled'
+      }
+    } catch {
+      active = true
+    }
+    mergeActivity(key, Math.max(parseEpochMs(row.last_activity_at) ?? 0, parseEpochMs(row.last_event_at) ?? 0), active)
+  }
+  for (const audit of snapshot.auditActivity ?? []) {
+    mergeActivity(sessionKey(audit.sessionId), parseEpochMs(audit.lastActivityAt) ?? 0,
+      audit.awaitingAgentReply === true || num(audit.pendingToolCalls) > 0)
+  }
+
+  return {
+    agentRows,
+    liveWorkerTerminals,
+    forSession(sessionId: string, workspaces: readonly (string | null)[], isLookAround = false) {
+      const key = sessionKey(sessionId)
+      const agents = agentsBySession.get(key) ?? []
+      const states = new Set(agents.map(getAgentState))
+      const state = snapshot.agentsHealthy !== false && states.size === 1 ? getAgentState(agents[0]) : 'unknown'
+      const activity = activityBySession.get(key)
+      const inLiveWorker = liveWorkerSessions.has(key) || (!isLookAround &&
+        hasAnyWorktreeKey(liveWorkerWorkspaces, ...workspaces, ...agents.flatMap(chatWorkspaces)))
+      const activeReason = (!isLookAround && state !== 'done') || ACTIVE_AGENT_STATES.has(state)
+        ? `会话处于 ${state} 状态`
+        : inLiveWorker
+          ? '关联活跃 Worker 或所属工作区'
+          : !isLookAround && snapshot.workersHealthy === false
+            ? '未能确认活跃 Worker 与所属工作区'
+          : activity?.active
+            ? '会话轮次未结束、等待响应或仍有待完成的工具调用'
+            : !isLookAround && snapshot.sessionDomainHealthy === false
+              ? '未能确认会话轮次与活动记录'
+              : ''
+      return { state, activeReason, lastActivityAt: activity?.lastActivityAt ?? 0 }
+    }
+  }
 }
 
 function idHash(sessionId: string): string {
@@ -674,11 +834,11 @@ async function defaultReadJson(path: string): Promise<unknown> {
   }
 }
 
-async function defaultReadSqlite(path: string, query: string): Promise<unknown[]> {
+async function defaultReadSqlite(path: string, query: string, sessionId?: string): Promise<unknown[]> {
   const { DatabaseSync } = await import('node:sqlite')
   const db = new DatabaseSync(path, { readOnly: true })
   try {
-    return db.prepare(query).all() as unknown[]
+    return db.prepare(query).all(...(sessionId ? [sessionId] : [])) as unknown[]
   } finally {
     db.close()
   }
@@ -761,12 +921,69 @@ function createCollector(deps: MemoryManagerDeps): MemoryCollectorAdapter {
     ? (injected.processSnapshot ?? (async () => []))
     : defaultProcessSnapshot
 
+  const collectSessionDomain = async (sessionId?: string): Promise<Pick<MemoryCollectorSnapshot, 'sessionDomainRecords' | 'sessionDomainHealthy'>> => {
+    if (!readSqlite) return {}
+    const query = sessionId
+      ? `SELECT scoped.session_id, r.record_json, c.last_activity_at,
+          (SELECT MAX(saved_at) FROM journal_events WHERE session_id = scoped.session_id) AS last_event_at
+        FROM (SELECT ? AS session_id) scoped
+        LEFT JOIN agent_session_records r USING (session_id)
+        LEFT JOIN journal_chat_state c USING (session_id)`
+      : `WITH events AS (SELECT session_id, MAX(saved_at) AS last_event_at FROM journal_events GROUP BY session_id),
+          sessions AS (SELECT session_id FROM agent_session_records UNION SELECT session_id FROM journal_chat_state UNION SELECT session_id FROM events)
+        SELECT sessions.session_id, r.record_json, c.last_activity_at, events.last_event_at
+        FROM sessions LEFT JOIN agent_session_records r USING (session_id)
+        LEFT JOIN journal_chat_state c USING (session_id) LEFT JOIN events USING (session_id)`
+    try {
+      const sessionDomainRecords = await readSqlite(join(dataDir, 'agent-session-domain.db'), query, sessionId)
+      return { sessionDomainRecords, sessionDomainHealthy: true }
+    } catch {
+      return { sessionDomainHealthy: false }
+    }
+  }
+
+  const collectAgents = async (signal?: AbortSignal): Promise<Pick<MemoryCollectorSnapshot, 'agents' | 'agentsHealthy'>> => {
+    try {
+      const payload = await runJson(['agent', 'list', '--environment', 'local', '--json'], 8_000, signal)
+      const agents = optionalRows(payload, 'agents', 'sessions')
+      return { agents, agentsHealthy: payload.ok !== false && agents !== undefined }
+    } catch {
+      return { agentsHealthy: false }
+    }
+  }
+
+  const collectWorkers = async (signal?: AbortSignal): Promise<Pick<MemoryCollectorSnapshot, 'workers' | 'workersHealthy'>> => {
+    const workers: unknown[] = []
+    const cursors = new Set<string>()
+    const args = ['orchestration', 'worker-list', '--limit', '100', '--environment', 'local', '--json']
+    let cursor = ''
+    try {
+      do {
+        signal?.throwIfAborted()
+        const payload = await runJson(cursor ? [...args, '--cursor', cursor] : args, 8_000, signal)
+        const page = optionalRows(payload, 'workers', 'items')
+        const result = resultPayload(payload)
+        if (payload.ok === false || !page || text(record(result.scope).source) === 'bound') {
+          return { workers, workersHealthy: false }
+        }
+        workers.push(...page)
+        cursor = text(result.nextCursor)
+        if (cursors.has(cursor)) return { workers, workersHealthy: false }
+        if (cursor) cursors.add(cursor)
+      } while (cursor)
+      return { workers, workersHealthy: true }
+    } catch {
+      return { workers, workersHealthy: false }
+    }
+  }
+
   if (injected?.collect) {
     return {
       ...injected,
       runJson,
       readJson,
-      processSnapshot
+      processSnapshot,
+      collectSessionSafety: injected.collectSessionSafety ?? ((_, signal) => injected.collect!(signal))
     }
   }
 
@@ -776,6 +993,12 @@ function createCollector(deps: MemoryManagerDeps): MemoryCollectorAdapter {
     readJson,
     readSqlite,
     processSnapshot,
+    collectSessionSafety: injected?.collectSessionSafety ?? (async (sessionId, signal) => {
+      const [agents, workers] = await Promise.all([collectAgents(signal), collectWorkers(signal)])
+      signal?.throwIfAborted()
+      const domain = await collectSessionDomain(sessionId)
+      return { ...agents, ...workers, ...domain }
+    }),
     async collect(signal) {
       const safeCall = async (args: string[], timeout = 15_000): Promise<RecordValue> => {
         try {
@@ -784,19 +1007,20 @@ function createCollector(deps: MemoryManagerDeps): MemoryCollectorAdapter {
           return {}
         }
       }
-      const [diagnostics, agents, terminals, tabs, workers, ports, automations, cleanup, botsPayload, lookAround, processes] =
+      const [diagnostics, agents, terminals, tabs, workers, ports, automations, cleanup, botsPayload, lookAround, processes, domain] =
         await Promise.all([
           safeCall(['diagnostics', 'memory', '--environment', 'local', '--json']),
-          safeCall(['agent', 'list', '--environment', 'local', '--json']),
+          collectAgents(signal),
           safeCall(['terminal', 'list', '--environment', 'local', '--json']),
           safeCall(['tab', 'list', '--worktree', 'all', '--json']),
-          safeCall(['orchestration', 'worker-list', '--limit', '100', '--json']),
+          collectWorkers(signal),
           safeCall(['ports', '--all', '--json']),
           safeCall(['automations', 'list', '--json']),
           safeCall(['workspace', 'cleanup', 'preview', '--json']),
           safeCall(['bot', 'list', '--environment', 'local', '--json']),
           readJson(join(dataDir, 'bot-look-around.json')).catch(() => null),
-          processSnapshot(signal).catch((): ProcessSnapshotRow[] => [])
+          processSnapshot(signal).catch((): ProcessSnapshotRow[] => []),
+          collectSessionDomain()
         ])
 
       const botChatsByBot: Record<string, unknown> = {}
@@ -832,18 +1056,6 @@ function createCollector(deps: MemoryManagerDeps): MemoryCollectorAdapter {
         }
       }
 
-      let sessionDomainRecords: unknown[] = []
-      if (readSqlite) {
-        try {
-          sessionDomainRecords = await readSqlite(
-            join(dataDir, 'agent-session-domain.db'),
-            'SELECT session_id, record_json FROM agent_session_records'
-          )
-        } catch {
-          sessionDomainRecords = []
-        }
-      }
-
       const annotations: Record<string, unknown> = {}
       const candidateTabIds: string[] = []
       for (const value of rows(tabs, 'tabs', 'items')) {
@@ -867,18 +1079,18 @@ function createCollector(deps: MemoryManagerDeps): MemoryCollectorAdapter {
       const hostCtx = deps.hostContext?.()
       return {
         diagnostics,
-        agents,
+        ...agents,
         terminals,
         tabs,
         annotations,
-        workers,
+        ...workers,
         ports,
         automations,
         cleanup,
         bots: botsPayload,
         botChatsByBot,
         botItems,
-        sessionDomainRecords,
+        ...domain,
         lookAround,
         processes,
         activeWorktreeId: hostCtx?.activeWorktreeId ?? null,
@@ -942,7 +1154,7 @@ function buildItems(
       const c = record(rawChat)
       const sid = text(c.agentSessionId || c.orcaSessionId || c.sessionId)
       if (!sid) continue
-      diagChatsBySession.set(sid.toLowerCase(), {
+      diagChatsBySession.set(sessionKey(sid), {
         worktreeId: wtId || null,
         worktreePath: wtPath || null,
         repoName,
@@ -1094,29 +1306,9 @@ function buildItems(
   }
 
   // Live Workers -> active_work protection.
-  const liveWorkerDispatches = new Set<string>()
-  const liveWorkerTerminals = new Set<string>()
-  const liveWorkerSessions = new Set<string>()
   const workerList = rows(snapshot.workers, 'workers', 'items')
-  for (const value of workerList) {
-    const w = record(value)
-    const host = text(w.host).toLowerCase()
-    if (host && host !== 'local') continue
-    const dispatchId = text(w.dispatchId || w.id)
-    const liveness = text(w.liveness).toLowerCase()
-    if (liveness === 'live') {
-      if (dispatchId) liveWorkerDispatches.add(dispatchId.toLowerCase())
-      const term = text(w.terminal)
-      if (term) {
-        liveWorkerTerminals.add(normKey(term))
-        if (term.startsWith('structworker_')) {
-          liveWorkerSessions.add(term.slice('structworker_'.length).toLowerCase())
-        }
-      }
-      const sid = text(w.orcaSessionId || w.sessionId)
-      if (sid) liveWorkerSessions.add(sid.toLowerCase())
-    }
-  }
+  const chatSafety = collectChatSafety(snapshot)
+  const { liveWorkerTerminals } = chatSafety
 
   // Enabled Automations -> scheduled_wakeup protection.
   const scheduledSessions = new Set<string>()
@@ -1186,7 +1378,7 @@ function buildItems(
       const sid = text(run.sessionId)
       const endedAt = optNum(run.endedAt)
       if (sid && endedAt && endedAt > 0) {
-        lookAroundEnded.set(sid.toLowerCase(), Math.max(lookAroundEnded.get(sid.toLowerCase()) ?? 0, endedAt))
+      lookAroundEnded.set(sessionKey(sid), Math.max(lookAroundEnded.get(sessionKey(sid)) ?? 0, endedAt))
       }
     }
   }
@@ -1411,15 +1603,15 @@ function buildItems(
   // 3. Workers (T0 / PROTECTED)
   for (const value of workerList) {
     const w = record(value)
-    const host = text(w.host).toLowerCase()
-    if (host && host !== 'local') continue
+    if (!isLocalWorker(w)) continue
     const dispatchId = text(w.dispatchId || w.id)
     if (!dispatchId) continue
     const liveness = text(w.liveness).toLowerCase()
+    const isActive = isActiveWorker(w)
     const terminalState = text(w.terminalState).toLowerCase()
-    if (liveness !== 'live' && terminalState !== 'reclaimable') continue
+    if (!isActive && terminalState !== 'reclaimable') continue
     const shields: MemoryShieldBadge[] = []
-    if (liveness === 'live') shields.push(shield('active_work', 'Worker 仍在运行'))
+    if (isActive) shields.push(shield('active_work', 'Worker 仍在运行'))
     if (itemProtectedDispatches.has(dispatchId.toLowerCase())) {
       shields.push(shield('active_work', '关联开放 Bot Item'))
     }
@@ -1432,15 +1624,14 @@ function buildItems(
     }
     const termHandle = text(w.terminal || w.terminalHandle)
     const workerAgent = normalizeAgentKind(text(w.agent).split('/')[0])
-    const workerSessionId = text(w.orcaSessionId || w.sessionId) ||
-      (termHandle.startsWith('structworker_') ? termHandle.slice('structworker_'.length) : '')
-    const diagChat = workerSessionId ? diagChatsBySession.get(workerSessionId.toLowerCase()) : undefined
+    const realSessionId = workerSessionId(w, chatSafety.agentRows)
+    const diagChat = realSessionId ? diagChatsBySession.get(sessionKey(realSessionId)) : undefined
     const diagTerm =
       (termHandle ? diagSessionByHandle.get(normKey(termHandle)) : undefined) ??
-      (workerSessionId ? diagSessionById.get(workerSessionId.toLowerCase()) : undefined)
+      (realSessionId ? diagSessionById.get(realSessionId.toLowerCase()) : undefined)
     const workerPid = optNum(w.pid) ?? diagTerm?.pid ?? null
-    const workerAttr = workerSessionId
-      ? attributeAgentProcessTree(processRows, workerSessionId, workerAgent, optNum(w.processStartTimeMs) ?? undefined, codexRecords)
+    const workerAttr = realSessionId
+      ? attributeAgentProcessTree(processRows, realSessionId, workerAgent, optNum(w.processStartTimeMs) ?? undefined, codexRecords)
       : null
     const workerTreeMem = Math.max(
       subtreeMemoryBytes(processRows, processByPid, workerPid),
@@ -1454,8 +1645,8 @@ function buildItems(
       workerTreeMem
     )
     const cpuPct = Math.max(num(w.cpuPct), diagChat?.cpu ?? 0, diagTerm?.cpu ?? 0)
-    const isReclaimable = terminalState === 'reclaimable' && liveness !== 'live'
-    const hasLiveTerminal = Boolean(termHandle) && (livingTerminalHandles.has(normKey(termHandle)) || liveness === 'live')
+    const isReclaimable = terminalState === 'reclaimable' && !isActive
+    const hasLiveTerminal = Boolean(termHandle) && (livingTerminalHandles.has(normKey(termHandle)) || isActive)
     const canOpenWindow = Boolean(worktreeId || worktreePath || hasLiveTerminal)
     const itemId = `worker:${dispatchId}`
     items.push(makeItem({
@@ -1480,7 +1671,7 @@ function buildItems(
     execMeta.set(itemId, {
       dispatchId,
       terminalHandle: termHandle || undefined,
-      sessionId: workerSessionId || undefined,
+      sessionId: realSessionId || undefined,
       verdict: hasLiveTerminal ? 'living' : 'exited'
     })
   }
@@ -1490,7 +1681,6 @@ function buildItems(
     sessionId: string
     title: string
     agent: AgentKind | null
-    state: string
     worktreeId: string | null
     worktreePath: string | null
     repoName: string
@@ -1505,7 +1695,6 @@ function buildItems(
       sessionId: sidLower,
       title: info.name || sidLower,
       agent: info.agent,
-      state: 'done',
       worktreeId: info.worktreeId,
       worktreePath: info.worktreePath,
       repoName: info.repoName,
@@ -1514,20 +1703,20 @@ function buildItems(
       updatedAt: null
     })
   }
-  for (const value of rows(snapshot.agents, 'agents', 'sessions')) {
+  for (const value of chatSafety.agentRows) {
     const a = record(value)
-    const sessionId = text(a.orcaSessionId || a.sessionId || a.id)
+    const sessionId = agentSessionId(a)
     if (!sessionId) continue
-    const key = sessionId.toLowerCase()
+    const key = sessionKey(sessionId)
     const diagInfo = mergedChats.get(key)
     const startMs = optNum(a.processStartTimeMs) ?? undefined
+    const [worktreeId, worktreePath] = chatWorkspaces(a)
     mergedChats.set(key, {
       sessionId,
       title: text(a.title) || diagInfo?.title || sessionId,
       agent: normalizeAgentKind(a.agent) ?? diagInfo?.agent ?? null,
-      state: text(a.state).toLowerCase() || diagInfo?.state || 'unknown',
-      worktreeId: text(a.worktreeId || a.workspaceId) || diagInfo?.worktreeId || null,
-      worktreePath: text(a.worktreePath || a.path) || diagInfo?.worktreePath || null,
+      worktreeId: worktreeId || diagInfo?.worktreeId || null,
+      worktreePath: worktreePath || diagInfo?.worktreePath || null,
       repoName: diagInfo?.repoName || '',
       memoryBytes: Math.max(num(a.memoryBytes), diagInfo?.memoryBytes ?? 0),
       cpuPct: Math.max(num(a.cpuPct), diagInfo?.cpuPct ?? 0),
@@ -1538,15 +1727,13 @@ function buildItems(
 
   for (const chat of mergedChats.values()) {
     const sidLower = chat.sessionId.toLowerCase()
-    const isLookAround = lookAroundEnded.has(sidLower)
+    const isLookAround = lookAroundEnded.has(sessionKey(chat.sessionId))
     const diagWt = getWorktreeMap(diagWorktrees, chat.worktreeId, chat.worktreePath)
     const chatWorktreePath = chat.worktreePath || text(diagWt?.path || diagWt?.worktreePath) || null
     const shields: MemoryShieldBadge[] = []
 
-    const isActiveState = ['working', 'blocked', 'waiting'].includes(chat.state)
-    if (isActiveState || liveWorkerSessions.has(sidLower)) {
-      shields.push(shield('active_work', liveWorkerSessions.has(sidLower) ? '关联活跃 Worker' : `会话处于 ${chat.state} 状态`))
-    }
+    const safety = chatSafety.forSession(chat.sessionId, [chat.worktreeId, chatWorktreePath], isLookAround)
+    if (safety.activeReason) shields.push(shield('active_work', safety.activeReason))
     if (itemProtectedSessions.has(sidLower) || hasAnyWorktreeKey(itemProtectedWorktrees, chat.worktreeId, chatWorktreePath)) {
       shields.push(shield('active_work', '关联开放 Bot Item'))
     }
@@ -1607,11 +1794,13 @@ function buildItems(
     const itemId = isLookAround ? `look_around:${chat.sessionId}` : `agent:${chat.sessionId}`
     const kind: MemoryEntityKind = isLookAround ? 'look_around' : 'chat'
     const isPinned = pinnedIds.has(itemId)
-    if (!isActiveState && treeMemoryBytes <= 0 && !canHibernatePid && !attributionAmbiguous && shields.length === 0 && !isPinned) {
+    const onlyUnknownStateShield = safety.state === 'unknown' && safety.activeReason === '会话处于 unknown 状态' && shields.length === 1
+    if (treeMemoryBytes <= 0 && !canHibernatePid && !attributionAmbiguous &&
+        (shields.length === 0 || onlyUnknownStateShield) && !isPinned) {
       continue
     }
 
-    const isFinished = isLookAround || chat.state === 'done'
+    const isFinished = isLookAround || (snapshot.agentsHealthy !== false && safety.state === 'done')
     const tier: MemoryTier = isFinished ? (isLookAround ? 'T0' : 'T1') : 'PROTECTED'
     const canReclaim = isFinished && canHibernatePid && !attributionAmbiguous
     const canOpenWindow = Boolean(chat.worktreeId || chatWorktreePath || chat.sessionId)
@@ -1621,7 +1810,7 @@ function buildItems(
       kind,
       tier,
       title: chat.title,
-      subtitle: `${chat.agent ?? 'agent'} · ${isLookAround ? '已完结巡检' : (chat.state || 'unknown')}`,
+      subtitle: `${chat.agent ?? 'agent'} · ${isLookAround ? '已完结巡检' : safety.state}`,
       worktreeId: chat.worktreeId,
       worktreePath: chatWorktreePath,
       agent: chat.agent,
@@ -1638,16 +1827,17 @@ function buildItems(
         ? attribution.detail
         : isLookAround
           ? '已完结单次只读巡检进程'
-          : chat.state === 'done'
+          : safety.activeReason || (safety.state === 'done'
             ? '已完结支线会话，休眠仅回收进程并保留全部记录'
-            : `会话状态 ${chat.state || 'unknown'}`,
-      updatedAt: chat.updatedAt ?? lookAroundEnded.get(sidLower) ?? null
+            : `会话状态 ${safety.state}`),
+      updatedAt: chat.updatedAt ?? lookAroundEnded.get(sessionKey(chat.sessionId)) ?? null
     }, pinnedIds))
     execMeta.set(itemId, {
       sessionId: chat.sessionId,
       rootPid: attribution.rootPid,
       rootName,
-      rootCreationTimeMs
+      rootCreationTimeMs,
+      lastActivityAt: safety.lastActivityAt
     })
   }
 
@@ -1721,6 +1911,9 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
   let heavySnapshot: MemoryCollectorSnapshot | undefined
   let execMeta = new Map<string, ItemExecMeta>()
   let listeningProtectedPids = new Set<number>()
+  let autoT1Running = false
+  let autoT1NextAt = -Infinity
+  const reclaimingIds = new Set<string>()
   let disposed = false
 
   const updateSummary = (items: MemoryCandidateItem[], previous: MemorySummary, scanning: boolean, touchScanAt = true): MemorySummary => {
@@ -1804,7 +1997,7 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
         if (snapshot) {
           heavySnapshot = snapshot
           if (heavy) lastHeavyScanAt = now()
-          const built = buildItems(snapshot, storage, processId, deps.hostContext?.())
+          const built = buildItems(withLiveAudit(snapshot), storage, processId, deps.hostContext?.())
           execMeta = built.execMeta
           listeningProtectedPids = built.listeningProtectedPids
           return applyItems(built.items, false, true)
@@ -1834,11 +2027,46 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
     }
   }
 
-  async function executeItemAction(item: MemoryCandidateItem, signal?: AbortSignal): Promise<{ ok: boolean; freedBytes?: number; detail: string }> {
+  function withLiveAudit(snapshot: MemoryCollectorSnapshot): MemoryCollectorSnapshot {
+    return deps.auditActivity
+      ? { ...snapshot, auditActivity: [...(snapshot.auditActivity ?? []), ...deps.auditActivity()] }
+      : snapshot
+  }
+
+  async function canStillHibernate(item: MemoryCandidateItem, meta: ItemExecMeta, trigger: TriggerKind, signal?: AbortSignal): Promise<boolean> {
+    if (!meta.sessionId || !collector.collectSessionSafety || signal?.aborted) return false
+    const controller = new AbortController()
+    const combinedSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+    let abort: (() => void) | undefined
+    const timer = setTimeout(() => controller.abort(), SESSION_RECHECK_TIMEOUT_MS)
+    try {
+      const aborted = new Promise<never>((_, reject) => {
+        abort = () => reject(combinedSignal.reason)
+        combinedSignal.addEventListener('abort', abort, { once: true })
+      })
+      const safetyRequest = collector.collectSessionSafety(meta.sessionId, combinedSignal)
+      if (combinedSignal.aborted) return false
+      const snapshot = await Promise.race([safetyRequest, aborted])
+      if (combinedSignal.aborted || snapshot.workersHealthy === false) return false
+      const safety = collectChatSafety(withLiveAudit(snapshot)).forSession(meta.sessionId, [item.worktreeId, item.worktreePath])
+      return !safety.activeReason && (trigger !== 'auto_t1_pressure' ||
+        hasAutoT1Silence(Math.max(meta.lastActivityAt ?? 0, safety.lastActivityAt), now()))
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timer)
+      if (abort) combinedSignal.removeEventListener('abort', abort)
+    }
+  }
+
+  async function executeItemAction(item: MemoryCandidateItem, trigger: TriggerKind, signal?: AbortSignal): Promise<{ ok: boolean; freedBytes?: number; detail: string }> {
+    const meta = execMeta.get(item.id) ?? {}
     if (execution.execute) {
+      if (item.kind === 'chat' && !await canStillHibernate(item, meta, trigger, signal)) {
+        return { ok: false, detail: SESSION_RECHECK_REFUSAL }
+      }
       return execution.execute(item, signal)
     }
-    const meta = execMeta.get(item.id) ?? {}
     if (item.kind === 'terminal') {
       const handle = meta.handle || item.id.replace(/^terminal:/, '')
       const args = ['terminal', 'close', '--terminal', handle, ...(meta.closeWholeTab ? ['--tab'] : []), '--environment', 'local', '--json']
@@ -1893,6 +2121,9 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
       if (!safety.ok) {
         return { ok: false, freedBytes: 0, detail: safety.detail }
       }
+      if (item.kind === 'chat' && !await canStillHibernate(item, meta, trigger, signal)) {
+        return { ok: false, detail: SESSION_RECHECK_REFUSAL }
+      }
       if (execution.terminateProcessTree) {
         return execution.terminateProcessTree(safety.pids, signal)
       }
@@ -1930,10 +2161,11 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
     if (!item || item.shields.length > 0 || !item.canReclaim || (item.tier !== 'T0' && item.tier !== 'T1')) {
       return { ok: false, reclaimedCount: 0, freedBytes: 0, skippedCount: 1, entries: [], state }
     }
-    if (isInT1Cooldown(item)) {
+    if (isInT1Cooldown(item) || reclaimingIds.has(id)) {
       return { ok: false, reclaimedCount: 0, freedBytes: 0, skippedCount: 1, entries: [], state }
     }
-    const result = await executeItemAction(item, signal)
+    reclaimingIds.add(id)
+    const result = await executeItemAction(item, trigger, signal).finally(() => reclaimingIds.delete(id))
     const freedBytes = result.ok ? Math.max(0, result.freedBytes ?? item.memoryBytes) : 0
     const entry: MemoryReclaimHistoryEntry = {
       id: `${now()}-${item.id}`,
@@ -1973,15 +2205,17 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
     options: { includeT1?: boolean; trigger?: 'manual_smart' | 'auto_t0' | 'auto_t1_pressure'; signal?: AbortSignal } = {}
   ): Promise<MemoryReclaimResult> {
     const trigger = options.trigger ?? 'manual_smart'
-    if (trigger === 'auto_t1_pressure' && !quickCheck().pressureActive) {
+    const autoT1 = trigger === 'auto_t1_pressure'
+    if (autoT1 && (autoT1Running || now() < autoT1NextAt || !quickCheck().pressureActive)) {
       return { ok: true, reclaimedCount: 0, freedBytes: 0, skippedCount: 0, entries: [], state }
     }
-    const includeT1 = trigger === 'auto_t1_pressure' || (trigger === 'manual_smart' && options.includeT1 !== false)
+    const includeT1 = trigger === 'manual_smart' && options.includeT1 !== false
     const candidates = state.items
       .filter(item => {
         if (!item.canReclaim || item.shields.length > 0) return false
         if (trigger === 'auto_t0') return item.tier === 'T0'
-        if (trigger === 'auto_t1_pressure') return item.tier === 'T1'
+        if (autoT1) return item.tier === 'T1' && heavySnapshot?.workersHealthy !== false &&
+          hasAutoT1Silence(execMeta.get(item.id)?.lastActivityAt, now())
         return item.tier === 'T0' || (includeT1 && item.tier === 'T1')
       })
       .sort((a, b) => {
@@ -1994,15 +2228,23 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
     let freedBytes = 0
     let skippedCount = 0
 
-    for (const item of candidates) {
-      const result = await reclaimWithTrigger(item.id, trigger, options.signal)
-      entries.push(...result.entries)
-      reclaimedCount += result.reclaimedCount
-      freedBytes += result.freedBytes
-      skippedCount += result.skippedCount
-      if (trigger === 'auto_t1_pressure' && quickCheck().hostUsagePct < settings().memoryAutoT1ThresholdPct - HYSTERESIS_MARGIN_PCT) {
-        break
+    if (autoT1) autoT1Running = true
+    try {
+      for (const item of candidates) {
+        if (autoT1 && (options.signal?.aborted || !quickCheck().pressureActive)) break
+        const result = await reclaimWithTrigger(item.id, trigger, options.signal)
+        entries.push(...result.entries)
+        reclaimedCount += result.reclaimedCount
+        freedBytes += result.freedBytes
+        skippedCount += result.skippedCount
+        if (autoT1 && (reclaimedCount >= MAX_AUTO_T1_PER_ROUND ||
+            result.entries.some(entry => entry.detail !== SESSION_RECHECK_REFUSAL))) {
+          autoT1NextAt = now() + AUTO_T1_BACKOFF_MS
+          break
+        }
       }
+    } finally {
+      if (autoT1) autoT1Running = false
     }
     return { ok: skippedCount === 0, reclaimedCount, freedBytes, skippedCount, entries, state }
   }
@@ -2013,7 +2255,7 @@ export function createMemoryManager(deps: MemoryManagerDeps = {}): MemoryManager
     else ids.delete(id)
     storage.pinnedIds = [...ids]
     if (heavySnapshot) {
-      const built = buildItems(heavySnapshot, storage, processId, deps.hostContext?.())
+      const built = buildItems(withLiveAudit(heavySnapshot), storage, processId, deps.hostContext?.())
       execMeta = built.execMeta
       listeningProtectedPids = built.listeningProtectedPids
       return applyItems(built.items, false, false)

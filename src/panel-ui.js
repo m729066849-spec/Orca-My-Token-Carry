@@ -320,7 +320,7 @@ const SETTINGS_NUMERIC_RANGES = {
   compactCooldownTurns: [1, 100],
   minTurnsContextFloorK: [10, 500],
   bootDormantSkipHours: [1, 48],
-  memoryAutoT1ThresholdPct: [65, 96],
+  memoryAutoT1ThresholdPct: [70, 96],
   memoryScanIntervalSec: [45, 300],
   mcpHubPort: [10240, 65500],
   mcpHubIdleMinutes: [1, 240],
@@ -383,7 +383,7 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     agyAutoRetryOnZeroSecFail: pickBool('agyAutoRetryOnZeroSecFail'),
     memoryAutoT0Enabled: pickBool('memoryAutoT0Enabled'),
     memoryAutoT1Enabled: pickBool('memoryAutoT1Enabled'),
-    memoryAutoT1ThresholdPct: clampGlobalInt(source.memoryAutoT1ThresholdPct, baseInt('memoryAutoT1ThresholdPct'), 65, 96),
+    memoryAutoT1ThresholdPct: clampGlobalInt(source.memoryAutoT1ThresholdPct, baseInt('memoryAutoT1ThresholdPct'), 70, 96),
     memoryScanIntervalSec: clampGlobalInt(source.memoryScanIntervalSec, baseInt('memoryScanIntervalSec'), 45, 300),
     mcpHubEnabled: pickBool('mcpHubEnabled'),
     mcpHubAutoTakeover: pickBool('mcpHubAutoTakeover'),
@@ -803,9 +803,9 @@ function renderOverviewMemoryCapsuleHtml() {
   }
   const hostPct = Number.isFinite(Number(ms.hostUsagePct)) ? Math.round(Number(ms.hostUsagePct)) : 0
   const threshold = Number.isFinite(Number(ms.autoT1ThresholdPct))
-    ? Math.round(Number(ms.autoT1ThresholdPct))
+    ? Math.max(70, Math.min(96, Math.round(Number(ms.autoT1ThresholdPct))))
     : (state.globalSettings?.memoryAutoT1ThresholdPct ?? 85)
-  const isDanger = Boolean(ms.pressureActive) || hostPct >= threshold
+  const isDanger = Number(ms.hostUsagePct) >= threshold
   const isWarn = !isDanger && hostPct >= 78
   const toneCls = isDanger ? 'is-danger' : isWarn ? 'is-warn' : 'is-normal'
   const reclaimCount = (Number(ms.t0Count) || 0) + (Number(ms.t1Count) || 0)
@@ -3755,18 +3755,18 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
       </div>
       <div class="settings-toggle-list">
         ${toggle('memoryAutoT0Enabled', 'T0 自动无损清理', '定时回收已退出死终端、旧预览页、已结算 Worker 与已完结巡检残影')}
-        ${toggle('memoryAutoT1Enabled', 'T1 高压自动弹性休眠', '整机物理内存达到阈值时，按体积从大到小自动休眠已完结支线，保留 100% 聊天记录')}
+        ${toggle('memoryAutoT1Enabled', 'T1 高压自动弹性休眠', '内存达到阈值时，仅自动休眠已显式完结且静默 ≥5 分钟的支线会话，单轮最多 1 个。活跃、待响应、所属工作区有活跃 Worker 或状态未知的会话永不自动回收。')}
       </div>
       <div class="settings-range-list">
         <div class="settings-range-field">
           <div class="settings-range-head">
             <span class="settings-num-label">整机物理内存弹性阈值</span>
-            <span class="muted-text mono">65–96%</span>
+            <span class="muted-text mono">70–96%</span>
           </div>
           <div class="settings-range-ctrl">
-            <input type="range" class="settings-range-slider" min="65" max="96" step="1" value="${cfg.memoryAutoT1ThresholdPct}" data-settings-field="memoryAutoT1ThresholdPct" aria-label="整机物理内存弹性阈值滑杆" />
+            <input type="range" class="settings-range-slider" min="70" max="96" step="1" value="${cfg.memoryAutoT1ThresholdPct}" data-settings-field="memoryAutoT1ThresholdPct" aria-label="整机物理内存弹性阈值滑杆" />
             <span class="settings-num-input-wrap">
-              <input type="number" class="input mono settings-num-input" data-settings-field="memoryAutoT1ThresholdPct" min="65" max="96" step="1" value="${cfg.memoryAutoT1ThresholdPct}" aria-label="整机物理内存弹性阈值" />
+              <input type="number" class="input mono settings-num-input" data-settings-field="memoryAutoT1ThresholdPct" min="70" max="96" step="1" value="${cfg.memoryAutoT1ThresholdPct}" aria-label="整机物理内存弹性阈值" />
               <span class="settings-num-unit mono">%</span>
             </span>
           </div>
@@ -4260,14 +4260,14 @@ function renderMemoryViewHtml() {
   const hostPctRaw = Number.isFinite(Number(summary.hostUsagePct)) ? Math.max(0, Math.min(100, Number(summary.hostUsagePct))) : 0
   const hostPctText = hostPctRaw.toFixed(0)
   const thresholdPct = Number.isFinite(Number(summary.autoT1ThresholdPct))
-    ? Math.max(65, Math.min(96, Math.round(Number(summary.autoT1ThresholdPct))))
+    ? Math.max(70, Math.min(96, Math.round(Number(summary.autoT1ThresholdPct))))
     : (state.globalSettings?.memoryAutoT1ThresholdPct ?? 85)
-  const isDanger = Boolean(summary.pressureActive) || hostPctRaw >= thresholdPct
+  const isDanger = hostPctRaw >= thresholdPct
   const isWarn = !isDanger && hostPctRaw >= 78
   const meterTone = isDanger ? 'is-danger' : isWarn ? 'is-warn' : 'is-normal'
   const statusPill = summary.scanning
     ? `<span class="pill pill-info">${iconSvg('refresh')}<span>扫描中…</span></span>`
-    : summary.pressureActive
+    : isDanger
       ? `<span class="pill pill-danger">${iconSvg('alert-triangle')}<span>高压弹性回收中</span></span>`
       : `<span class="pill pill-ok">${iconSvg('check')}<span>正常巡航</span></span>`
 

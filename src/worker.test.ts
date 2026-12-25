@@ -5976,12 +5976,12 @@ test('v0.7.0 GlobalSettings memory fields defaults/bounds clamping and memoryGov
   const low = normalizeGlobalSettings({
     memoryAutoT0Enabled: false,
     memoryAutoT1Enabled: false,
-    memoryAutoT1ThresholdPct: 12,
+    memoryAutoT1ThresholdPct: 65,
     memoryScanIntervalSec: 10
   })
   assert.equal(low.memoryAutoT0Enabled, false)
   assert.equal(low.memoryAutoT1Enabled, false)
-  assert.equal(low.memoryAutoT1ThresholdPct, 65)
+  assert.equal(low.memoryAutoT1ThresholdPct, 70)
   assert.equal(low.memoryScanIntervalSec, 45)
 
   const high = normalizeGlobalSettings({
@@ -6316,7 +6316,7 @@ test('v0.7.0 five memory shields one-vote veto and attributionAmbiguous lock', a
   manager.dispose()
 })
 
-test('v0.7.0 T0 four-kind cleanup, T1 manual & pressure hysteresis/cooldown, setPin restore, and T2 holdout read-only jump/diff', async () => {
+test('v0.7.0 T0 four-kind cleanup, T1 manual & pressure cooldown, setPin restore, and T2 holdout read-only jump/diff', async () => {
   let clock = 1_700_000_000_000
   let hostPct = 87
   const mkHash = (sid: string) => createHash('sha256').update(sid).digest('hex').slice(0, 32)
@@ -6361,8 +6361,8 @@ test('v0.7.0 T0 four-kind cleanup, T1 manual & pressure hysteresis/cooldown, set
     agents: {
       agents: [
         { orcaSessionId: 'la-ended', title: 'Patrol Run', agent: 'claude', state: 'done', worktreeId: 'wt-la', memoryBytes: 250_000_000 },
-        { orcaSessionId: 't1-big', title: 'Big Branch', agent: 'antigravity', state: 'done', worktreeId: 'wt-b1', memoryBytes: 1_000_000_000 },
-        { orcaSessionId: 't1-small', title: 'Small Branch', agent: 'antigravity', state: 'done', worktreeId: 'wt-b2', memoryBytes: 300_000_000 },
+        { orcaSessionId: 't1-big', title: 'Big Branch', agent: 'antigravity', state: 'done', worktreeId: 'wt-b1', memoryBytes: 1_000_000_000, updatedAt: clock - 300_000 },
+        { orcaSessionId: 't1-small', title: 'Small Branch', agent: 'antigravity', state: 'done', worktreeId: 'wt-b2', memoryBytes: 300_000_000, updatedAt: clock - 300_000 },
         { orcaSessionId: 't1-pin', title: 'Pinnable Branch', agent: 'antigravity', state: 'done', worktreeId: 'wt-b3', memoryBytes: 500_000_000 }
       ]
     },
@@ -6388,7 +6388,7 @@ test('v0.7.0 T0 four-kind cleanup, T1 manual & pressure hysteresis/cooldown, set
     execution: {
       async killPid(pid) {
         killedPids.push(pid)
-        if (pid === 8101) hostPct = 81 // drop below 85 - 3 = 82% hysteresis threshold
+        if (pid === 8101) hostPct = 81
         return { ok: true, detail: `mock killed ${pid}` }
       }
     },
@@ -6425,7 +6425,7 @@ test('v0.7.0 T0 four-kind cleanup, T1 manual & pressure hysteresis/cooldown, set
   assert.ok(cliCalls.some(args => args[0] === 'orchestration' && args[1] === 'worker-release' && args.includes('ctx_settled_1')))
   assert.deepEqual(killedPids.slice(0, 2), [8002, 8001]) // bottom-up for look_around
 
-  // T1 pressure hysteresis: starts at 87% >= 85%, kills largest (t1-big: 8102 -> 8101), drops to 81% < 82% -> stops before t1-small!
+  // T1 pressure picks the largest eligible session and stops after its process tree.
   const t1Pressure = await manager.reclaimSmart({ includeT1: true, trigger: 'auto_t1_pressure' })
   assert.equal(t1Pressure.reclaimedCount, 1)
   assert.equal(t1Pressure.entries[0].targetId, 'agent:t1-big')
@@ -6453,6 +6453,193 @@ test('v0.7.0 T0 four-kind cleanup, T1 manual & pressure hysteresis/cooldown, set
   assert.equal('deleteWorktree' in manager, false)
   assert.equal('removeWorktree' in manager, false)
   manager.dispose()
+})
+
+function memoryT1Fixture(ids: string[], configure?: (deps: Parameters<typeof createMemoryManager>[0]) => void) {
+  let clock = 1_800_000_000_000
+  const agents = ids.map((orcaSessionId, index) => ({
+    orcaSessionId, agent: 'antigravity', state: 'done', updatedAt: clock - 300_000,
+    worktreeId: `repo::F:/branch/${orcaSessionId}`, memoryBytes: (ids.length - index) * 100_000_000
+  }))
+  const processes: ProcessSnapshotRow[] = agents.map((agent, index) => ({
+    processId: 8800 + index, parentProcessId: 100, name: 'agy.exe', creationTimeMs: clock - 600_000,
+    commandLine: `agy.exe agy-sessions/${createHash('sha256').update(agent.orcaSessionId).digest('hex').slice(0, 32)}`
+  }))
+  const snapshot: MemoryCollectorSnapshot = { agents, processes }
+  const killed: number[] = []
+  const deps: Parameters<typeof createMemoryManager>[0] = {
+    now: () => clock,
+    processId: 9999,
+    hostMemory: () => ({ totalBytes: 32_000_000_000, usedBytes: 29_000_000_000, usagePct: 90.625 }),
+    collector: { async collect() { return snapshot }, async processSnapshot() { return processes } },
+    execution: { async killPid(pid) { killed.push(pid); return { ok: true, detail: 'mock killed' } } }
+  }
+  configure?.(deps)
+  const manager = createMemoryManager(deps)
+  return {
+    agents, snapshot, killed, manager, now: () => clock, advance: (ms: number) => { clock += ms },
+    auto: () => manager.reclaimSmart({ trigger: 'auto_t1_pressure' })
+  }
+}
+
+test('memory T1 fails closed on unavailable agent list, diagnostics-only chat and unknown states', async () => {
+  const fixture = memoryT1Fixture(['diag-only', 'missing-state', 'empty', 'unrecognized', 'running', 'busy', 'clean'])
+  const { agents, snapshot, killed, manager } = fixture
+  const [diagnosticsOnly, missing, empty, unrecognized, running, busy] = agents
+  agents.shift()
+  Reflect.deleteProperty(missing, 'state')
+  empty.state = ''
+  unrecognized.state = 'future-state'
+  running.state = 'running'
+  busy.state = 'busy'
+  snapshot.diagnostics = { worktrees: [{ chats: [{ ...diagnosticsOnly, memory: diagnosticsOnly.memoryBytes }] }] }
+  try {
+    const state = await manager.refresh({ force: true })
+    for (const [id, expected] of [
+      ['diag-only', 'unknown'], ['missing-state', 'unknown'], ['empty', 'unknown'],
+      ['unrecognized', 'unknown'], ['running', 'running'], ['busy', 'busy']
+    ]) {
+      const item = state.items.find(row => row.id === `agent:${id}`)
+      assert.equal(item?.subtitle, `antigravity · ${expected}`)
+      assert.equal(item?.tier, 'PROTECTED')
+      assert.equal(item?.canReclaim, false)
+      assert.ok(item?.shields.some(badge => badge.kind === 'active_work'))
+    }
+    snapshot.agentsHealthy = false
+    const unavailable = await manager.refresh({ force: true })
+    const clean = unavailable.items.find(row => row.id === 'agent:clean')
+    assert.match(clean?.subtitle ?? '', /unknown$/)
+    assert.equal(clean?.canReclaim, false)
+    assert.equal((await manager.reclaimOne('agent:clean')).reclaimedCount, 0)
+    assert.equal((await fixture.auto()).reclaimedCount, 0)
+    assert.deepEqual(killed, [])
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('memory T1 shields live Worker workspaces without interpreting terminal handles as sessions', async () => {
+  const fixture = memoryT1Fixture(['real-session', 'different-uuid', 'queued-chat'])
+  const { snapshot, manager, killed } = fixture
+  snapshot.workers = { workers: [
+    { dispatchId: 'ctx_live', terminal: 'structworker_different-uuid', liveness: 'live', workspace: 'worker-repo::f:/BRANCH/REAL-SESSION/' },
+    { dispatchId: 'ctx_active', state: 'starting', worktreeId: 'repo::F:/branch/queued-chat' }
+  ] }
+  try {
+    const { items } = await manager.refresh({ force: true })
+    for (const id of ['agent:real-session', 'agent:queued-chat']) {
+      const item = items.find(row => row.id === id)
+      assert.ok(item?.shields.some(badge => badge.kind === 'active_work'))
+      assert.equal(item?.canReclaim, false)
+      assert.equal((await manager.reclaimOne(id)).reclaimedCount, 0)
+    }
+    assert.equal(items.find(row => row.id === 'agent:different-uuid')?.canReclaim, true)
+    snapshot.workersHealthy = false
+    await manager.refresh({ force: true })
+    assert.equal((await fixture.auto()).reclaimedCount, 0)
+    assert.deepEqual(killed, [])
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('memory T1 uses unfinished turns, local audit and the latest journal timestamp', async () => {
+  const audit: NonNullable<MemoryCollectorSnapshot['auditActivity']> = [
+    { sessionId: 'waiting-reply', awaitingAgentReply: true },
+    { sessionId: 'pending-tool', pendingToolCalls: 1 }
+  ]
+  const fixture = memoryT1Fixture([
+    'open', 'nonterminal', 'waiting-reply', 'pending-tool', 'recent-event', 'recent-journal', 'recent-audit', 'no-time', 'interrupted-done'
+  ], deps => { deps.auditActivity = () => audit })
+  const { agents, snapshot, manager, killed } = fixture
+  agents.find(row => row.orcaSessionId === 'no-time')!.updatedAt = 0
+  snapshot.auditActivity = [{ sessionId: 'orca_session_id:recent-audit', lastActivityAt: fixture.now() - 60_000 }]
+  snapshot.sessionDomainRecords = [
+    { session_id: 'open', record_json: JSON.stringify({ lastTurn: { state: 'open' } }) },
+    { session_id: 'nonterminal', record_json: JSON.stringify({ lastTurn: { state: 'streaming' } }) },
+    { session_id: 'recent-event', last_activity_at: fixture.now() - 300_000, last_event_at: fixture.now() - 1_200 },
+    { session_id: 'recent-journal', last_activity_at: fixture.now() - 299_999 },
+    { session_id: 'interrupted-done', record_json: JSON.stringify({ lastTurn: { state: 'done', outcome: 'interruption' } }) }
+  ]
+  try {
+    const { items } = await manager.refresh({ force: true })
+    for (const id of ['open', 'nonterminal', 'waiting-reply', 'pending-tool']) {
+      assert.ok(items.find(row => row.id === `agent:${id}`)?.shields.some(badge => badge.kind === 'active_work'))
+      assert.equal((await manager.reclaimOne(`agent:${id}`)).reclaimedCount, 0)
+    }
+    const result = await fixture.auto()
+    assert.equal(result.reclaimedCount, 1)
+    assert.equal(result.entries[0]?.targetId, 'agent:interrupted-done')
+    assert.deepEqual(killed, [8808])
+    assert.equal((await manager.reclaimOne('agent:recent-event')).reclaimedCount, 1)
+    assert.equal((await manager.reclaimOne('agent:no-time')).reclaimedCount, 1)
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('memory T1 live recheck refuses changed state, new activity, and failed or aborted queries', async () => {
+  for (const change of ['working', 'new-event', 'workers-failed', 'exception', 'abort']) {
+    const controller = new AbortController()
+    let reviewed = 0
+    const fixture = memoryT1Fixture(['candidate'], deps => {
+      deps.collector!.collectSessionSafety = async (sessionId, signal) => {
+        reviewed++
+        assert.equal(sessionId, 'candidate')
+        if (change === 'exception') throw new Error('simulated query failure')
+        if (change === 'abort') {
+          controller.abort()
+          assert.equal(signal?.aborted, true)
+          return new Promise(() => {})
+        }
+        return {
+          agents: [{ ...fixture.agents[0], state: change === 'working' ? 'working' : 'done' }],
+          workersHealthy: change !== 'workers-failed',
+          sessionDomainRecords: change === 'new-event' ? [{ session_id: 'candidate', last_event_at: fixture.now() - 1_200 }] : []
+        }
+      }
+    })
+    try {
+      const { items } = await fixture.manager.refresh({ force: true })
+      assert.equal(items[0]?.canReclaim, true, change)
+      const result = await fixture.manager.reclaimSmart({ trigger: 'auto_t1_pressure', signal: controller.signal })
+      assert.equal(reviewed, 1, change)
+      assert.equal(result.reclaimedCount, 0, change)
+      assert.equal(result.freedBytes, 0, change)
+      assert.equal(result.entries[0]?.detail, '会话仍活跃或状态未确认，已拒绝休眠', change)
+      assert.deepEqual(fixture.killed, [], change)
+    } finally {
+      fixture.manager.dispose()
+    }
+  }
+})
+
+test('memory T1 auto pressure skips refused candidates, reclaims one per round and backs off for a minute', async () => {
+  const reviewed: string[] = []
+  const fixture = memoryT1Fixture(['stale', 'first', 'second'], deps => {
+    deps.collector!.collectSessionSafety = async sessionId => {
+      reviewed.push(sessionId)
+      const agent = fixture.agents.find(row => row.orcaSessionId === sessionId)!
+      return { agents: [{ ...agent, state: sessionId === 'stale' ? 'working' : 'done' }] }
+    }
+  })
+  try {
+    await fixture.manager.refresh({ force: true })
+    const [first, concurrent] = await Promise.all([fixture.auto(), fixture.auto()])
+    assert.equal(first.reclaimedCount, 1)
+    assert.equal(first.skippedCount, 1)
+    assert.equal(concurrent.reclaimedCount, 0)
+    assert.deepEqual(reviewed, ['stale', 'first'])
+    assert.deepEqual(fixture.killed, [8801])
+    fixture.advance(59_999)
+    assert.equal((await fixture.auto()).reclaimedCount, 0)
+    assert.deepEqual(reviewed, ['stale', 'first'])
+    fixture.advance(1)
+    assert.equal((await fixture.auto()).reclaimedCount, 1)
+    assert.deepEqual(fixture.killed, [8801, 8802])
+  } finally {
+    fixture.manager.dispose()
+  }
 })
 
 test('v0.7.0 RPC registration, non-blocking dispatch.get/state memorySummary, and FROZEN_SSE_EVENTS memory.changed freeze/replay', async () => {
@@ -6864,6 +7051,9 @@ test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memo
   assert.match(settingsView.innerHTML, /data-settings-field="memoryAutoT0Enabled"/)
   assert.match(settingsView.innerHTML, /data-settings-field="memoryAutoT1Enabled"/)
   assert.match(settingsView.innerHTML, /data-settings-field="memoryAutoT1ThresholdPct"/)
+  assert.match(settingsView.innerHTML, /70–96%/)
+  assert.match(settingsView.innerHTML, /data-settings-field="memoryAutoT1ThresholdPct" min="70" max="96"/)
+  assert.match(settingsView.innerHTML, /已显式完结且静默 ≥5 分钟的支线会话，单轮最多 1 个。活跃、待响应、所属工作区有活跃 Worker 或状态未知的会话永不自动回收/)
   assert.match(settingsView.innerHTML, /data-settings-field="memoryScanIntervalSec"/)
 
   api.queueGlobalSettingsPatch({ memoryAutoT1ThresholdPct: 80 }, false)

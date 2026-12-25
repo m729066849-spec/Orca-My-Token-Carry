@@ -397,6 +397,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     hostMemory: deps.memoryAdapter?.hostMemory,
     resolveCli: () => kernel.resolveCli(),
     now,
+    auditActivity: () => ledger.flatMap(row => {
+      if (!row.orcaSessionId || (row.hostId && row.hostId !== 'local')) return []
+      return [{
+        sessionId: row.orcaSessionId,
+        lastActivityAt: activityByKey.get(row.key)?.lastActivityAt,
+        awaitingAgentReply: row.awaitingAgentReply || activeEventSessions.has(row.key),
+        pendingToolCalls: row.pendingToolCalls
+      }]
+    }),
     hostContext: () => ({ activeWorktreeId: focus?.workspaceId ?? null, activeWorkspaceId: focus?.workspaceId ?? null }),
     openWorkspace: async workspaceId => {
       if (!orca.host.has('workspace.open')) return { opened: false }

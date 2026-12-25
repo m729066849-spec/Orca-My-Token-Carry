@@ -1005,16 +1005,29 @@ async function readEventStream(http: FloatingHttp, cookie: string) {
   let buffered = ''
   return {
     reader,
-    async next() {
-      while (!buffered.includes('\n\n')) {
-        const { value, done } = await within(reader.read(), 1000, () => { throw new Error('SSE event timed out') })
-        if (done) throw new Error('SSE ended before the next event')
-        buffered += value
+    async next(expected?: string, forbidden?: string) {
+      const deadline = performance.now() + 2000
+      const skipped = new Set<string>()
+      const timeout = (): never => {
+        throw new Error('SSE timed out waiting for ' + (expected ?? 'next event') + ' (skipped ' + ([...skipped].join(', ') || 'none') + ')')
       }
-      const boundary = buffered.indexOf('\n\n')
-      const event = buffered.slice(0, boundary)
-      buffered = buffered.slice(boundary + 2)
-      return event
+      for (;;) {
+        const remaining = deadline - performance.now()
+        if (remaining <= 0) timeout()
+        const boundary = buffered.indexOf('\n\n')
+        if (boundary < 0) {
+          const { value, done } = await within(reader.read(), remaining, timeout)
+          if (done) throw new Error('SSE ended before ' + (expected ?? 'the next event'))
+          buffered += value
+          continue
+        }
+        const event = buffered.slice(0, boundary)
+        buffered = buffered.slice(boundary + 2)
+        const name = /^event: ([^\n]+)/.exec(event)?.[1] ?? '<unnamed>'
+        if (name === forbidden) throw new Error('Unexpected SSE event while frozen: ' + name)
+        if (!expected || name === expected) return event
+        skipped.add(name)
+      }
     }
   }
 }
@@ -1032,19 +1045,21 @@ test('board presentation survives frozen hide, replays on SSE reconnect and publ
     const initial = await worker.request('board.getState')
     const cookie = await floatingCookie(http)
     const readPresentation = async () => {
-      const event = await stream!.next()
+      const event = await stream!.next('board.presentation')
       assert.match(event, /^event: board\.presentation\ndata: /)
-      return JSON.parse(event.split('data: ')[1]!)
+      return JSON.parse(event.slice('event: board.presentation\ndata: '.length))
     }
     stream = await readEventStream(http, cookie)
-    assert.match(await stream.next(), /^event: ready/)
+    await stream.next('ready')
     const replay = await readPresentation()
     assert.match(replay.epoch, /^[0-9a-f]{12}$/)
     assert.equal(replay.epoch, initial.epoch)
     assert.equal(replay.revision, initial.revision)
     assert.equal(replay.boardPresentation.visible, true)
     assert.deepEqual(replay.oceanSettings, initial.oceanSettings)
-    assert.match(await stream.next(), /^event: window\.state\.changed/)
+    await stream.next('window.state.changed')
+    // A delayed Bot share status can arrive between the replay and the tuck.
+    bridge.events.emit('botShare.changed', { bots: [] })
     await worker.request('board.tuckWindow')
     const hidden = await readPresentation()
     assert.equal(hidden.boardPresentation.visible, false)
@@ -1055,7 +1070,7 @@ test('board presentation survives frozen hide, replays on SSE reconnect and publ
     assert.equal(changes.length, 0)
     await stream.reader.cancel()
     stream = await readEventStream(http, cookie)
-    assert.match(await stream.next(), /^event: ready/)
+    await stream.next('ready')
     assert.deepEqual(await readPresentation(), hidden)
     await worker.request('board.openWindow')
     assert.equal(changes.length, 1)
@@ -1137,20 +1152,20 @@ test('loopback HTTP authenticates its whitelist and fans out RPC and SSE on an e
 
     first = await readEventStream(http, cookie)
     assert.equal(await first.next(), 'event: ready\ndata: {}')
-    assert.match(await first.next(), /^event: board\.presentation/)
-    assert.match(await first.next(), /^event: window\.state\.changed\ndata: .*"connected":true/)
+    await first.next('board.presentation')
+    assert.match(await first.next('window.state.changed'), /^event: window\.state\.changed\ndata: .*"connected":true/)
     second = await readEventStream(http, cookie)
     assert.equal(await second.next(), 'event: ready\ndata: {}')
-    assert.match(await second.next(), /^event: board\.presentation/)
-    assert.match(await first.next(), /^event: board\.presentation/)
-    assert.match(await second.next(), /^event: window\.state\.changed/)
-    assert.match(await first.next(), /^event: window\.state\.changed/)
+    await second.next('board.presentation')
+    await first.next('board.presentation')
+    await second.next('window.state.changed')
+    await first.next('window.state.changed')
     bridge.events.emit('dispatch.changed', { revision: 101 })
-    for (const stream of [first, second]) assert.equal(await stream.next(), 'event: dispatch.changed\ndata: {"revision":101}')
+    for (const stream of [first, second]) assert.equal(await stream.next('dispatch.changed'), 'event: dispatch.changed\ndata: {"revision":101}')
     await post('window.setTopmost', { value: false }, { Cookie: cookie }).then(res => res.text())
-    assert.match(await first.next(), /^event: window\.state\.changed\ndata: .*"topmost":false/)
+    assert.match(await first.next('window.state.changed'), /^event: window\.state\.changed\ndata: .*"topmost":false/)
     await second.reader.cancel()
-    assert.match(await first.next(), /^event: window\.state\.changed/)
+    await first.next('window.state.changed')
     assert.equal(http.sseClientCount, 1)
     const disconnected = new Promise<void>(resolve => {
       const unsubscribe = bridge.events.subscribe((event, payload) => {
@@ -1212,8 +1227,8 @@ test('async deactivation closes SSE, the listener and sessions and disposes the 
     const cookie = await floatingCookie(http)
     stream = await readEventStream(http, cookie)
     assert.equal(await stream.next(), 'event: ready\ndata: {}')
-    assert.match(await stream.next(), /^event: board\.presentation/)
-    assert.match(await stream.next(), /^event: window\.state\.changed/)
+    await stream.next('board.presentation')
+    await stream.next('window.state.changed')
     assert.equal(http.sseClientCount, 1)
     assert.equal(http.sessionCount, 1)
     const stopping = worker.deactivate()
@@ -5884,8 +5899,8 @@ test('v0.6.1 scanIntervalMs 2/3-arg modes, historyWindowDays physical disk trunc
     const cookie = await floatingCookie(runtime.floatingHttp)
     stream = await readEventStream(runtime.floatingHttp, cookie)
     assert.equal(await stream.next(), 'event: ready\ndata: {}')
-    assert.match(await stream.next(), /^event: board\.presentation/)
-    assert.match(await stream.next(), /^event: window\.state\.changed/)
+    await stream.next('board.presentation')
+    await stream.next('window.state.changed')
 
     await worker.request('window.minimize')
     const hideEvents: string[] = []
@@ -5899,9 +5914,9 @@ test('v0.6.1 scanIntervalMs 2/3-arg modes, historyWindowDays physical disk trunc
     // Emit frozen events while hidden, then an unfrozen ui sentinel
     bridge.events.emit('dispatch.changed', { revision: 901 })
     await worker.request('settings.patch', { patch: { overviewPageSize: 20 } })
-    assert.match(await stream.next(), /^event: board\.presentation/)
+    await stream.next('board.presentation', 'dispatch.changed')
     bridge.events.emit('ui', { type: 'ui', event: 'settings-toggle', open: true })
-    const nextWhileHidden = await stream.next()
+    const nextWhileHidden = await stream.next('ui', 'dispatch.changed')
     assert.match(nextWhileHidden, /^event: ui\ndata: \{"type":"ui","event":"settings-toggle","open":true\}$/)
 
     // Show window again -> must receive visible:true, state, and dirty catch-up dispatch.changed + guard.changed
@@ -5914,7 +5929,8 @@ test('v0.6.1 scanIntervalMs 2/3-arg modes, historyWindowDays physical disk trunc
       const hasState = resumeEvents.some(e => e.startsWith('event: state\n'))
       const hasDispatch = resumeEvents.some(e => e.startsWith('event: dispatch.changed\n'))
       const hasGuard = resumeEvents.some(e => e.startsWith('event: guard.changed\n'))
-      if (hasVis && hasState && hasDispatch && hasGuard) break
+      const hasPresentation = resumeEvents.some(e => e.startsWith('event: board.presentation\n'))
+      if (hasVis && hasState && hasDispatch && hasGuard && hasPresentation) break
     }
     assert.ok(resumeEvents.some(e => e.startsWith('event: ui\n') && e.includes('"visible":true')))
     assert.ok(resumeEvents.some(e => e.startsWith('event: board.presentation\n')))
@@ -6943,8 +6959,8 @@ test('v0.7.0 RPC registration, non-blocking dispatch.get/state memorySummary, an
     const cookie = await floatingCookie(runtime.floatingHttp)
     stream = await readEventStream(runtime.floatingHttp, cookie)
     assert.equal(await stream.next(), 'event: ready\ndata: {}')
-    assert.match(await stream.next(), /^event: board\.presentation/)
-    assert.match(await stream.next(), /^event: window\.state\.changed/)
+    await stream.next('board.presentation')
+    await stream.next('window.state.changed')
 
     // Hide window -> memory.changed must be frozen while hidden
     await worker.request('window.minimize')
@@ -6962,7 +6978,7 @@ test('v0.7.0 RPC registration, non-blocking dispatch.get/state memorySummary, an
     } as MemoryGovernanceState)
     // Emit an unfrozen sentinel to prove memory.changed was dropped/frozen
     bridge.events.emit('ui', { type: 'ui', event: 'settings-toggle', open: false })
-    const nextWhileHidden = await stream.next()
+    const nextWhileHidden = await stream.next('ui', 'memory.changed')
     assert.match(nextWhileHidden, /^event: ui\ndata: \{"type":"ui","event":"settings-toggle","open":false\}$/)
 
     // Show window -> must replay state (with memorySummary) and memory.changed

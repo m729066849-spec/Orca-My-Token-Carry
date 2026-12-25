@@ -9854,6 +9854,7 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
   try {
     assert.match(readFileSync('src/worker.ts', 'utf8'), /!windowState\.visible && !boardWindowState\.visible/)
     assert.match(readFileSync('src/board-ui.js', 'utf8'), /boardHiddenByHost=false/)
+    assert.match(readFileSync('src/board-ui.js', 'utf8'), /const wasHidden = boardHiddenByHost[\s\S]*?if \(wasHidden && !boardHiddenByHost\) void load\(\)/)
     assert.match(readFileSync('src/board-ui.js', 'utf8'), /boardOceanEnabled===false/)
     const initial = await worker.request('board.getState')
     assert.deepEqual(initial.boardPresentation, { visible: false, dockMode: 'horizontal', pinned: false })

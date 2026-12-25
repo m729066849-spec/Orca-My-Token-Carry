@@ -1275,7 +1275,12 @@
   })
   new ResizeObserver(() => { wakeBoard(); if (fitPending && !userViewportDirty) fitToView(); else viewport() }).observe(canvas)
   plugin.on('ready', load)
-  plugin.on('board.presentation', data => { presentation(data); syncTimer() })
+  plugin.on('board.presentation', data => {
+    const wasHidden = boardHiddenByHost
+    presentation(data)
+    syncTimer()
+    if (wasHidden && !boardHiddenByHost) void load()
+  })
   plugin.on('board.changed', load)
   plugin.on('board.fit', fitToView)
   plugin.on('ui', event => {

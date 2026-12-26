@@ -113,6 +113,7 @@ const HARD_CAP_DEBOUNCE_MAX_MS = 180_000
 const HIDDEN_REMOTE_REFRESH_MS = 45_000
 const VISIBLE_REMOTE_REFRESH_MS = 10_000
 const REMOTE_CONTEXT_TTL_MS = 600_000
+const REMOTE_OPEN_TURN_FRESH_MS = 600_000
 const REUSE_ALERT_THROTTLE_MS = 600_000
 const COMPACT_ASSIST_DETAIL = '请在原生 Chat 输入框粘贴 /compact 并回车执行压缩'
 
@@ -1053,25 +1054,26 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       })
     }
     for (const [key, entry] of remoteKnownSessions) {
-      if (merged.has(key)) continue
+      if (merged.has(key) || remoteAliases.has(key)) continue
       const { hostId, session } = entry
       const agent = compactAgent(session.provider ?? '') ?? session.provider ?? 'unknown'
       const hostWorkspace = workspaces.find(workspace => workspace.id === session.workspaceId && workspace.hostId === hostId)
-      const live = session.status === 'pending' || session.status === 'dispatched'
+      const updatedAt = session.updatedAt ?? 0
+      const openFresh = session.turnState === 'open' && updatedAt > 0 && now() - updatedAt <= REMOTE_OPEN_TURN_FRESH_MS
       merged.set(key, {
         orcaSessionId: session.sessionId,
         hostId,
         workspaceId: session.workspaceId ?? null,
         kind: 'chat',
         agent,
-        state: live ? 'working' : 'done',
+        state: openFresh ? 'working' : 'done',
         worktreeId: session.workspaceId ?? null,
         workspace: hostWorkspace?.name ?? hostWorkspace?.path ?? null,
         ...(hostWorkspace?.path ? { workspacePath: hostWorkspace.path } : {}),
         paneKey: null,
         terminalId: null,
         title: session.title ?? null,
-        updatedAt: session.updatedAt ?? 0
+        updatedAt
       })
     }
     return [...merged.values()]
@@ -1181,19 +1183,20 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         for (const [hostId, ids] of due) {
           const failed = collected.failedHosts?.has(hostId)
           remoteContextNextAt.set(hostId, finishedAt + (failed ? 60_000 : monitorRemoteRefreshInterval()))
-          if (!failed) {
-            const metadata = collected.metadata?.get(hostId)
-            if (metadata?.claudeAutoCompactWindow !== undefined) remoteAutoCompactWindow.set(hostId, metadata.claudeAutoCompactWindow)
+          const metadata = !failed && collected.metadata?.has(hostId) ? collected.metadata.get(hostId) : undefined
+          if (metadata) {
+            if (metadata.claudeAutoCompactWindow !== undefined) remoteAutoCompactWindow.set(hostId, metadata.claudeAutoCompactWindow)
             else remoteAutoCompactWindow.delete(hostId)
             const priorKnown = [...remoteKnownSessions.entries()].filter(([, entry]) => entry.hostId === hostId)
-            const nextKnown = (metadata?.knownSessions ?? []).map(session => [hostSessionKey(session.sessionId, hostId), { hostId, session }] as const)
+            const nextKnown = metadata.knownSessions.map(session => [hostSessionKey(session.sessionId, hostId), { hostId, session }] as const)
             if (JSON.stringify(priorKnown) !== JSON.stringify(nextKnown)) {
               metadataChanged = true
               for (const [key, entry] of priorKnown) if (remoteKnownSessions.get(key) === entry) remoteKnownSessions.delete(key)
               for (const [key, entry] of nextKnown) remoteKnownSessions.set(key, entry)
             }
           }
-          for (const sid of ids) {
+          const collectIds = metadata ? new Set([...ids, ...metadata.knownSessions.map(session => session.sessionId)]) : ids
+          for (const sid of collectIds) {
             const key = hostSessionKey(sid, hostId)
             if (failed) continue
             const context = collected.get(key)
@@ -1648,8 +1651,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const remaining = [...compactLogs]
     if (index >= 0) {
       const [previous] = remaining.splice(index, 1)
-      const { timestamp, turns, contextTokens, detail } = entry
-      entry = { ...previous, timestamp, turns, contextTokens, detail }
+      const { timestamp, turns, contextTokens, detail, reason } = entry
+      entry = { ...previous, timestamp, turns, contextTokens, detail, ...(reason ? { reason } : {}) }
     }
     compactLogs = [entry, ...remaining].slice(0, MAX_COMPACT_LOGS)
     bridge.events.emit('guard.changed', { revision: ++guardRevision })
@@ -1711,8 +1714,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         return { ...base, compactStatus: 'manual_required', compactStatusDetail: hardCapActive ? '已触发硬顶 · 需手动复制 /compact 并跳转执行' : COMPACT_ASSIST_DETAIL }
       }
       const hardRemaining = hardCapActive && hardCapDebounceRemaining(row.key, now(), rule!)
-      return { ...base, compactStatus: hardRemaining ? 'dispatched' : 'pending_turn_end',
-        compactStatusDetail: hardRemaining ? '硬顶短防抖冷却中' : hardCapActive ? '已触发硬顶 · 安全点立即下发 /compact' : '高水位复用 · 安全点自动补压 /compact' }
+      return { ...base, compactStatus: 'pending_turn_end',
+        compactStatusDetail: hardRemaining ? `硬顶冷却中，剩余 ${hardRemaining.seconds} 秒` : hardCapActive ? '已触发硬顶 · 安全点立即下发 /compact' : '高水位复用 · 安全点自动补压 /compact' }
     }
     if (idleGateEnabled && !remaining) {
       if (!isSafeIdle(row)) {
@@ -1839,10 +1842,20 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         }
         const detail = rule && 'action' in rule && rule.action === 'remind' ? '当前客户端设为仅提醒，请手动执行 /compact' : COMPACT_ASSIST_DETAIL
         const ts = now()
-        if (!allowed() || compactCooldownRemaining(compactAssistAt.get(key), row.turns, ts, effectiveCooldown(rule!))) return { ok: false, detail }
+        if (!allowed()) return { ok: false, detail }
+        if (compactCooldownRemaining(compactAssistAt.get(key), row.turns, ts, effectiveCooldown(rule!))) {
+          if (reason === 'reuse_after_high_watermark') {
+            highWatermarkReusePending.delete(key)
+            bridge.events.emit('guard.changed', { revision: ++guardRevision })
+          }
+          return { ok: false, detail }
+        }
         compactAssistAt.set(key, { at: ts, turns: row.turns })
-        const recorded = recordCompact(row, trigger, chat ? 'chat' : 'terminal', '/compact', false, detail, 'copy_and_paste', ts, reason)
-        if (allowed() && orca.host.has('notifications.show')) {
+        const notifyReason = reason
+        const shouldNotify = allowed()
+        if (notifyReason === 'reuse_after_high_watermark') highWatermarkReusePending.delete(key)
+        const recorded = recordCompact(row, trigger, chat ? 'chat' : 'terminal', '/compact', false, detail, 'copy_and_paste', ts, notifyReason)
+        if (shouldNotify && orca.host.has('notifications.show')) {
           void orca.host.call('notifications.show', { title: 'omtc · 压缩提醒', body: detail }).catch(() => {})
         }
         await recorded
@@ -2169,7 +2182,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const epochs = { ...ruleEpoch }
     const wsId = event.workspaceListId ?? event.workspaceId
     const initialRow = resolveSessionForEvent(event)
-    if ((!initialRow?.hostId || initialRow.hostId === 'local') && wsId && localIds.size > 0 && !localIds.has(wsId)) return
+    if ((!initialRow?.hostId || initialRow.hostId === 'local') && wsId && localIds.size > 0 && !localIds.has(wsId) && !initialRow?.botName) return
     if (initialRow?.ruleAgent && rules()[initialRow.ruleAgent].idleGateEnabled) {
       await (scanDone ?? startScan())
       const key = initialRow.key

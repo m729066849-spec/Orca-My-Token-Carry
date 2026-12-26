@@ -19,6 +19,7 @@ export type RemoteKnownSession = {
   workspaceId?: string
   updatedAt?: number
   status?: string
+  turnState?: string
 }
 export type RemoteHostMetadata = {
   claudeAutoCompactWindow?: number
@@ -102,7 +103,8 @@ export function parseRemoteMetadataOutput(stdout: string): { claudeAutoCompactWi
       ...(typeof row.title === 'string' && row.title ? { title: row.title } : {}),
       ...(typeof row.workspaceId === 'string' && row.workspaceId ? { workspaceId: row.workspaceId } : {}),
       ...(updatedAt !== undefined ? { updatedAt } : {}),
-      ...(typeof row.status === 'string' && row.status ? { status: row.status } : {})
+      ...(typeof row.status === 'string' && row.status ? { status: row.status } : {}),
+      ...(typeof row.turnState === 'string' && row.turnState ? { turnState: row.turnState } : {})
     })
   }
   return {
@@ -240,10 +242,23 @@ def latest_claude_transcript(native):
     return None
 
 
+_codex_rollouts = None
+
+
+def codex_rollout_paths():
+    global _codex_rollouts
+    if _codex_rollouts is None:
+        try:
+            _codex_rollouts = glob.glob(os.path.expanduser('~/.codex/sessions/**/*.jsonl'), recursive=True)
+        except OSError:
+            _codex_rollouts = []
+    return _codex_rollouts
+
+
 def latest_codex_transcript(thread):
     if not isinstance(thread, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', thread):
         return None
-    paths = glob.glob(os.path.expanduser('~/.codex/sessions/**/*' + thread + '*.jsonl'), recursive=True)
+    paths = [path for path in codex_rollout_paths() if thread in path]
     if not paths:
         return None
     try:
@@ -286,14 +301,33 @@ def latest_transcript(provider, native):
     return None
 
 
-def latest_report(database, sid):
+def load_epochs(database):
+    epochs = {}
     try:
-        rows = database.execute("""
-            select payload_json
-              from journal_items
-             where session_id=? and kind='turn'
-             order by sequence desc, ordinal desc limit 20
-        """, (sid,)).fetchall()
+        for sid, epoch in database.execute('select session_id, epoch from journal_chat_state where epoch is not null'):
+            if isinstance(sid, str) and isinstance(epoch, str) and epoch:
+                epochs[sid] = epoch
+    except sqlite3.Error:
+        pass
+    return epochs
+
+
+def latest_report(database, sid, epoch=None):
+    try:
+        if isinstance(epoch, str) and epoch:
+            rows = database.execute("""
+                select payload_json
+                  from journal_items
+                 where session_id=? and epoch=? and hidden=0 and kind='turn'
+                 order by ordinal desc limit 20
+            """, (sid, epoch)).fetchall()
+        else:
+            rows = database.execute("""
+                select payload_json
+                  from journal_items
+                 where session_id=? and +kind='turn'
+                 order by sequence desc, ordinal desc limit 20
+            """, (sid,)).fetchall()
     except sqlite3.Error:
         return None
     for (payload_json,) in rows:
@@ -307,7 +341,7 @@ def latest_report(database, sid):
             continue
         report = {key: number(used.get(key)) for key in ('usedTokens', 'windowTokens', 'autoCompactAtTokens', 'capturedAt')}
         state = body.get('state')
-        report['turnState'] = state if state in ('running', 'completed', 'failed', 'cancelled', 'done') else None
+        report['turnState'] = state if state in ('running', 'completed', 'failed', 'cancelled', 'done', 'open', 'settled') else None
         return report
     return None
 
@@ -332,12 +366,26 @@ def load_records(database):
                 if native:
                     break
             location = record.get('location') or {}
+            last_turn = record.get('lastTurn') if isinstance(record.get('lastTurn'), dict) else {}
+            turn_state = last_turn.get('state') if isinstance(last_turn.get('state'), str) and last_turn.get('state') else None
+            used = ((last_turn.get('contextUsage') or {}).get('used')) or {}
+            record_report = None
+            if isinstance(used, dict) and used.get('kind') == 'report' and number(used.get('usedTokens')) is not None:
+                record_report = {key: number(used.get(key)) for key in ('usedTokens', 'windowTokens', 'autoCompactAtTokens', 'capturedAt')}
+                if turn_state:
+                    record_report['turnState'] = turn_state
+            updated_at = number(record.get('updatedAt'))
+            turn_at = number(last_turn.get('at'))
+            if turn_at is not None:
+                updated_at = max(updated_at or 0, turn_at)
             records[str(sid)] = {
                 'provider': provider if provider in ('claude', 'codex', 'antigravity', 'dsh') else None,
                 'native': native if isinstance(native, str) and re.fullmatch(r'[A-Za-z0-9_-]+', native) else None,
                 'title': record.get('conversationName') or record.get('title') or None,
                 'workspaceId': location.get('workspaceId') or record.get('workspaceId') or None,
-                'updatedAt': number(record.get('updatedAt')),
+                'updatedAt': updated_at,
+                'turnState': turn_state,
+                'report': record_report,
             }
     except sqlite3.Error:
         pass
@@ -373,11 +421,15 @@ def discover_known_sessions(records):
                 entry['workspaceId'] = spec['workspaceId']
             if spec.get('title') and not entry.get('title'):
                 entry['title'] = spec['title']
+            if spec.get('turnState') and not entry.get('turnState'):
+                entry['turnState'] = spec['turnState']
             updated = number(ts)
             if updated is not None and updated > 0 and updated < 100000000000:
                 updated = updated * 1000
             if updated is not None:
                 entry['updatedAt'] = max(entry.get('updatedAt') or 0, updated)
+            if spec.get('updatedAt') is not None:
+                entry['updatedAt'] = max(entry.get('updatedAt') or 0, spec['updatedAt'])
     except (sqlite3.Error, OSError):
         pass
     recent = sorted(records.items(), key=lambda item: item[1].get('updatedAt') or 0, reverse=True)[:40]
@@ -389,18 +441,29 @@ def discover_known_sessions(records):
             entry['workspaceId'] = spec['workspaceId']
         if spec.get('title') and not entry.get('title'):
             entry['title'] = spec['title']
+        if spec.get('turnState') and not entry.get('turnState'):
+            entry['turnState'] = spec['turnState']
         if spec.get('updatedAt') is not None:
             entry['updatedAt'] = max(entry.get('updatedAt') or 0, spec['updatedAt'])
     ordered = sorted(merged.values(), key=lambda item: item.get('updatedAt') or 0, reverse=True)[:40]
     return [item for item in ordered if isinstance(item.get('sessionId'), str) and not item['sessionId'].startswith('structworker_')]
 
 
-def collect(database, records, sid):
+def collect(database, records, epochs, sid):
     spec = records.get(sid) or {}
     provider = spec.get('provider')
     native = spec.get('native')
     transcript = latest_transcript(provider, native)
-    report = latest_report(database, sid)
+    report = spec.get('report')
+    if report is None:
+        codex_complete = (
+            provider == 'codex'
+            and isinstance(transcript, dict)
+            and transcript.get('total') is not None
+            and transcript.get('windowTokens') is not None
+        )
+        if not codex_complete:
+            report = latest_report(database, sid, epochs.get(sid))
     return {
         'sid': sid,
         'provider': provider,
@@ -418,12 +481,13 @@ try:
     database = open_ro('~/.orca/agent-session-domain.db')
     try:
         records = load_records(database)
+        epochs = load_epochs(database)
         if payload.get('discover'):
             known_sessions = discover_known_sessions(records)
             window = read_claude_window()
         for sid in payload.get('sids', []):
             try:
-                output.append(collect(database, records, sid))
+                output.append(collect(database, records, epochs, sid))
             except (ValueError, TypeError, AttributeError, sqlite3.Error):
                 output.append({'sid': sid, 'transcript': None, 'report': None})
     finally:
@@ -465,7 +529,7 @@ export async function collectRemoteContexts(
     for (let index = 0; index < batches.length; index++) {
       const batch = batches[index]
       const request: { sids: string[]; discover?: boolean } = { sids: batch }
-      if (options.discover && !discovered) { request.discover = true; discovered = true }
+      if (options.discover && !discovered) request.discover = true
       try {
         const stdout = await execute(alias, REMOTE_CONTEXT_SCRIPT, JSON.stringify(request), signal)
         const parsed = JSON.parse(stdout)
@@ -477,7 +541,8 @@ export async function collectRemoteContexts(
           if (!context) continue
           for (const hostId of group.hosts) contexts.set(hostSessionKey(sid, hostId), context)
         }
-        if (options.discover) {
+        if (request.discover && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          discovered = true
           const metadata = parseRemoteMetadataOutput(stdout)
           for (const hostId of group.hosts) contexts.metadata!.set(hostId, { ...metadata })
         }

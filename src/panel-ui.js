@@ -3028,7 +3028,16 @@ function syncGuardTicker(rows) {
 
 function getGuardStatusMeta(row) {
   if (row?.effectiveGuardEnabled === false) return { status: 'waterline_ok', label: '已暂停 · 仅监测', dotClass: '', pillClass: 'pill-muted', detail: row.compactStatusDetail || '' }
-  if (row?.hardCapReached) return { status: row.compactStatus === 'dispatched' ? 'dispatched' : row.compactStatus === 'manual_required' ? 'manual_required' : 'pending_turn_end', label: row.compactStatus === 'dispatched' ? '硬顶 · 已自动下发 /compact' : row.compactStatus === 'manual_required' ? '硬顶 · 需手动压缩' : '硬顶触发 · 安全点立即压缩', dotClass: row.compactStatus === 'dispatched' ? 'ok' : 'warn', pillClass: row.compactStatus === 'dispatched' ? 'pill-ok' : 'pill-warning', detail: row.compactStatusDetail || '' }
+  if (row?.hardCapReached) {
+    const hardCooling = /硬顶.*冷却中/.test(String(row.compactStatusDetail || ''))
+    return {
+      status: row.compactStatus === 'dispatched' ? 'dispatched' : row.compactStatus === 'manual_required' ? 'manual_required' : 'pending_turn_end',
+      label: hardCooling ? '硬顶冷却中' : row.compactStatus === 'dispatched' ? '硬顶 · 已自动下发 /compact' : row.compactStatus === 'manual_required' ? '硬顶 · 需手动压缩' : '硬顶触发 · 安全点立即压缩',
+      dotClass: !hardCooling && row.compactStatus === 'dispatched' ? 'ok' : 'warn',
+      pillClass: !hardCooling && row.compactStatus === 'dispatched' ? 'pill-ok' : 'pill-warning',
+      detail: row.compactStatusDetail || ''
+    }
+  }
   if (row?.highWatermarkReusePending) return { status: row.compactStatus === 'dispatched' ? 'dispatched' : 'pending_turn_end', label: row.compactStatus === 'dispatched' ? '高水位复用 · 已补压' : '高水位复用 · 待安全点补压', dotClass: row.compactStatus === 'dispatched' ? 'ok' : 'warn', pillClass: row.compactStatus === 'dispatched' ? 'pill-ok' : 'pill-warning', detail: row.compactStatusDetail || '' }
   if (row?.compactStatus === 'waiting_idle') return { status: 'waiting_idle', label: guardIdleCountdown(row), dotClass: 'warn', pillClass: 'pill-warning', detail: '' }
   if (row?.idleBlockedReason === 'pending_tool' || row?.idleBlockedReason === 'working') return { status: 'pending_turn_end', label: '超限 · 等待安全点', dotClass: 'warn', pillClass: 'pill-warning', detail: row.compactStatusDetail || '' }

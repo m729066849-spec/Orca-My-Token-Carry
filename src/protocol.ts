@@ -1004,6 +1004,7 @@ export type RemoteKnownSession = {
   workspaceId?: string
   updatedAt?: number
   status?: string
+  turnState?: string
 }
 
 export type GuardRulesResult = {

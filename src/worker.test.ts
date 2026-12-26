@@ -103,7 +103,7 @@ import {
 import { createBotSync } from './bot-injection'
 import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { planCompact } from './compact-channel'
-import { collectRemoteContexts, parseRemoteContextOutput, parseRemoteMetadataOutput, resolveRemoteHostTargets, REMOTE_CONTEXT_SCRIPT, type RemoteContext } from './remote-context'
+import { collectRemoteContexts, parseRemoteContextOutput, parseRemoteMetadataOutput, resolveRemoteHostTargets, REMOTE_CONTEXT_SCRIPT, type RemoteContext, type RemoteContexts } from './remote-context'
 import {
   CONTROLLER_SCRIPT, createFloatingHttpServer, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
   initialFloatingState, resetFloatingPrefs, resolvePanelAssetDir, within,
@@ -11322,4 +11322,254 @@ test('read-only external 1M config inspection reports local warnings without exp
     }
     assert.match(warnings[0].detail, /未修改外部配置/)
   } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test('B1: knownSessions dispatched status without open turnState is safePoint=true and allowed by hard-cap autoCompact', async () => {
+  const hostId = 'runtime:paired'
+  const sidDispatched = 'sid-dispatched-settled'
+  const sidOpenFresh = 'sid-open-fresh'
+  const sidLiveWorking = 'sid-live-working'
+  let clock = 5_000_000
+
+  const parsedMeta = parseRemoteMetadataOutput(JSON.stringify({
+    claudeAutoCompactWindow: 180000,
+    knownSessions: [
+      { sessionId: sidDispatched, provider: 'claude', status: 'dispatched', turnState: 'settled', workspaceId: 'remote-ws', updatedAt: clock - 10_000 },
+      { sessionId: sidOpenFresh, provider: 'claude', status: 'dispatched', turnState: 'open', workspaceId: 'remote-ws', updatedAt: clock - 5_000 },
+      { sessionId: 'sid-no-turnstate', provider: 'claude', status: 'dispatched', workspaceId: 'remote-ws', updatedAt: clock - 10_000 }
+    ]
+  }))
+  assert.equal(parsedMeta.knownSessions[0].turnState, 'settled')
+  assert.equal(parsedMeta.knownSessions[1].turnState, 'open')
+  assert.equal('turnState' in parsedMeta.knownSessions[2], false)
+  assertJsonResponse(parsedMeta)
+
+  const directLedger = assembleLedger(
+    [],
+    [...workspaces, { id: 'remote-ws', hostId, path: '/srv/remote', kind: 'folder', branch: null, name: 'remote-ws' }],
+    [],
+    [],
+    [{ orcaSessionId: sidDispatched, hostId, workspaceId: 'remote-ws', kind: 'chat', agent: 'claude', state: 'done', worktreeId: 'remote-ws', workspace: 'remote-ws', paneKey: null, terminalId: null, title: 'Dispatched', updatedAt: clock - 10_000 }],
+    { ...configDefaults, compactRulesByAgent: structuredClone(DEFAULT_RULES) },
+    undefined,
+    undefined,
+    new Map([[hostId + '|' + sidDispatched, { currentContext: 324_511, updatedAt: clock - 5_000, windowTokens: 1_000_000, source: 'transcript' }]])
+  )
+  assert.equal(directLedger[0].liveState, 'done')
+  assert.equal(directLedger[0].safePoint, true)
+  assert.equal(directLedger[0].hardCapReached, true)
+
+  const sent: { id: string; text: string; env?: string }[] = []
+  const fixture = await createFixture({
+    now: () => clock,
+    workspaces: [...workspaces, { id: 'remote-ws', hostId, path: '/srv/remote', kind: 'folder', branch: null, name: 'remote-ws' }],
+    liveAgents: [{ ...liveChat(sidLiveWorking, 'claude'), hostId, workspaceId: 'remote-ws', worktreeId: 'remote-ws', state: 'working', updatedAt: clock - 2_000 }],
+    storage: { compactRulesByAgent: structuredClone(DEFAULT_RULES) },
+    collectRemoteContexts: async () => {
+      const map: RemoteContexts = new Map([
+        [hostId + '|' + sidDispatched, { currentContext: 324_511, updatedAt: clock - 5_000, windowTokens: 1_000_000, source: 'transcript' }],
+        [hostId + '|' + sidOpenFresh, { currentContext: 324_511, updatedAt: clock - 5_000, windowTokens: 1_000_000, source: 'transcript' }],
+        [hostId + '|' + sidLiveWorking, { currentContext: 324_511, updatedAt: clock - 2_000, windowTokens: 1_000_000, source: 'transcript' }]
+      ])
+      map.failedHosts = new Set()
+      map.metadata = new Map([[hostId, {
+        claudeAutoCompactWindow: 180_000,
+        knownSessions: [
+          { sessionId: sidDispatched, provider: 'claude', title: 'Dispatched Settled', workspaceId: 'remote-ws', status: 'dispatched', turnState: 'settled', updatedAt: clock - 10_000 },
+          { sessionId: sidOpenFresh, provider: 'claude', title: 'Open Fresh', workspaceId: 'remote-ws', status: 'dispatched', turnState: 'open', updatedAt: clock - 5_000 },
+          { sessionId: sidLiveWorking, provider: 'claude', title: 'Live Working', workspaceId: 'remote-ws', status: 'completed', turnState: 'settled', updatedAt: clock - 10_000 }
+        ]
+      }]])
+      return map
+    },
+    onChatSend: async (id, text, _signal, environment) => {
+      sent.push({ id, text, env: environment })
+      return { ok: true, detail: 'accepted' }
+    }
+  })
+  try {
+    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.orcaSessionId === sidDispatched && row.currentContext === 324_511), 'known session materialized with context')
+    const rows = (await fixture.worker.request('dispatch.get')).sessions
+    const dispatchedRow = rows.find((row: any) => row.orcaSessionId === sidDispatched)
+    const openRow = rows.find((row: any) => row.orcaSessionId === sidOpenFresh)
+    const liveRow = rows.find((row: any) => row.orcaSessionId === sidLiveWorking)
+    assert.equal(dispatchedRow.liveState, 'done')
+    assert.equal(dispatchedRow.hardCapReached, true)
+    assert.equal(openRow.liveState, 'working')
+    assert.equal(liveRow.liveState, 'working')
+    await waitForFixture(() => sent.some(item => item.id.includes(sidDispatched)), 'dispatched settled known session compacted at hard cap')
+    assert.equal(sent.some(item => item.id.includes(sidOpenFresh)), false)
+    assert.equal(sent.some(item => item.id.includes(sidLiveWorking)), false)
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('B2: multi-batch collectRemoteContexts and worker cache preserve discover metadata across non-discover batches', async () => {
+  const hostId = 'runtime:paired'
+  const targets = new Map([[hostId, { hostId, alias: 'codex-local' }]])
+  const sids = Array.from({ length: 30 }, (_, i) => 'sid-' + i)
+  const inputs: Array<{ sids: string[]; discover?: boolean }> = []
+  const collected = await collectRemoteContexts(targets, new Map([[hostId, sids]]), undefined, async (_alias, _script, input) => {
+    const payload = JSON.parse(input)
+    inputs.push(payload)
+    if (payload.discover) {
+      return JSON.stringify({
+        rows: payload.sids.map((sid: string) => ({ sid, transcript: { total: 120_000, mtimeMs: 5000 } })),
+        knownSessions: [
+          { sessionId: 'known-a', provider: 'claude', turnState: 'settled', updatedAt: 5000 },
+          { sessionId: 'known-b', provider: 'codex', updatedAt: 4000 }
+        ],
+        claudeAutoCompactWindow: 180_000
+      })
+    }
+    // Non-discover batch returns plain JSON array, matching REMOTE_CONTEXT_SCRIPT.
+    return JSON.stringify(payload.sids.map((sid: string) => ({ sid, transcript: { total: 130_000, mtimeMs: 6000 } })))
+  }, { discover: true })
+  assert.deepEqual(inputs.map(item => [item.sids.length, Boolean(item.discover)]), [[25, true], [5, false]])
+  assert.equal(collected.size, 30)
+  const meta = collected.metadata?.get(hostId)
+  assert.ok(meta)
+  assert.equal(meta!.claudeAutoCompactWindow, 180_000)
+  assert.deepEqual(meta!.knownSessions.map(item => item.sessionId), ['known-a', 'known-b'])
+  assertJsonResponse(meta)
+
+  // Worker must not clear remoteKnownSessions when a later collection omits metadata for hostId.
+  let clock = 2_000_000
+  let callCount = 0
+  const fixture = await createFixture({
+    now: () => clock,
+    workspaces: [...workspaces, { id: 'remote-ws', hostId, path: '/srv/remote', kind: 'folder', branch: null, name: 'remote-ws' }],
+    collectRemoteContexts: async () => {
+      callCount++
+      if (callCount === 1) {
+        const first: RemoteContexts = new Map([[hostId + '|kept-known', { currentContext: 110_000, updatedAt: clock, source: 'transcript' }]])
+        first.failedHosts = new Set()
+        first.metadata = new Map([[hostId, {
+          claudeAutoCompactWindow: 180_000,
+          knownSessions: [{ sessionId: 'kept-known', provider: 'claude', title: 'Kept Known', workspaceId: 'remote-ws', turnState: 'settled', updatedAt: clock }]
+        }]])
+        return first
+      }
+      // Second call returns contexts without metadata entry for hostId.
+      const second: RemoteContexts = new Map([[hostId + '|kept-known', { currentContext: 115_000, updatedAt: clock + 50_000, source: 'transcript' }]])
+      second.failedHosts = new Set()
+      second.metadata = new Map()
+      return second
+    }
+  })
+  try {
+    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.orcaSessionId === 'kept-known' && row.currentContext === 110_000), 'first discover populates known session')
+    clock += 60_000
+    await fixture.worker.request('dispatch.refresh')
+    await waitForFixture(async () => callCount >= 2 && (await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.orcaSessionId === 'kept-known' && row.currentContext === 115_000), 'second non-discover call preserves known session')
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('B3: Codex reuse reminder clears highWatermarkReusePending and upsertCompactLog updates reason to hard_cap', async () => {
+  let clock = 1_000_000
+  const rules = structuredClone(DEFAULT_RULES)
+  rules.codex.idleGateEnabled = true
+  rules.codex.idleGateMinutes = 10
+  rules.codex.syncNativeConfig = false
+  rules.codex.cooldownMs = 180_000
+  rules.codex.cooldownTurns = 8
+  let context = 40_000
+  let turns = 5
+  const sid = 'codex-reuse-chat'
+  const raw = () => [measured(sid, { agent: 'codex', currentContext: context, turns, updatedAt: clock, lastAgentReplyAt: clock })]
+  const live = [liveChat(sid, 'codex')]
+  const fixture = await createFixture({
+    now: () => clock,
+    raw: raw(),
+    onScan: raw,
+    links: new Map([[sid, chatLink(sid, sid)]]),
+    liveAgents: live,
+    storage: { compactRulesByAgent: rules }
+  })
+  const remindNotifications = () => (fixture.host.callsOf('notifications.show') as Array<{ title?: string }>).filter(item => item.title === 'omtc · 压缩提醒')
+  const readRow = async () => (await fixture.worker.request('dispatch.get')).sessions.find((row: any) => row.sessionId === sid)
+  const event = { workspaceId: 'local', paneKey: 'structured-agent-session-' + sid, sessionId: sid, receivedAt: clock }
+  try {
+    await waitForFixture(async () => Boolean(await readRow()), 'codex row loaded')
+    live[0].state = 'working'
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+    context = 165_000
+    turns = 12
+    await fixture.worker.request('dispatch.refresh')
+    live[0].state = 'done'
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock + 1000 })
+    assert.equal(remindNotifications().length, 0)
+
+    // Reactivate above 150k -> highWatermarkReusePending set; return to done -> 1 reuse reminder & pending cleared.
+    clock += 10_000
+    live[0].state = 'working'
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+    await waitForFixture(async () => Boolean((await readRow())?.highWatermarkReusePending), 'reuse pending marked')
+    clock += 5_000
+    live[0].state = 'done'
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+    await waitForFixture(() => remindNotifications().length === 1, 'first reuse reminder sent')
+    const afterReuse = await readRow()
+    assert.equal(afterReuse.highWatermarkReusePending, undefined)
+    const guard1 = await fixture.worker.request('guard.getState')
+    assert.equal(guard1.compactLogs[0].reason, 'reuse_after_high_watermark')
+    assertJsonResponse(guard1)
+
+    // Advance past assist cooldown (still < idleGateMinutes and < hardCap): must NOT re-trigger reuse reminder.
+    clock += 200_000
+    turns = 25
+    await fixture.worker.request('dispatch.refresh')
+    assert.equal(remindNotifications().length, 1)
+    assert.equal((await readRow()).highWatermarkReusePending, undefined)
+
+    // Cross hard cap (>= 240k): triggers hard_cap reminder and upsertCompactLog updates reason to 'hard_cap'.
+    context = 250_000
+    await fixture.worker.request('dispatch.refresh')
+    await waitForFixture(() => remindNotifications().length === 2, 'hard cap reminder sent')
+    const guard2 = await fixture.worker.request('guard.getState')
+    assert.equal(guard2.compactLogs.length, 1)
+    assert.equal(guard2.compactLogs[0].reason, 'hard_cap')
+    assertJsonResponse(guard2)
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('O2 & O4: Bot Home event path bypasses localIds filter and hard-cap cooldown shows distinct label', async () => {
+  let clock = 3_000_000
+  const rules = structuredClone(DEFAULT_RULES)
+  rules.claude.idleGateEnabled = true
+  rules.claude.idleGateMinutes = 10
+  rules.claude.cooldownMs = 180_000
+  const sent: string[] = []
+  let context = 250_000
+  const fixture = await createFixture({
+    now: () => clock,
+    storage: { compactRulesByAgent: rules },
+    links: new Map([['bot-o2', chatLink('folder:bot-home-o2', 'bot-o2', { workspaceId: 'folder:bot-home-o2' })]]),
+    botChats: new Map([['folder:bot-home-o2', { id: 'folder:bot-home-o2', botName: 'HomeBotO2', title: 'Bot Home O2', closed: false, home: true, agent: 'claude' }]]),
+    raw: [measured('bot-o2', { agent: 'claude', currentContext: context, updatedAt: clock, lastAgentReplyAt: clock })],
+    onScan: () => [measured('bot-o2', { agent: 'claude', currentContext: context, updatedAt: clock, lastAgentReplyAt: clock })],
+    onChatSend: async (id) => { sent.push(id); return { ok: true, detail: 'accepted' } }
+  })
+  try {
+    const readBot = async () => (await fixture.worker.request('dispatch.get')).sessions.find((row: any) => row.botName === 'HomeBotO2')
+    await waitForFixture(async () => Boolean(await readBot()), 'bot home row loaded')
+    const event = { workspaceId: 'folder:bot-home-o2', paneKey: 'structured-agent-session-folder:bot-home-o2', sessionId: 'bot-o2', receivedAt: clock }
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'working' })
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'done' })
+    await waitForFixture(() => sent.length >= 1, 'Bot Home event-driven hard-cap compact dispatched')
+
+    // O4: during hard-cap short debounce cooldown, status is pending_turn_end with explicit 硬顶冷却中 detail.
+    clock += 10_000
+    context = 260_000
+    await fixture.worker.request('dispatch.refresh')
+    const coolingRow = await readBot()
+    assert.equal(coolingRow.hardCapReached, true)
+    assert.equal(coolingRow.compactStatus, 'pending_turn_end')
+    assert.match(String(coolingRow.compactStatusDetail || ''), /硬顶冷却中/)
+
+    const source = readFileSync('src/panel-ui.js', 'utf8').replace(/void boot\(\)\s*$/, '')
+    const api = runInNewContext(source + '\n;({ getGuardStatusMeta })', { document: { querySelector: () => null, querySelectorAll: () => [] }, structuredClone })
+    const meta = api.getGuardStatusMeta(coolingRow)
+    assert.equal(meta.label, '硬顶冷却中')
+    assert.notEqual(meta.label, '硬顶 · 已自动下发 /compact')
+  } finally { await fixture.worker.deactivate() }
 })

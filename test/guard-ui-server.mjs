@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { DEFAULT_COMPACT_RULES_BY_AGENT } from '../src/compact-rules.ts'
-import { defaultPrompts, defaultRoutingRules, normalizeInjections } from '../src/orchestration.mjs'
+import { defaultBotInjection, defaultRoutingRules } from '../src/orchestration.mjs'
 
 const DEFAULT_GLOBAL_SETTINGS = {
   tpsYellowMin: 40,
@@ -113,7 +113,7 @@ const config = {
   autoCompactEnabled: true, guardShowWaiting: false, syncCodexAutoCompactLimit: true,
   maxContextTokens: 800000, maxTurnsInterval: 200, compactCommand: '/compact',
   agentRoutesIngestMode: 'auto', routingRules: defaultRoutingRules,
-  ...normalizeInjections({ enabled: false }, { enabled: true }, defaultPrompts),
+  botInjection: { ...defaultBotInjection, enabled: false },
   compactRulesByAgent: structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT), guardConfigRevision: 1
 }
 const liveCatalog = {
@@ -736,29 +736,6 @@ let mcpHubServers = [
     sharedPid: null
   },
   {
-    id: 'omtc-orchestration',
-    displayName: 'omtc-orchestration',
-    classification: 'exempt',
-    exemptReason: 'omtc-orchestration 依赖调用方工作目录与 PID 身份隔离',
-    enabled: true,
-    runtimeState: 'exempt_isolated',
-    clients: ['claude', 'codex', 'agy'],
-    sources: [
-      { client: 'claude', configPath: 'C:/Users/Administrator/.claude.json', scope: 'plugin', currentlyPatched: false }
-    ],
-    commandPreview: 'node C:/dev/omtc/mcp/omtc-orchestration.mjs',
-    sharedEndpointPreview: null,
-    rawProcessCount: 1,
-    rawMemoryBytes: 42 * MB,
-    sharedProcessCount: 0,
-    sharedMemoryBytes: 0,
-    savedMemoryBytes: 0,
-    inFlightRequests: 0,
-    totalRoutedRequests: 0,
-    lastRpcAt: null,
-    sharedPid: null
-  },
-  {
     id: 'orca-stdio-bridge',
     displayName: 'orca-stdio-bridge',
     classification: 'exempt',
@@ -1357,7 +1334,7 @@ function request(name, input) {
   if (name === 'kernel.getModels' || name === 'kernel.refreshModels') return liveCatalog
   if (name === 'dispatch.botSync.get') return botSyncStatus()
   if (name === 'dispatch.injections.patch') {
-    for (const key of ['botInjection', 'harnessInjection']) Object.assign(config[key], input[key])
+    if (input?.botInjection) Object.assign(config.botInjection, input.botInjection)
     emit('dispatch.config.changed', config)
     emit('dispatch.botSync.changed', botSyncStatus())
     return config

@@ -53,19 +53,6 @@
     "hooks": [
       { "event": "agent.prompt.before", "onError": "pass" }
     ],
-    "mcpServers": [
-      {
-        "name": "omtc-orchestration",
-        "command": "node",
-        "args": [
-          "--input-type=module",
-          "-e",
-          "import { existsSync, readdirSync, readFileSync } from 'node:fs'; import { isAbsolute, join, resolve } from 'node:path'; import { pathToFileURL } from 'node:url'; const relative = 'mcp/omtc-orchestration.mjs'; const data = process.env.ORCA_USER_DATA_PATH || (process.env.APPDATA && join(process.env.APPDATA, 'orca')); const source = resolve(process.argv[1] || '.'); const manifestId = (() => { try { return JSON.parse(readFileSync(join(source, 'orca-plugin.json'), 'utf8')).id; } catch { return ''; } })(); const installed = (() => { if (!data || !isAbsolute(data)) return ''; const plugins = join(data, 'plugins'); for (const name of readdirSync(plugins, { withFileTypes: true })) { if (!name.isDirectory()) continue; const root = join(plugins, name.name); try { const hash = readFileSync(join(root, 'current'), 'utf8').trim(); if (!/^[a-f0-9]{64}$/.test(hash)) continue; const manifest = JSON.parse(readFileSync(join(root, hash, 'orca-plugin.json'), 'utf8')); if (!manifestId || manifest.id === manifestId || name.name.endsWith('.' + manifestId)) return join(root, hash, relative); } catch {} } return ''; })(); const entry = [installed, join(source, relative)].find(file => file && isAbsolute(file) && existsSync(file)); if (!entry) throw Error('omtc MCP server entry is unavailable'); await import(pathToFileURL(entry).href)",
-          "--",
-          "."
-        ]
-      }
-    ],
     "settings": [
       {
         "key": "enablePromptInjection",

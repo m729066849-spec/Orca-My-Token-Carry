@@ -1,23 +1,15 @@
-import { DEFAULT_INJECTION_SCOPE, compileRoutingMatrix as compileRoutingMatrixImpl, defaultPrompts, defaultRoutingRules, defaultStageFenceConfig, normalizeInjections, PROMPT_BOX_MAX } from './orchestration.mjs'
+import { compileRoutingMatrix as compileRoutingMatrixImpl, defaultBotInjection, defaultRoutingRules, normalizeBotInjection, PROMPT_BOX_MAX } from './orchestration.mjs'
 import type { CompactAgent, CompactRule, CompactRulesByAgent } from './compact-rules'
 export { DEFAULT_COMPACT_RULES_BY_AGENT, compactAgents, compactAgent, getRuleForAgent, waterlineTone } from './compact-rules'
 export type { CompactAgent, CompactRule, CompactRulesByAgent } from './compact-rules'
 export {
-  compileOrchestrationPrompt,
-  compilePrompts,
-  defaultPrompts,
-  defaultRelayPromptText,
+  defaultBotInjection,
+  defaultBotPromptText,
   defaultRoutingRules,
-  defaultStageFenceConfig,
-  defaultWorkerFencePromptText,
   migrateRoutingRule,
-  normalizeInjectionScope,
-  normalizeInjections,
-  normalizePrompts,
-  normalizeStageFence,
+  normalizeBotInjection,
   PROMPT_BOX_MAX,
-  RULE_MARKER,
-  scopeAllowsCaller
+  RULE_MARKER
 } from './orchestration.mjs'
 
 export const compileRoutingMatrix: (
@@ -258,32 +250,9 @@ export interface RoutingRule {
 export type DeepLinkHistoryMode = 'resume' | 'workspace_only'
 export type AgentRoutesIngestMode = 'auto' | 'confirm'
 
-export interface StageFenceConfig {
-  playbookEnabled: boolean
-  workerFenceEnabled: boolean
-  selfCheckBoundary: 'static_only' | 'unit_15s' | 'code_only'
-  banHeavyTests: boolean
-  banDeploy: boolean
-  banUnaskedPush: boolean
-  customRule: string
-}
-
-export interface PromptBox {
-  enabled: boolean
-  text: string
-}
-
-export type BotInjection = PromptBox & { includeRouting: boolean }
-export type BotSyncStatus = { syncedBots: number; totalBots: number; watching: boolean; lastError: string | null; syncing?: boolean }
-
-export interface PromptsConfig {
-  relayPrompt: PromptBox
-  workerFencePrompt: PromptBox
-}
-
-export const injectionScopes = ['bot_only', 'all'] as const
-export type InjectionScope = typeof injectionScopes[number]
 export type CallerIdentityKind = 'bot' | 'bot_worker' | 'harness_worker' | 'harness' | 'harness_tui' | 'unknown'
+export type BotInjection = { enabled: boolean; text: string; includeRouting: boolean }
+export type BotSyncStatus = { syncedBots: number; totalBots: number; watching: boolean; lastError: string | null; syncing?: boolean }
 export type AgentKind = CompactAgent
 
 export type GlobalSettings = {
@@ -715,7 +684,6 @@ export type DispatchConfig = {
   guardConfigRevision?: number
   compactRulesByAgent?: CompactRulesByAgent
   enablePromptInjection: boolean
-  injectionScope: InjectionScope
   autoCompactEnabled: boolean
   syncCodexAutoCompactLimit: boolean
   guardShowWaiting?: boolean
@@ -725,15 +693,11 @@ export type DispatchConfig = {
   extraOrchestrationNotes: string
   agentRoutesIngestMode: AgentRoutesIngestMode
   routingRules: RoutingRule[]
-  stageFenceConfig: StageFenceConfig
-  prompts: PromptsConfig
   botInjection: BotInjection
-  harnessInjection: PromptBox
 }
 
 export const configDefaults: DispatchConfig = {
   enablePromptInjection: true,
-  injectionScope: DEFAULT_INJECTION_SCOPE,
   autoCompactEnabled: true,
   syncCodexAutoCompactLimit: true,
   guardShowWaiting: false,
@@ -743,9 +707,7 @@ export const configDefaults: DispatchConfig = {
   extraOrchestrationNotes: '大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。',
   agentRoutesIngestMode: 'auto',
   routingRules: defaultRoutingRules,
-  stageFenceConfig: defaultStageFenceConfig,
-  prompts: defaultPrompts,
-  ...normalizeInjections(undefined, undefined, defaultPrompts)
+  botInjection: defaultBotInjection
 }
 
 export const limits = {
@@ -1187,18 +1149,12 @@ export type BoardOpenNodeResult = OpenSessionResult & { windowState: BoardWindow
 export type OmczRoutesExportPayload = {
   format: 'omcz-routes.v1'
   rules: RoutingRule[]
-  injectionScope?: InjectionScope
-  stageFenceConfig?: StageFenceConfig
-  prompts?: PromptsConfig
 }
 
 export type RoutesImportResult = {
   rules: RoutingRule[]
   matchedTargets: number
   unmatchedTargets: number
-  injectionScope?: InjectionScope
-  stageFenceConfig?: StageFenceConfig
-  prompts?: PromptsConfig
   saved: boolean
 }
 
@@ -1234,10 +1190,10 @@ declare module 'orca' {
     'dispatch.refresh': { output: { scanning: boolean } }
     'dispatch.config.get': { output: DispatchConfig }
     'dispatch.config.save': {
-      input: { config: Omit<DispatchConfig, 'prompts' | 'injectionScope' | 'botInjection' | 'harnessInjection'> & Partial<Pick<DispatchConfig, 'prompts' | 'injectionScope' | 'botInjection' | 'harnessInjection'>> }
+      input: { config: Omit<DispatchConfig, 'botInjection'> & Partial<Pick<DispatchConfig, 'botInjection'>> }
       output: DispatchConfig
     }
-    'dispatch.injections.patch': { input: { botInjection?: Partial<BotInjection>; harnessInjection?: Partial<PromptBox> }; output: DispatchConfig }
+    'dispatch.injections.patch': { input: { botInjection?: Partial<BotInjection> }; output: DispatchConfig }
     'dispatch.botSync.get': { output: BotSyncStatus }
     'dispatch.openSession': { input: { key: string; mode?: DeepLinkHistoryMode }; output: OpenSessionResult }
     'routes.export': { output: OmczRoutesExportPayload }

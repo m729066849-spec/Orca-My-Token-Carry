@@ -70,7 +70,7 @@
 
 - 路由页直接消费 `catalogVersion: 2` 实时目录，完整展示 Claude、Codex、Antigravity 与 DeepSeek Harness。模型选项保留 DeepSeek Harness 的 JSON tuple 原始 ID，思考强度随实时模型联动，空档位模型显示“无档位”。
 - 新增失效路由对齐横幅。未匹配客户端、模型或非法思考强度会计入提示数量，一键对齐沿用实时目录匹配策略并保留待保存状态。
-- 编排页配置水合与模型目录同步拆开执行。配置返回后立即开放 Bot 与 Harness 双提示词框，后台状态推送、延迟模型请求和输入法组合期间保留用户草稿与光标位置。
+- 编排页配置水合与模型目录同步拆开执行。配置返回后立即开放 Bot 提示词框，后台状态推送、延迟模型请求和输入法组合期间保留用户草稿与光标位置。
 - Win32 悬浮窗通过 `Chrome_RenderWidgetHostHWND` 子窗口和 `AttachThreadInput` 完成跨进程焦点接力，补齐 `WM_SETFOCUS`、`WM_ACTIVATE`、`WM_PARENTNOTIFY` 与 `WM_MOUSEACTIVATE` 处理，并保留中性黑灰窗口配色、`omtc` 标题和 Win11 圆角。
 - 模型缓存仅接受版本为 2 的实时全量目录，单端探测失败时隔离失败客户端并保留可用结果。路由编译只输出实时目录中的合法目标，并省略不支持的 `--effort` 参数。
 
@@ -86,7 +86,7 @@ omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` �
 
 - **单行 7 页签紧致顶栏（零改 `panel.html`）**：保持 `src/panel.html` 100 个静态 DOM ID 与 4 个静态 `data-tab` 零改动，取消第二行工具栏，动态拼装单行 7 等宽网格页签 `总览 | 压缩 | 内存 | MCP | 路由 | 编排 | 设置`；既有 `#btn-guard-toggle` 实节点平滑迁入「压缩」页顶部独立总控行，原生顶栏齿轮按钮与第 7 页签「设置」双向同步并记忆返回前一页签，`480×820` 与 `375×820` 双视口零横向溢出。
 - **三端 MCP 实时共享中枢与 Stdio 进程复用**：通过独立本机回环守护进程（`mcp/omtc-mcp-hub.mjs`，默认端口 `18971`，拒绝 `Origin` / `Sec-Fetch-Site` / `OPTIONS` / 非法 `Host`）对 Claude（`~/.claude.json` 含 `projects[*]`）、Codex（`~/.codex/config.toml` 完整保留 BOM / CRLF / 注释）与 Antigravity（`~/.gemini/antigravity/mcp_config.json`）中可池化的全局 stdio MCP 实施单子进程共享复用，支持多会话并发同 `id` 路由重写零串包、单次 `initialize` 与 `tools/list` 缓存、崩溃指数退避透明自愈，以及「超时空闲 + 无存活三端客户端」双条件 `0 MB` 自动休眠。
-- **智能豁免隔离与防死锁 WAL 哨兵**：自动豁免 `omtc-orchestration`、`orca mcp stdio-bridge`、`node_repl`、相对路径/工作区变量命令、私有上下文环境变量及原生远程 HTTP/SSE 服务；接管前先写原子 WAL 备份账本，停用、卸载或 Orca 进程退出/崩溃时由哨兵外科手术式无损还原原始 stdio 段并保留客户端运行期间新写入的其他字段；UI 脱敏展示原生命令与共享端点对比，零凭据泄露。
+- **智能豁免隔离与防死锁 WAL 哨兵**：自动豁免 `orca mcp stdio-bridge`、`node_repl`、相对路径/工作区变量命令、私有上下文环境变量及原生远程 HTTP/SSE 服务；接管前先写原子 WAL 备份账本，停用、卸载或 Orca 进程退出/崩溃时由哨兵外科手术式无损还原原始 stdio 段并保留客户端运行期间新写入的其他字段；UI 脱敏展示原生命令与共享端点对比，零凭据泄露。
 - **原生窗口适度圆角与第 4 组配置**：原生宿主窗口（`OmtcHostWindow`）绝对保留 `"omtc"` 品牌标题与版本号徽章，优先调用 Win11 `DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND)` 硬件抗锯齿圆角并在旧系统自动回退 `8 DIP` 圆角区域；设置页增量追加「MCP 共享中枢与防死锁哨兵」第 4 组配置。
 
 ## v0.7.0 Orca 窗口与驻留会话智能内存管家
@@ -113,7 +113,7 @@ omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` �
 - 会话扫描串行执行，目录暂时不可读时保留已有账本，日志重写后没有有效事件时清除旧记录。缺少工作目录的 Claude 续写前缀仍参与全局去重，有效 TPS 和当前跳序号使用同一个跳数口径。
 - 启动时保护已安全结束且闲置超过两小时的会话，恢复活动后才重新参与自动压缩。开启门禁或调整压缩阈值会重新计算静默窗口，多会话就绪时至少间隔 1.5 秒派发。停用插件导致的在途取消不会写入失败日志。
 - Codex 原生阈值通过同目录临时文件原子更新，写入前检测外部变更。运行中发现外部修改或删除阈值时释放托管，配置路径变更时按最后写入值安全清理旧路径。
-- Bot 托管块在外部编辑后自动同步，路由字段禁止包含托管标记。MCP 无法核验带会话标识的调用方时隐藏 Harness 工具和提示词。
+- Bot 托管块在外部编辑后自动同步，路由字段禁止包含托管标记。
 - 悬浮窗静默处理客户端断连，连接结束时清理 SSE 心跳，鉴权时清理过期会话。
 
 ## v0.5.4 核心升级
@@ -158,7 +158,7 @@ omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` �
 2. **内容占用剖析与全视图会话深链**：
    - 只读增量扫描本机 Claude、Codex 与 Antigravity 会话日志并合并 Orca 实时会话态；按 6 档深度画像（含巨型重刷雪球与重刷倍率、短轮巨载）、10 类研发任务场景与 7 类会话内部内容占用深度解剖，提取每场会话 Top 5 单次最高占用项并支持智能深链直达。
 3. **模型路由与编排注入**：
-   - 路由页配置主路由和多级备选并展示 Orca 内核模型同步状态；编排页独立管理 Bot（`~/.orca/bots/*/SOUL.md` 托管块）与 Harness（`agent.prompt.before` 与 `omtc-orchestration` MCP）注入开关与正文。
+   - 路由页配置主路由和多级备选并展示 Orca 内核模型同步状态；编排页独立管理 Bot（`~/.orca/bots/*/SOUL.md` 托管块）注入开关、正文与模型路由规则注入。
 4. **跨机导出导入与 Agent 深度分析闭环**：
    - 导出抽屉预取 `omcz-routes.v1`（自动剥离模型路由组前缀），支持同步保存或一键复制；导入支持文件选择/文本粘贴与三层智能匹配并标红空选未匹配项；一键生成脱敏会话摘要 `~/.orca/omcz-session-digest.json` 与提示词并监听 `~/.orca/omcz-agent-routes.json`。
 5. **自动与手动压缩（三端独立规则）**：
@@ -171,7 +171,6 @@ omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` �
 
 ```powershell
 node --check src/panel-ui.js
-node --check mcp/omtc-orchestration.mjs
 node --check mcp/omtc-mcp-hub.mjs
 node --check test/guard-ui-server.mjs
 orca plugin types .

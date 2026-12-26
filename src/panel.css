@@ -5152,3 +5152,14 @@ html, body {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* OMTC compact rule hard-cap and read-only external config inspection (pure neutral grays) */
+.guard-hardcap-field { margin-top: 6px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--muted); }
+.guard-hardcap-field .guard-slider-group { margin-top: 6px; }
+.external-config-warnings { margin: 6px 0; padding: 6px 8px; border: 1px solid #404040; border-radius: var(--radius-sm); background: #1e1e1e; color: #d4d4d4; font-size: 11px; line-height: 1.45; }
+.external-config-warnings.hidden { display: none !important; }
+.external-config-warnings > summary { cursor: pointer; display: flex; align-items: center; gap: 5px; list-style: none; color: #d4d4d4; }
+.external-config-warnings > summary::-webkit-details-marker { display: none; }
+.external-config-warnings-note { margin-top: 4px; color: #a3a3a3; }
+.external-config-warnings-list { margin: 4px 0 0; padding-left: 16px; color: #d4d4d4; overflow-wrap: anywhere; }
+.external-config-warnings-list li { margin: 2px 0; }

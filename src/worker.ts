@@ -21,9 +21,10 @@ import {
 import { createFileAudit, type AuditSnapshot, type FileAuditor } from './audit-files'
 import { createBotSync } from './bot-injection'
 import { clearCodexAutoCompactLimit, defaultCodexConfigPath, inspectCodexAutoCompactLimit, writeCodexAutoCompactLimit, type CodexSyncResult } from './codex-config'
-import { compactAgent, compactAgents, DEFAULT_COMPACT_RULES_BY_AGENT, getRuleForAgent, normalizeCompactRules, validateCompactPatch, waterlineTone, type CompactAgent, type CompactRule, type CompactRulesByAgent } from './compact-rules'
+import { compactAgent, compactAgents, COMPACT_RULES_MIGRATION_VERSION, DEFAULT_COMPACT_RULES_BY_AGENT, getRuleForAgent, migrateCompactRules, normalizeCompactRules, validateCompactPatch, waterlineTone, type CompactAgent, type CompactRule, type CompactRulesByAgent } from './compact-rules'
 import { planCompact } from './compact-channel'
-import { readRemoteContexts, type RemoteContext, type RemoteContexts } from './remote-context'
+import { readRemoteContexts, type RemoteContext, type RemoteContexts, type RemoteKnownSession } from './remote-context'
+import { inspectExternalCompactConfigs, externalConfigFingerprint, EXTERNAL_CONFIG_INSPECT_TTL_MS } from './external-compact-config'
 import {
   createBoardWindowController, createFloatingHttpServer, createFloatingWindowController, createPanelBridge,
   floatingPrefs, initialFloatingState, resetFloatingPrefs, within,
@@ -61,6 +62,7 @@ import {
   type DispatchConfig,
   type GlobalSettings,
   type GlobalSettingsResult,
+  type ExternalConfigWarning,
   type GuardState,
   type KernelCatalog,
   LIVE_KERNEL_CATALOG_VERSION,
@@ -100,11 +102,18 @@ const STORAGE_FLOATING = 'floatingWindow'
 const STORAGE_BOARD = 'boardWindow'
 const STORAGE_GUARD_ENABLED = 'autoCompactEnabled'
 const STORAGE_COMPACT_RULES = 'compactRulesByAgent'
+const STORAGE_RULES_MIGRATION = 'compactRulesMigrationVersion'
 const STORAGE_CODEX_MANAGED = 'compactCodexNativeManaged'
 const STORAGE_GLOBAL_SETTINGS = 'globalSettings'
 const STORAGE_MEMORY = 'memoryGovernance'
 const STORAGE_MCP_HUB = 'mcpHub'
 const COMPACT_ACCEPTED_DETAIL = '已自动下发 /compact 指令（渠道已接收，当前轮收尾执行）'
+const HARD_CAP_DEBOUNCE_MIN_MS = 60_000
+const HARD_CAP_DEBOUNCE_MAX_MS = 180_000
+const HIDDEN_REMOTE_REFRESH_MS = 45_000
+const VISIBLE_REMOTE_REFRESH_MS = 10_000
+const REMOTE_CONTEXT_TTL_MS = 600_000
+const REUSE_ALERT_THROTTLE_MS = 600_000
 const COMPACT_ASSIST_DETAIL = '请在原生 Chat 输入框粘贴 /compact 并回车执行压缩'
 
 const settingKeys = [
@@ -128,6 +137,7 @@ type CooldownRecord = { at: number; turns: number }
 type HostSessionLink = { key: string; mode?: DeepLinkHistoryMode }
 export type WorkerDeps = {
   collectRemoteContexts?: typeof readRemoteContexts
+  externalConfigPaths?: { claudeSettings?: string; magpieSettings?: string; codexConfig?: string }
   files?: FileAuditor
   kernel?: KernelBridge
   kernelDeps?: KernelDeps
@@ -325,6 +335,10 @@ function compactCooldownRemaining(prior: CooldownRecord | undefined, turns: numb
   if (seconds || remainingTurns) return { seconds, turns: remainingTurns }
 }
 
+function hardCapDebounceMs(rule: Pick<CompactRule, 'cooldownMs'>): number {
+  return Math.max(HARD_CAP_DEBOUNCE_MIN_MS, Math.min(rule.cooldownMs, HARD_CAP_DEBOUNCE_MAX_MS))
+}
+
 function normalizeCompactDailyStat(raw: unknown, at: number): CompactDailyStat {
   const date = new Date(at)
   const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
@@ -485,9 +499,16 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let measurementsRevision = 0
   let hostRevision = 0
   let remoteContexts = new Map<string, RemoteContext>()
+  const remoteContextSeenAt = new Map<string, number>()
+  let remoteKnownSessions = new Map<string, { hostId: string; session: RemoteKnownSession }>()
+  let remoteAutoCompactWindow = new Map<string, number>()
   let remoteContextFlight: Promise<void> | undefined
   let remoteContextTimer: ReturnType<typeof setInterval> | undefined
   const remoteContextNextAt = new Map<string, number>()
+  let externalConfigWarnings: ExternalConfigWarning[] = []
+  let externalConfigFingerprintValue = ''
+  let lastExternalConfigInspectAt = -Infinity
+  let lastHiddenRemoteRefreshAt = -Infinity
   let rulesRevision = 0
   let lastAuditFileRevision = -1
   let lastPublishedTuple = ''
@@ -514,6 +535,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const idleAttempts = new Map<string, string>()
   const dormantAtBoot = new Map<string, number>()
   const bootObservedPersisted = new Map<string, number>()
+  const highWatermarkReusePending = new Map<string, { at: number; notifiedAt: number }>()
+  const highWatermarkPrev = new Map<string, { active: boolean; turns: number; context: number | null; lastAgentReplyAt: number; high: boolean; seenActive: boolean }>()
+  const highWatermarkAlertTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const agyRetryDelayMs = typeof deps.agyRetryDelayMs === 'number' && Number.isFinite(deps.agyRetryDelayMs) && deps.agyRetryDelayMs >= 0
     ? deps.agyRetryDelayMs
     : DEFAULT_AGY_RETRY_DELAY_MS
@@ -1028,6 +1052,28 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         updatedAt: ha.stateStartedAt || now()
       })
     }
+    for (const [key, entry] of remoteKnownSessions) {
+      if (merged.has(key)) continue
+      const { hostId, session } = entry
+      const agent = compactAgent(session.provider ?? '') ?? session.provider ?? 'unknown'
+      const hostWorkspace = workspaces.find(workspace => workspace.id === session.workspaceId && workspace.hostId === hostId)
+      const live = session.status === 'pending' || session.status === 'dispatched'
+      merged.set(key, {
+        orcaSessionId: session.sessionId,
+        hostId,
+        workspaceId: session.workspaceId ?? null,
+        kind: 'chat',
+        agent,
+        state: live ? 'working' : 'done',
+        worktreeId: session.workspaceId ?? null,
+        workspace: hostWorkspace?.name ?? hostWorkspace?.path ?? null,
+        ...(hostWorkspace?.path ? { workspacePath: hostWorkspace.path } : {}),
+        paneKey: null,
+        terminalId: null,
+        title: session.title ?? null,
+        updatedAt: session.updatedAt ?? 0
+      })
+    }
     return [...merged.values()]
   }
 
@@ -1038,7 +1084,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       return
     }
     const tuple = `${measurementsRevision}:${hostRevision}:${rulesRevision}:${globalSettingsRevision}`
-    if (!force && lastPublishedTuple === tuple) return
+    if (!force && lastPublishedTuple === tuple) {
+      void refreshRemoteContexts()
+      return
+    }
     lastPublishedTuple = tuple
     ledger = assembleLedger(
       history,
@@ -1067,56 +1116,134 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     emitStateBroadcast()
     if (!scanning) reconcileIdleGates()
     void refreshRemoteContexts()
+    void inspectExternalConfigsIfDue()
+  }
+
+  function monitorRemoteRefreshInterval(): number {
+    return boardWindowState.drawerState === 'expanded' || windowState.visible ? VISIBLE_REMOTE_REFRESH_MS : HIDDEN_REMOTE_REFRESH_MS
+  }
+
+  function remoteDiscoveryTargets(): Map<string, string[]> {
+    const targets = new Map<string, string[]>()
+    for (const workspace of workspaces) {
+      if (!workspace.hostId || workspace.hostId === 'local') continue
+      if (!targets.has(workspace.hostId)) targets.set(workspace.hostId, [])
+    }
+    for (const agent of boardCache.remoteAgents) {
+      if (agent.hostId && agent.hostId !== 'local' && !targets.has(agent.hostId)) targets.set(agent.hostId, [])
+    }
+    for (const [hostId] of remoteContextNextAt) if (!targets.has(hostId)) targets.set(hostId, [])
+    return targets
   }
 
   function refreshRemoteContexts(): Promise<void> {
     if (signal.aborted) return Promise.resolve()
-    const active = new Map<string, string[]>()
+    const active = remoteDiscoveryTargets()
     const activeKeys = new Set<string>()
     for (const row of ledger) {
       if (!row.hostId || row.hostId === 'local' || !row.orcaSessionId) continue
       const ids = active.get(row.hostId) ?? []
-      ids.push(row.orcaSessionId)
+      if (!ids.includes(row.orcaSessionId)) ids.push(row.orcaSessionId)
       active.set(row.hostId, ids)
       activeKeys.add(hostSessionKey(row.orcaSessionId, row.hostId))
     }
+    const at = now()
     let removed = false
-    for (const key of remoteContexts.keys()) if (!activeKeys.has(key)) { remoteContexts.delete(key); removed = true }
-    for (const hostId of remoteContextNextAt.keys()) if (!active.has(hostId)) remoteContextNextAt.delete(hostId)
+    for (const key of [...remoteContexts.keys()]) {
+      const seen = remoteContextSeenAt.get(key) ?? at
+      if (activeKeys.has(key) && at - seen <= REMOTE_CONTEXT_TTL_MS) continue
+      if (activeKeys.has(key)) { activeKeys.delete(key); continue }
+      remoteContexts.delete(key)
+      remoteContextSeenAt.delete(key)
+      removed = true
+    }
+    for (const hostId of [...remoteContextNextAt.keys()]) if (!active.has(hostId)) remoteContextNextAt.delete(hostId)
     if (removed) { hostRevision++; publish() }
     if (remoteContextFlight) return remoteContextFlight
-    const due = new Map([...active].filter(([hostId]) => now() >= (remoteContextNextAt.get(hostId) ?? -Infinity)))
+    const due = new Map([...active].filter(([hostId]) => at >= (remoteContextNextAt.get(hostId) ?? -Infinity)))
     if (!due.size) return Promise.resolve()
-    for (const hostId of due.keys()) remoteContextNextAt.set(hostId, now() + 10_000)
+    for (const hostId of due.keys()) remoteContextNextAt.set(hostId, at + monitorRemoteRefreshInterval())
+    const requesting = new Map([...due].map(([hostId, ids]) => [hostId, [...ids]]))
     remoteContextFlight = (async () => {
       try {
-        const collected = await Promise.resolve().then(() => (deps.collectRemoteContexts ?? readRemoteContexts)(due, signal)).catch(() => {
+        const collect = deps.collectRemoteContexts ?? readRemoteContexts
+        const collected = await Promise.resolve().then(() => collect(requesting, signal, { discover: true })).catch(() => {
           const failed: RemoteContexts = new Map()
-          failed.failedHosts = new Set(due.keys())
+          failed.failedHosts = new Set(requesting.keys())
           return failed
         })
         if (signal.aborted) return
         const stillActive = new Set(ledger.filter(row => row.orcaSessionId && row.hostId && row.hostId !== 'local')
           .map(row => hostSessionKey(row.orcaSessionId!, row.hostId)))
         const next = new Map(remoteContexts)
+        const finishedAt = now()
+        let metadataChanged = false
         for (const [hostId, ids] of due) {
           const failed = collected.failedHosts?.has(hostId)
-          remoteContextNextAt.set(hostId, now() + (failed ? 60_000 : 10_000))
+          remoteContextNextAt.set(hostId, finishedAt + (failed ? 60_000 : monitorRemoteRefreshInterval()))
+          if (!failed) {
+            const metadata = collected.metadata?.get(hostId)
+            if (metadata?.claudeAutoCompactWindow !== undefined) remoteAutoCompactWindow.set(hostId, metadata.claudeAutoCompactWindow)
+            else remoteAutoCompactWindow.delete(hostId)
+            const priorKnown = [...remoteKnownSessions.entries()].filter(([, entry]) => entry.hostId === hostId)
+            const nextKnown = (metadata?.knownSessions ?? []).map(session => [hostSessionKey(session.sessionId, hostId), { hostId, session }] as const)
+            if (JSON.stringify(priorKnown) !== JSON.stringify(nextKnown)) {
+              metadataChanged = true
+              for (const [key, entry] of priorKnown) if (remoteKnownSessions.get(key) === entry) remoteKnownSessions.delete(key)
+              for (const [key, entry] of nextKnown) remoteKnownSessions.set(key, entry)
+            }
+          }
           for (const sid of ids) {
             const key = hostSessionKey(sid, hostId)
+            if (failed) continue
             const context = collected.get(key)
-            if (!failed && context && stillActive.has(key)) next.set(key, context)
-            else next.delete(key)
+            if (context) { next.set(key, context); remoteContextSeenAt.set(key, finishedAt) }
           }
         }
-        if (JSON.stringify([...next]) !== JSON.stringify([...remoteContexts])) {
+        if (metadataChanged || JSON.stringify([...next]) !== JSON.stringify([...remoteContexts])) {
           remoteContexts = next
           hostRevision++
           publish()
         }
+        void inspectExternalConfigsIfDue(true)
       } finally { remoteContextFlight = undefined }
     })()
     return remoteContextFlight
+  }
+
+  async function inspectExternalConfigsIfDue(force = false): Promise<void> {
+    const at = now()
+    if (!force && at - lastExternalConfigInspectAt < EXTERNAL_CONFIG_INSPECT_TTL_MS) return
+    lastExternalConfigInspectAt = at
+    try {
+      const paths = deps.externalConfigPaths ?? {}
+      const home = deps.analysisHome
+      const warnings = await inspectExternalCompactConfigs({
+        ...(home ? { homeDir: home } : {}),
+        ...(paths.claudeSettings ? { claudeSettingsPath: paths.claudeSettings } : {}),
+        ...(paths.magpieSettings ? { magpieSettingsPath: paths.magpieSettings } : {}),
+        codexConfigPath: paths.codexConfig ?? codexConfigPath,
+        codexRuleLimit: rules().codex.maxContextTokens,
+        remoteClaudeWindows: remoteAutoCompactWindow
+      })
+      if (signal.aborted) return
+      const fingerprint = externalConfigFingerprint(warnings)
+      const changed = JSON.stringify(warnings) !== JSON.stringify(externalConfigWarnings)
+      externalConfigWarnings = warnings
+      if (changed) bridge.events.emit('guard.changed', { revision: ++guardRevision })
+      if (fingerprint && fingerprint !== externalConfigFingerprintValue) {
+        externalConfigFingerprintValue = fingerprint
+        if (orca.host.has('notifications.show')) {
+          void orca.host.call('notifications.show', {
+            title: 'omtc · 外部 1M 压缩配置只读巡检',
+            body: `检出 ${warnings.length} 项高窗口外部配置，OMTC 已按 150k 绝对阈值独立兜底，未修改外部配置`
+          }).catch(() => {})
+        }
+      }
+      if (!fingerprint) externalConfigFingerprintValue = ''
+    } catch (error) {
+      if (!signal.aborted) logError('外部压缩配置只读巡检', error)
+    }
   }
 
   function applyConfig(next: DispatchConfig, syncRefreshed = false): void {
@@ -1556,7 +1683,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const idleMs = computeIdleMs(row)
     const idleGateEnabled = rule?.idleGateEnabled ?? false
     const idleRequiredMs = (rule?.idleGateMinutes ?? 0) * 60_000
-    const clean = { ...rest, effectiveRule: rule, effectiveGuardEnabled: Boolean(config.autoCompactEnabled && rule?.enabled), guardConfigRevision,
+    const reusePending = highWatermarkReusePending.has(row.key)
+    const clean = { ...rest, ...(reusePending ? { highWatermarkReusePending: true } : {}), effectiveRule: rule, effectiveGuardEnabled: Boolean(config.autoCompactEnabled && rule?.enabled), guardConfigRevision,
       idleMs, idleGateEnabled, idleRequiredMs, idleBlockedReason: null }
     if (!clean.effectiveGuardEnabled) return { ...clean, compactCapability: planCompact(row).transport === 'assist_copy_and_open' ? 'manual_slash_only' : 'auto_supported', compactStatus: 'waterline_ok', compactStatusDetail: !config.autoCompactEnabled ? '总闸已暂停，仅监测水位' : '该客户端已关闭，仅监测水位' }
     if (isEngineNativeAuto(row)) {
@@ -1571,6 +1699,21 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const remaining = compactCooldownRemaining(cooldowns.get(row.key), row.turns, now(), effectiveCooldown(rule!))
     const base = { ...clean, compactCapability } as const
     if (!row.needsCompact) return { ...base, compactStatus: remaining ? 'dispatched' : 'waterline_ok' }
+    const hardCapActive = Boolean(rule?.hardCapEnabled !== false && row.hardCapReached)
+    const reuseBypass = reusePending && isSafeIdle(row)
+    if (hardCapActive || reuseBypass) {
+      if (!isSafeIdle(row)) {
+        const idleBlockedReason = row.pendingToolCalls || row.awaitingAgentReply ? 'pending_tool' : 'working'
+        return { ...base, compactStatus: 'pending_turn_end', idleBlockedReason,
+          compactStatusDetail: hardCapActive ? '已触发硬顶 · 等待安全点后立即 /compact' : '高水位复用 · 等待安全点补压' }
+      }
+      if (compactCapability === 'manual_slash_only' || (rule && 'action' in rule && rule.action === 'remind')) {
+        return { ...base, compactStatus: 'manual_required', compactStatusDetail: hardCapActive ? '已触发硬顶 · 需手动复制 /compact 并跳转执行' : COMPACT_ASSIST_DETAIL }
+      }
+      const hardRemaining = hardCapActive && hardCapDebounceRemaining(row.key, now(), rule!)
+      return { ...base, compactStatus: hardRemaining ? 'dispatched' : 'pending_turn_end',
+        compactStatusDetail: hardRemaining ? '硬顶短防抖冷却中' : hardCapActive ? '已触发硬顶 · 安全点立即下发 /compact' : '高水位复用 · 安全点自动补压 /compact' }
+    }
     if (idleGateEnabled && !remaining) {
       if (!isSafeIdle(row)) {
         const idleBlockedReason = row.pendingToolCalls || row.awaitingAgentReply ? 'pending_tool' : 'working'
@@ -1664,12 +1807,17 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const agentEpoch = agent ? ruleEpoch[agent] : -1
     const rule = getRuleForAgent(rules(), row.agent)
     const bypassCooldown = Boolean(retryOptions?.bypassCooldown)
+    let reason: NonNullable<CompactLogEntry['reason']> = 'normal'
     const settingsCurrent = () => Boolean(agent && epoch === masterEpoch && agentEpoch === ruleEpoch[agent] &&
       config.autoCompactEnabled && rules()[agent].enabled && !signal.aborted)
     const allowed = () => {
       if (!agent || !settingsCurrent()) return false
       const latestRow = autoCompactRow(key, agent, bypassCooldown)
-      return Boolean(latestRow && (!rules()[agent].idleGateEnabled || idleReady(latestRow, rules()[agent])))
+      if (!latestRow) return false
+      const triggerReason = compactTriggerReason(latestRow, rules()[agent])
+      if (!triggerReason) return false
+      reason = triggerReason
+      return true
     }
     if (trigger === 'auto' && !allowed()) return { ok: false, detail: '自动压缩暂未满足派发条件' }
     if (inFlightCompact.has(key)) {
@@ -1693,7 +1841,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         const ts = now()
         if (!allowed() || compactCooldownRemaining(compactAssistAt.get(key), row.turns, ts, effectiveCooldown(rule!))) return { ok: false, detail }
         compactAssistAt.set(key, { at: ts, turns: row.turns })
-        const recorded = recordCompact(row, trigger, chat ? 'chat' : 'terminal', '/compact', false, detail, 'copy_and_paste', ts)
+        const recorded = recordCompact(row, trigger, chat ? 'chat' : 'terminal', '/compact', false, detail, 'copy_and_paste', ts, reason)
         if (allowed() && orca.host.has('notifications.show')) {
           void orca.host.call('notifications.show', { title: 'omtc · 压缩提醒', body: detail }).catch(() => {})
         }
@@ -1729,7 +1877,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
           ? 'Antigravity 0s 未生效自动补发 /compact（同波峰限 1 次）'
           : COMPACT_ACCEPTED_DETAIL
       }
-      const entry = await recordCompact(row, trigger, plan.transport, command, ok, detail)
+      const entry = await recordCompact(row, trigger, plan.transport, command, ok, detail, undefined, undefined, reason)
+      if (ok && trigger === 'auto') highWatermarkReusePending.delete(key)
       if (ok && !retryOptions?.isAgyZeroSecRetry && agent === 'antigravity' && globalSettings.agyAutoRetryOnZeroSecFail && settingsCurrent()) {
         scheduleAgyZeroSecRetry(row, epoch, agentEpoch)
       }
@@ -1753,7 +1902,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     ok: boolean,
     detail: string,
     action?: CompactLogEntry['action'],
-    ts = now()
+    ts = now(),
+    reason?: CompactLogEntry['reason']
   ): Promise<CompactLogEntry | undefined> {
     if (signal.aborted) return
     if (ok) cooldowns.set(row.key, { at: ts, turns: row.turns })
@@ -1774,6 +1924,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       contextTokens: row.currentContext,
       ok,
       detail,
+      ...(trigger === 'auto' && reason ? { reason } : {}),
       ...(action ? { action, copyText: command } : {})
     })
     await persistLogsAndCooldowns()
@@ -1817,6 +1968,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
           (row.currentContext !== null && row.currentContext < wave.baseContext * 0.9))) {
         agyRetriedWaves.delete(row.key)
       }
+      trackHighWatermarkReuse(row, at)
       activityByKey.set(row.key, {
         lastTokens: row.currentContext, lastTurns: row.turns, lastUpdatedAt: row.updatedAt,
         lastActivityAt: previous ? changed ? Math.max(previous.lastActivityAt, at) : previous.lastActivityAt
@@ -1828,11 +1980,53 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       activityByKey.delete(key)
       activeEventSessions.delete(key)
       idleAttempts.delete(key)
+      highWatermarkPrev.delete(key)
+      highWatermarkReusePending.delete(key)
+      const alertTimer = highWatermarkAlertTimers.get(key)
+      if (alertTimer) clearTimeout(alertTimer)
+      highWatermarkAlertTimers.delete(key)
       const timer = agyRetryTimers.get(key)
       if (timer) clearTimeout(timer)
       agyRetryTimers.delete(key)
       agyRetriedWaves.delete(key)
     }
+  }
+
+  function trackHighWatermarkReuse(row: LedgerSession, at: number): void {
+    const maxTokens = row.effectiveMaxContext ?? config.maxContextTokens
+    const high = row.currentContext !== null && maxTokens > 0 && row.currentContext >= maxTokens
+    const active = row.liveState === 'working' || row.liveState === 'blocked' || activeEventSessions.has(row.key)
+    const prior = highWatermarkPrev.get(row.key)
+    if (prior && config.autoCompactEnabled) {
+      const reactivated = active && !prior.active && prior.high && high && prior.seenActive
+      const progressed = active && prior.high && high && prior.seenActive && (row.turns > prior.turns || row.lastAgentReplyAt > prior.lastAgentReplyAt)
+      if (reactivated || progressed) recordHighWatermarkReuse(row, at)
+    }
+    if (!high) highWatermarkReusePending.delete(row.key)
+    highWatermarkPrev.set(row.key, { active, turns: row.turns, context: row.currentContext, lastAgentReplyAt: row.lastAgentReplyAt, high, seenActive: Boolean(prior?.seenActive || active) })
+  }
+
+  function recordHighWatermarkReuse(row: LedgerSession, at: number): void {
+    const existing = highWatermarkReusePending.get(row.key)
+    if (existing && at - existing.notifiedAt < REUSE_ALERT_THROTTLE_MS) {
+      existing.at = at
+      return
+    }
+    highWatermarkReusePending.set(row.key, { at, notifiedAt: at })
+    if (signal.aborted || highWatermarkAlertTimers.has(row.key)) return
+    const key = row.key
+    const timer = setTimeout(() => {
+      highWatermarkAlertTimers.delete(key)
+      if (signal.aborted || !config.autoCompactEnabled || !orca.host.has('notifications.show')) return
+      if (cooldowns.has(key) || compactAssistAt.has(key) || inFlightCompact.has(key)) return
+      const latest = byKey.get(key) ?? row
+      void orca.host.call('notifications.show', {
+        title: 'omtc · 高水位会话继续活跃',
+        body: `${latest.title}（${tokenLabel(latest.currentContext)}）建议切换新会话或执行 /compact 压缩`
+      }).catch(() => {})
+    }, 0)
+    timer.unref?.()
+    highWatermarkAlertTimers.set(key, timer)
   }
 
   function persistedActivityAt(row: LedgerSession): number {
@@ -1851,14 +2045,33 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return row.running && isSafeIdle(row) && computeIdleMs(row) >= rule.idleGateMinutes * 60_000
   }
 
+  function hardCapDebounceRemaining(key: string, at: number, rule: Pick<CompactRule, 'cooldownMs'>) {
+    const prior = cooldowns.get(key)
+    if (!prior) return
+    const remaining = hardCapDebounceMs(rule) - (at - prior.at)
+    if (remaining > 0) return { seconds: Math.ceil(remaining / 1000), turns: 0 }
+  }
+
+  function compactTriggerReason(row: LedgerSession, rule: CompactRule): 'normal' | 'hard_cap' | 'reuse_after_high_watermark' {
+    if (rule.hardCapEnabled !== false && row.hardCapReached) return 'hard_cap'
+    if (highWatermarkReusePending.has(row.key) && isSafeIdle(row)) return 'reuse_after_high_watermark'
+    return 'normal'
+  }
+
   function autoCompactRow(key: string, agent: CompactAgent, bypassCooldown = false): LedgerSession | undefined {
     const row = byKey.get(key)
     const rule = rules()[agent]
     if (!row || row.ruleAgent !== agent || !config.autoCompactEnabled || !rule.enabled || signal.aborted ||
-      !row.needsCompact || row.botChatClosed || (rule.idleGateEnabled && dormantAtBoot.has(key)) || isEngineNativeAuto(row) || row.liveState === 'working' ||
-      ((!row.hostId || row.hostId === 'local') && row.workspaceId && localIds.size && !localIds.has(row.workspaceId)) ||
-      !(row.terminalId || row.orcaSessionId || row.botName) ||
-      (!bypassCooldown && compactCooldownRemaining(cooldowns.get(key), row.turns, now(), effectiveCooldown(rule)))) return
+      !row.needsCompact || row.botChatClosed || isEngineNativeAuto(row) || row.liveState === 'working' ||
+      ((!row.hostId || row.hostId === 'local') && row.workspaceId && localIds.size && !localIds.has(row.workspaceId) && !row.botName) ||
+      !(row.terminalId || row.orcaSessionId || row.botName)) return
+    const trigger = compactTriggerReason(row, rule)
+    const hardCap = trigger === 'hard_cap'
+    const reuse = trigger === 'reuse_after_high_watermark'
+    if (!hardCap && !reuse && rule.idleGateEnabled && dormantAtBoot.has(key)) return
+    if (!hardCap && !bypassCooldown && compactCooldownRemaining(cooldowns.get(key), row.turns, now(), effectiveCooldown(rule))) return
+    if (hardCap && !bypassCooldown && hardCapDebounceRemaining(key, now(), rule)) return
+    if ((hardCap || reuse) && !isSafeIdle(row)) return
     return row
   }
 
@@ -1874,11 +2087,25 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const staggerRemaining = Math.max(0, nextIdleDispatchAt - performance.now())
     for (const row of ledger) {
       const agent = row.ruleAgent
-      if (!agent || !row.running || !rules()[agent].idleGateEnabled || !isSafeIdle(row) || inFlightCompact.has(row.key) ||
-        idleEvaluations.has(row.key) || !autoCompactRow(row.key, agent) ||
-        compactCooldownRemaining(compactAssistAt.get(row.key), row.turns, now(), effectiveCooldown(rules()[agent])) ||
+      if (!agent || !row.running || inFlightCompact.has(row.key) || idleEvaluations.has(row.key)) continue
+      const rule = rules()[agent]
+      const candidate = autoCompactRow(row.key, agent)
+      if (!candidate) continue
+      const trigger = compactTriggerReason(candidate, rule)
+      if (trigger === 'hard_cap' || trigger === 'reuse_after_high_watermark') {
+        if (!isSafeIdle(row) || idleAttempts.get(row.key) === idleAttemptKey(row.key, agent)) continue
+        if (compactCooldownRemaining(compactAssistAt.get(row.key), row.turns, now(), effectiveCooldown(rule))) continue
+        if (staggerRemaining <= 0) {
+          void evaluateAutoCompactForRow(row.key, agent)
+          return
+        }
+        nextWake = Math.min(nextWake, staggerRemaining)
+        continue
+      }
+      if (!rule.idleGateEnabled || !isSafeIdle(row) ||
+        compactCooldownRemaining(compactAssistAt.get(row.key), row.turns, now(), effectiveCooldown(rule)) ||
         idleAttempts.get(row.key) === idleAttemptKey(row.key, agent)) continue
-      const remaining = rules()[agent].idleGateMinutes * 60_000 - computeIdleMs(row)
+      const remaining = rule.idleGateMinutes * 60_000 - computeIdleMs(row)
       const delay = Math.max(remaining, staggerRemaining)
       if (delay <= 0) {
         void evaluateAutoCompactForRow(row.key, agent)
@@ -1901,7 +2128,11 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const candidate = () => {
       if (epoch !== masterEpoch || agentEpoch !== ruleEpoch[agent] || inFlightCompact.has(key)) return
       const row = autoCompactRow(key, agent)
-      if (row && rules()[agent].idleGateEnabled && idleReady(row, rules()[agent])) return row
+      if (!row) return
+      const rule = rules()[agent]
+      const trigger = compactTriggerReason(row, rule)
+      if (trigger === 'hard_cap' || trigger === 'reuse_after_high_watermark') return isSafeIdle(row) && row.running ? row : undefined
+      if (rule.idleGateEnabled && idleReady(row, rule)) return row
     }
     if (!candidate() || idleEvaluations.has(key)) return
     idleEvaluations.add(key)
@@ -1941,6 +2172,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if ((!initialRow?.hostId || initialRow.hostId === 'local') && wsId && localIds.size > 0 && !localIds.has(wsId)) return
     if (initialRow?.ruleAgent && rules()[initialRow.ruleAgent].idleGateEnabled) {
       await (scanDone ?? startScan())
+      const key = initialRow.key
+      const row = byKey.get(key)
+      const agent = row?.ruleAgent
+      if (row && agent && rules()[agent].idleGateEnabled &&
+          compactTriggerReason(row, rules()[agent]) !== 'normal' &&
+          !inFlightCompact.has(key) && lastAgentState.get(stateKey) !== 'working') {
+        const candidate = autoCompactRow(key, agent)
+        if (candidate) await dispatchCompact(candidate, 'auto')
+      }
       reconcileIdleGates()
       return
     }
@@ -2594,7 +2834,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const fastReady = (async () => {
     const [
       storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime,
-      storedStageFence, storedPrompts, storedInjectionScope, storedWindow, storedBoard, storedGuardEnabled, storedCompactRules, storedManaged, storedBot, storedHarness, storedGlobalSettings, storedMemory, storedMcpHub
+      storedStageFence, storedPrompts, storedInjectionScope, storedWindow, storedBoard, storedGuardEnabled, storedCompactRules, storedRulesMigration, storedManaged, storedBot, storedHarness, storedGlobalSettings, storedMemory, storedMcpHub
     ] = await Promise.all([
       orca.settings.get().catch((): Record<string, JsonValue> => ({})),
       orca.storage.get(STORAGE_RULES).catch(() => null),
@@ -2610,6 +2850,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       orca.storage.get(STORAGE_BOARD).catch(() => null),
       orca.storage.get(STORAGE_GUARD_ENABLED).catch(() => null),
       orca.storage.get(STORAGE_COMPACT_RULES),
+      orca.storage.get(STORAGE_RULES_MIGRATION).catch(() => null),
       orca.storage.get(STORAGE_CODEX_MANAGED),
       orca.storage.get(STORAGE_BOT_INJECTION).catch(() => null),
       orca.storage.get(STORAGE_HARNESS_INJECTION).catch(() => null),
@@ -2638,7 +2879,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (typeof storedMtime === 'number' && Number.isFinite(storedMtime)) lastAgentRoutesMtimeMs = storedMtime
     lastSettingsGuard = storedSettings.autoCompactEnabled
     savedGuardEnabled = typeof storedGuardEnabled === 'boolean' ? storedGuardEnabled : undefined
-    const compactRulesByAgent = normalizeCompactRules(storedCompactRules, storedSettings.syncCodexAutoCompactLimit)
+    const compactRulesByAgent = migrateCompactRules(storedCompactRules, storedRulesMigration, storedSettings.syncCodexAutoCompactLimit)
     const managed = object(storedManaged)
     if (typeof managed.path === 'string' && typeof managed.lastWrittenLimit === 'number' && Number.isSafeInteger(managed.lastWrittenLimit)) {
       codexManaged = { path: managed.path, lastWrittenLimit: managed.lastWrittenLimit }
@@ -2657,13 +2898,13 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     advanceEpochs(config, initial)
     config = { ...initial, guardConfigRevision: ++guardConfigRevision }
     await floatingHttp.start()
-    return { storedSettings, storedGlobalSettings, storedCompactRules, storedBot, storedHarness, storedLogs, storedRules }
+    return { storedSettings, storedGlobalSettings, storedCompactRules, storedRulesMigration, storedBot, storedHarness, storedLogs, storedRules }
   })()
 
   const hydrate = queueSettings(async () => {
     const stored = await fastReady
     if (!stored || signal.aborted) return
-    const { storedSettings, storedGlobalSettings, storedCompactRules, storedBot, storedHarness, storedLogs, storedRules } = stored
+    const { storedSettings, storedGlobalSettings, storedCompactRules, storedRulesMigration, storedBot, storedHarness, storedLogs, storedRules } = stored
     const hydrated = config
     if (savedGuardEnabled !== undefined && savedGuardEnabled !== lastSettingsGuard) {
       await orca.settings.set('autoCompactEnabled', savedGuardEnabled).catch(error => logError('自动压缩设置同步', error))
@@ -2672,6 +2913,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     // Commit the complete map before any native configuration side effect.
     if (JSON.stringify(storedCompactRules) !== JSON.stringify(hydrated.compactRulesByAgent)) {
       await orca.storage.set(STORAGE_COMPACT_RULES, hydrated.compactRulesByAgent as unknown as JsonValue)
+    }
+    if (storedRulesMigration !== COMPACT_RULES_MIGRATION_VERSION) {
+      await orca.storage.set(STORAGE_RULES_MIGRATION, COMPACT_RULES_MIGRATION_VERSION)
     }
     await orca.storage.set(STORAGE_GLOBAL_SETTINGS, globalSettings as unknown as JsonValue)
     await botShareController.hydrate()
@@ -2712,7 +2956,17 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }).then(() => refreshHost(true)).then(async () => {
     if (!signal.aborted) {
       remoteContextTimer = setInterval(() => {
-        if (boardWindowState.drawerState !== 'expanded' && !windowState.visible) return
+        const visible = boardWindowState.drawerState === 'expanded' || windowState.visible
+        if (!visible) {
+          if (!config.autoCompactEnabled) return
+          const hasRuntimeHost = [...remoteDiscoveryTargets().keys()].some(hostId => hostId.startsWith('runtime:'))
+          if (!hasRuntimeHost || now() - lastHiddenRemoteRefreshAt < HIDDEN_REMOTE_REFRESH_MS) return
+          const due = [...remoteDiscoveryTargets().keys()].some(hostId => now() >= (remoteContextNextAt.get(hostId) ?? -Infinity))
+          if (!due) return
+          lastHiddenRemoteRefreshAt = now()
+          void refreshRemoteContexts().catch(() => {})
+          return
+        }
         void refreshBoardCache().then(() => refreshRemoteContexts()).catch(() => {})
       }, 10_000)
       remoteContextTimer.unref?.()
@@ -2909,8 +3163,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
     const map = structuredClone(rules())
     Object.assign(map[input.agent], input.patch)
-    await applySettingsConfig({ ...config, compactRulesByAgent: map }, false, async () => {
-      await orca.storage.set(STORAGE_COMPACT_RULES, map as unknown as JsonValue)
+    const normalized = normalizeCompactRules(map)
+    await applySettingsConfig({ ...config, compactRulesByAgent: normalized }, false, async () => {
+      await orca.storage.set(STORAGE_COMPACT_RULES, normalized as unknown as JsonValue)
     })
     return { agent: input.agent, rule: rules()[input.agent], compactRulesByAgent: rules(), guardConfigRevision, ...(input.mutationId !== undefined ? { mutationId: input.mutationId } : {}), codexEngineSync: nativeState() }
   }
@@ -3114,6 +3369,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       waitingCount: ledger.filter(waiting).length,
       compactDailyStat: normalizeCompactDailyStat(compactDailyStat, now()),
       compactLogs,
+      ...(externalConfigWarnings.length ? { externalConfigWarnings } : {}),
       scanning,
       globalSettings,
       globalSettingsRevision

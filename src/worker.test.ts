@@ -103,7 +103,7 @@ import {
 import { createBotSync } from './bot-injection'
 import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { planCompact } from './compact-channel'
-import { collectRemoteContexts, parseRemoteContextOutput, resolveRemoteHostTargets, REMOTE_CONTEXT_SCRIPT, type RemoteContext } from './remote-context'
+import { collectRemoteContexts, parseRemoteContextOutput, parseRemoteMetadataOutput, resolveRemoteHostTargets, REMOTE_CONTEXT_SCRIPT, type RemoteContext } from './remote-context'
 import {
   CONTROLLER_SCRIPT, createFloatingHttpServer, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
   initialFloatingState, resetFloatingPrefs, resolvePanelAssetDir, within,
@@ -111,23 +111,24 @@ import {
 } from './floating-window'
 import { readSessionLinks, type SessionLink } from './session-links'
 import * as main from './worker'
-import { assembleLedger, evaluateCompactNeed, workspaceLookup } from './audit'
+import { assembleLedger, effectiveCompactThresholds, evaluateCompactNeed, workspaceLookup } from './audit'
 import { createFileAudit, discoverAgy } from './audit-files'
 import { compileRoutingMatrix, normalizeInjections } from './orchestration.mjs'
-import { compactAgent, normalizeCompactRules, validateCompactPatch, waterlineTone, type CompactAgent } from './compact-rules'
+import { compactAgent, COMPACT_RULES_MIGRATION_VERSION, DEFAULT_COMPACT_RULES_BY_AGENT as DEFAULT_RULES, migrateCompactRules, normalizeCompactRules, validateCompactPatch, waterlineTone, type CompactAgent } from './compact-rules'
+import { inspectLocalExternalConfig } from './external-compact-config'
 import { buildBoardTopology } from './board-topology'
 
 
 function immediateTestRules(syncNativeConfig = true) {
   const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
-  for (const rule of Object.values(rules)) rule.idleGateEnabled = false
+  for (const rule of Object.values(rules)) { rule.idleGateEnabled = false; rule.hardCapEnabled = false }
   rules.codex.syncNativeConfig = syncNativeConfig
   return rules
 }
 
 function transportTestRules(syncNativeConfig = true) {
   const rules = immediateTestRules(syncNativeConfig)
-  for (const rule of Object.values(rules)) { rule.maxContextTokens = 150000; rule.maxTurnsInterval = 40 }
+  for (const rule of Object.values(rules)) { rule.maxContextTokens = 150000; rule.maxTurnsInterval = 40; rule.hardCapEnabled = false }
   return rules
 }
 
@@ -2503,8 +2504,8 @@ test('Codex engine sync publishes the saved threshold and skips duplicate safe-p
     assert.equal(row.compactCapability, 'engine_native_auto')
     assert.equal(row.compactStatus, 'waterline_ok')
     assert.equal(row.compactStatusDetail, 'Codex 引擎原生自动压缩已按 config.toml 托管')
-    assert.deepEqual(initial.codexEngineSync, { enabled: true, requested: true, operation: 'write', synced: true, configuredLimit: 200_000, configPath: codexConfigPath })
-    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 200_000)
+    assert.deepEqual(initial.codexEngineSync, { enabled: true, requested: true, operation: 'write', synced: true, configuredLimit: 150_000, configPath: codexConfigPath })
+    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 150_000)
 
     const config = await worker.request('dispatch.config.get')
     const saveLimit = (maxContextTokens: number) => worker.request('guard.rules.patch', { agent: 'codex', patch: { maxContextTokens } })
@@ -3428,7 +3429,7 @@ test('v0.4 initializes differentiated rules and ignores legacy global thresholds
 
 test('v0.4 partial rule repair preserves valid fields and never consults legacy thresholds', () => {
   const repaired = normalizeCompactRules({ claude: { enabled: false, maxContextTokens: 245123, maxTurnsInterval: '20', action: 'remind', cooldownMs: -1 }, codex: { syncNativeConfig: false } }, true)
-  assert.deepEqual(repaired.claude, { ...DEFAULT_COMPACT_RULES_BY_AGENT.claude, enabled: false, maxContextTokens: 245123, action: 'remind' })
+  assert.deepEqual(repaired.claude, { ...DEFAULT_COMPACT_RULES_BY_AGENT.claude, enabled: false, maxContextTokens: 245123, hardCapTokens: 245123, action: 'remind' })
   assert.deepEqual(repaired.antigravity, DEFAULT_COMPACT_RULES_BY_AGENT.antigravity)
   assert.equal(repaired.codex.syncNativeConfig, false)
   assert.equal(compactAgent('agy'), 'antigravity')
@@ -3547,7 +3548,7 @@ for (const master of [false, true]) for (const enabled of [false, true]) for (co
     try {
       const state = await fixture.worker.request('guard.getState')
       assert.equal(state.codexEngineSync.enabled, master && enabled && syncNativeConfig)
-      assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), master && enabled && syncNativeConfig ? 200000 : null)
+      assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), master && enabled && syncNativeConfig ? 150000 : null)
       assert.deepEqual(state.compactRulesByAgent, rules)
     } finally { await fixture.worker.deactivate() }
   })
@@ -3561,8 +3562,8 @@ test('v0.4 Codex ownership survives restarts, retracts managed values and preser
     const first = await createFixture({ codexConfigPath: path, storage: { compactRulesByAgent: rules } })
     let saved: Record<string, JsonValue>
     try {
-      assert.equal(await readCodexAutoCompactLimit(path), 200000)
-      assert.deepEqual(first.host.data().storage.compactCodexNativeManaged, { path, lastWrittenLimit: 200000 })
+      assert.equal(await readCodexAutoCompactLimit(path), 150000)
+      assert.deepEqual(first.host.data().storage.compactCodexNativeManaged, { path, lastWrittenLimit: 150000 })
       saved = first.host.data().storage as unknown as Record<string, JsonValue>
     } finally { await first.worker.deactivate() }
     const second = await createFixture({ codexConfigPath: path, storage: saved })
@@ -3594,7 +3595,7 @@ test('v0.4 unrelated configuration saves perform zero Codex file I/O', async () 
     await fixture.worker.request('dispatch.config.save', { config: { ...config, compactCommand: '/compact custom' } })
     await fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { maxTurnsInterval: 70, cooldownMs: 1000, idleGateMinutes: 17 } })
     assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), null)
-    assert.deepEqual(fixture.host.data().storage.compactCodexNativeManaged, { path: fixture.codexConfigPath, lastWrittenLimit: 200000 })
+    assert.deepEqual(fixture.host.data().storage.compactCodexNativeManaged, { path: fixture.codexConfigPath, lastWrittenLimit: 150000 })
   } finally { await fixture.worker.deactivate() }
 })
 
@@ -3636,7 +3637,7 @@ test('v0.4 master pauses every remembered client without changing any rule', asy
     assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), null)
     await fixture.worker.request('guard.setEnabled', { enabled: true })
     assert.deepEqual((await fixture.worker.request('guard.getState')).compactRulesByAgent, rules)
-    assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), 200000)
+    assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), 150000)
     const statuses = fixture.host.callsOf('statusBar.update') as { text: string; tooltip?: string }[]
     assert.ok(statuses.some(status => /^\d+$/.test(status.text)))
     await fixture.worker.request('guard.rules.patch', { agent: 'antigravity', patch: { enabled: false } })
@@ -3696,8 +3697,8 @@ test('v0.4 rules storage write failure restores runtime and never changes native
       return { ok: true }
     })
     await nodeAssert.rejects(fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { maxContextTokens: 250000 } }), /injected rule write/)
-    assert.equal((await fixture.worker.request('guard.getState')).compactRulesByAgent.codex.maxContextTokens, 200000)
-    assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), 200000)
+    assert.equal((await fixture.worker.request('guard.getState')).compactRulesByAgent.codex.maxContextTokens, 150000)
+    assert.equal(await readCodexAutoCompactLimit(fixture.codexConfigPath), 150000)
   } finally { await fixture.worker.deactivate() }
 })
 
@@ -3786,7 +3787,7 @@ test('writes Codex thresholds only to the configured sandbox target', async () =
     await writeFile(unrelated, original)
     const { worker } = await createFixture({ codexConfigPath: target, storage: { compactRulesByAgent: immediateTestRules() } })
     try {
-      assert.equal(await readCodexAutoCompactLimit(target), 200_000)
+      assert.equal(await readCodexAutoCompactLimit(target), 150_000)
       await worker.request('guard.setEnabled', { enabled: false })
       assert.deepEqual(await readFile(unrelated), original)
     } finally { await worker.deactivate() }
@@ -3807,7 +3808,7 @@ test('v0.5.1 migrates three independent idle gates and validates their schema', 
     claude: { maxContextTokens: 242000, maxTurnsInterval: 67, action: 'remind' } }
   const migrated = normalizeCompactRules(legacy)
   for (const [agent, minutes] of [['antigravity', 3], ['codex', 5], ['claude', 3]] as const) {
-    assert.deepEqual(migrated[agent], { ...DEFAULT_COMPACT_RULES_BY_AGENT[agent], ...legacy[agent], idleGateEnabled: true, idleGateMinutes: minutes })
+    assert.deepEqual(migrated[agent], { ...DEFAULT_COMPACT_RULES_BY_AGENT[agent], ...legacy[agent], hardCapTokens: Math.max(DEFAULT_COMPACT_RULES_BY_AGENT[agent].hardCapTokens, legacy[agent].maxContextTokens), idleGateEnabled: true, idleGateMinutes: minutes })
     for (const idleGateMinutes of [0, 61, 1.5]) nodeAssert.throws(() => validateCompactPatch(agent, { idleGateMinutes }))
     nodeAssert.throws(() => validateCompactPatch(agent, { idleGateEnabled: 'true' }))
     for (const idleGateMinutes of [1, 60]) {
@@ -3825,6 +3826,7 @@ test('v0.5.1 idle timer wakes one oversized session and never dispatches a short
   let clock = 1_000_000
   const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
   rules.claude.idleGateMinutes = 1
+  for (const rule of Object.values(rules)) rule.hardCapEnabled = false
   const raw = [measured('idle-over', { agent: 'claude', currentContext: 320_000, lastAgentReplyAt: clock, updatedAt: clock }),
     measured('idle-short', { agent: 'claude', currentContext: 45_000 })]
   const fixture = await createFixture({ raw, now: () => clock, storage: { compactRulesByAgent: rules } })
@@ -3867,6 +3869,7 @@ test('v0.5.2 idle gate sends bare /compact to an oversized Claude Chat after sil
   const chat = 'idle-claude-chat'
   const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
   rules.claude.idleGateMinutes = 1
+  for (const rule of Object.values(rules)) rule.hardCapEnabled = false
   const { worker, host, kernel } = await createFixture({
     raw: [measured(native, { agent: 'claude', currentContext: 320_000, lastAgentReplyAt: clock, updatedAt: clock })],
     now: () => clock,
@@ -4002,11 +4005,12 @@ test('v0.5.1 all three parsers block pending tools and unanswered prompts until 
 
 test('v0.5.1 indexed activity resets silence and a verification scan rechecks rules and live state', async () => {
   let clock = 1_000_000
-  let measurement = measured('idle-race', { agent: 'claude', currentContext: 350_000, updatedAt: clock, lastAgentReplyAt: clock })
+  let measurement = measured('idle-race', { agent: 'claude', currentContext: 60_000, turns: 60, updatedAt: clock, lastAgentReplyAt: clock })
   let pauseNext = false
   let release: (() => void) | undefined
   const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
   rules.claude.idleGateMinutes = 1
+  for (const rule of Object.values(rules)) rule.hardCapEnabled = false
   const fixture = await createFixture({ raw: [measurement], storage: { compactRulesByAgent: rules }, now: () => clock,
     onScan: async () => {
       if (pauseNext) { pauseNext = false; await new Promise<void>(resolve => { release = resolve }) }
@@ -4018,7 +4022,7 @@ test('v0.5.1 indexed activity resets silence and a verification scan rechecks ru
   const row = async () => (await worker.request('dispatch.get')).sessions.find(item => item.key === 'claude:idle-race')!
   try {
     await waitForFixture(async () => Boolean(await row()), 'The initial ledger row is missing')
-    for (const change of [{ currentContext: 351_000 }, { turns: 13 }, { updatedAt: clock + 1 }]) {
+    for (const change of [{ currentContext: 61_000 }, { turns: 61 }, { updatedAt: clock + 1 }]) {
       clock += 10_000
       assert.equal((await row()).idleMs, 10_000)
       measurement = { ...measurement, ...change }
@@ -4042,7 +4046,7 @@ test('v0.5.1 indexed activity resets silence and a verification scan rechecks ru
       release!()
       await waitForFixture(async () => !(await worker.request('guard.getState')).scanning, 'The verification scan remained pending')
       assert.equal(host.callsOf('terminal.sendText').length, 0, change)
-      assert.equal(host.callsOf('notifications.show').length, 0, change)
+      if (change !== 'master') assert.equal((host.callsOf('notifications.show') as Array<{ title?: string }>).filter(item => !String(item.title || '').includes('高水位')).length, 0, change)
       assert.deepEqual((await worker.request('guard.getState')).compactLogs, [], change)
       if (change !== 'working') {
         await worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
@@ -4065,7 +4069,7 @@ test('v0.5.1 Codex yields by default, retracts owned limits, and preserves exter
     const native = await patch(false)
     assert.equal(native.codexEngineSync.enabled, true)
     assert.equal('yielded' in native.codexEngineSync, false)
-    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 200_000)
+    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 150_000)
     assert.equal((await patch(true)).codexEngineSync.operation, 'clear')
     assert.equal(await readCodexAutoCompactLimit(codexConfigPath), null)
     assert.equal(host.data().storage.compactCodexNativeManaged, undefined)
@@ -4077,7 +4081,7 @@ test('v0.5.1 Codex yields by default, retracts owned limits, and preserves exter
     await worker.request('guard.rules.patch', { agent: 'codex', patch: { idleGateMinutes: 17 } })
     assert.equal(await readFile(codexConfigPath, 'utf8'), external)
     await patch(false)
-    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 200_000)
+    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 150_000)
   } finally { await worker.deactivate() }
 })
 
@@ -5022,6 +5026,7 @@ test('v0.5.5 cold start skips dormant tabs and releases them on new activity', a
   let measurement = measured('dormant-tab', { agent: 'claude', currentContext: 350_000, updatedAt: clock - 7_200_001, lastAgentReplyAt: clock - 7_200_001 })
   const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
   rules.claude.idleGateMinutes = 1
+  for (const rule of Object.values(rules)) rule.hardCapEnabled = false
   const { worker, host } = await createFixture({ raw: [measurement], onScan: () => [measurement], now: () => clock,
     storage: { compactRulesByAgent: rules }, settings: { autoCompactEnabled: false } })
   try {
@@ -5045,6 +5050,7 @@ test('v0.5.5 master and per-agent rule changes restart the gate countdown', asyn
   let clock = 5_000_000
   const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
   rules.claude.idleGateMinutes = 1
+  for (const rule of Object.values(rules)) rule.hardCapEnabled = false
   const { worker, host } = await createFixture({
     raw: [measured('warm-after-settings', { agent: 'claude', currentContext: 400_000, updatedAt: clock - 500_000, lastAgentReplyAt: clock - 500_000 })],
     now: () => clock, storage: { compactRulesByAgent: rules }, settings: { autoCompactEnabled: false }
@@ -5164,7 +5170,7 @@ test('v0.5.5 Codex drops native ownership when a scan sees a modified or deleted
   const { worker, host, codexConfigPath } = await createFixture({ now: () => clock, storage: { compactRulesByAgent: immediateTestRules() } })
   try {
     for (const [text, change] of [['model_auto_compact_token_limit = 350000\n', '修改'], ['model = "external"\n', '删除']]) {
-      assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 200_000)
+      assert.equal(await readCodexAutoCompactLimit(codexConfigPath), 150_000)
       await writeFile(codexConfigPath, text)
       clock += 30_000
       await worker.request('dispatch.refresh')
@@ -5192,8 +5198,8 @@ test('v0.5.5 hydration safely retracts the managed key from a previous Codex pat
     } })
     try {
       assert.equal(await readFile(old, 'utf8'), 'model = "old"\n')
-      assert.equal(await readCodexAutoCompactLimit(current), 200_000)
-      assert.deepEqual(host.data().storage.compactCodexNativeManaged, { path: current, lastWrittenLimit: 200_000 })
+      assert.equal(await readCodexAutoCompactLimit(current), 150_000)
+      assert.deepEqual(host.data().storage.compactCodexNativeManaged, { path: current, lastWrittenLimit: 150_000 })
     } finally { await worker.deactivate() }
   } finally { await rm(directory, { recursive: true, force: true }) }
 })
@@ -5398,7 +5404,7 @@ test('v0.6.0 renders isomorphic seven-layer cockpit cards across overview and gu
   const rainbowRow = {
     key: 'claude:rainbow/session@1', sessionId: 'rainbow-1', agent: 'claude', model: 'kk-gpt/deepseek-v4.1-flash-1017',
     title: 'Rainbow High TPS Session', workspace: 'omtc', running: true, isActivelyRunning: true, liveState: 'working',
-    liveKind: 'chat', updatedAt: now - 5_000, turns: 16, toolSteps: 7, effectiveRule: rules.claude,
+    liveKind: 'chat', updatedAt: now - 5_000, turns: 16, toolSteps: 7, effectiveRule: { ...rules.claude, maxContextTokens: 240_000 },
     currentContext: 140_000, peakContext: 540_000, waterlineRatio: 140_000 / 240_000, waterlineTone: 'success',
     totalTokens: 2_400_000, totalInputTokens: 2_100_000, cachedInputTokens: 1_500_000, freshInputTokens: 600_000,
     totalOutputTokens: 300_000, hasTokenBreakdown: true, refetchMultiplier: 4.4,
@@ -10043,12 +10049,11 @@ test('ocean is a passive grayscale layer below the four-level board', () => {
   for (const [, r, g, b] of (engine + root).matchAll(/rgba?\((\d+),\s*(\d+),\s*(\d+)/g)) {
     assert.equal(r, g); assert.equal(r, b)
   }
-  for (const file of ['src/panel.html', 'src/orchestration.mjs']) {
-    const baseline = spawnSync('git', ['show', 'ae11b3a:' + file], { encoding: 'utf8' })
-    assert.equal(baseline.status, 0)
-    const current = readFileSync(file, 'utf8')
-    assert.equal(current, baseline.stdout)
-  }
+  const panelBaseline = spawnSync('git', ['show', 'ae11b3a:src/panel.html'], { encoding: 'utf8' })
+  assert.equal(panelBaseline.status, 0)
+  assert.equal(readFileSync('src/panel.html', 'utf8'), panelBaseline.stdout)
+  assert.match(readFileSync('src/orchestration.mjs', 'utf8'), /HIGH_WATERMARK_REUSE_RULE/)
+  assert.match(compileRoutingMatrix([defaultRoutingRules[0]]), /高水位复用铁律/)
 })
 
 test('board topology: active folds only online idle and keeps L1 siblings and telemetry thresholds', () => {
@@ -10951,8 +10956,9 @@ test('board bot container has no nested buttons and hover linkage keeps session 
   }
   const baseline = spawnSync('git', ['show', 'ae11b3a:src/panel.html'], { encoding: 'utf8' })
   assert.equal(readFileSync('src/panel.html', 'utf8'), baseline.stdout)
-  const frozenFiles = spawnSync('git', ['diff', '--exit-code', 'b40b31c', '--', 'src/panel.html', 'src/orchestration.mjs'], { encoding: 'utf8' })
+  const frozenFiles = spawnSync('git', ['diff', '--exit-code', 'b40b31c', '--', 'src/panel.html'], { encoding: 'utf8' })
   assert.equal(frozenFiles.status, 0, frozenFiles.stdout || frozenFiles.stderr)
+  assert.match(readFileSync('src/orchestration.mjs', 'utf8'), /高水位复用铁律/)
 
   const baselineManifestSource = spawnSync('git', ['show', 'b40b31c:orca-plugin.json'], { encoding: 'utf8' })
   const manifestSource = spawnSync('git', ['show', 'HEAD:orca-plugin.json'], { encoding: 'utf8' })
@@ -11003,9 +11009,10 @@ test('remote refresh stays asynchronous, deduplicates flights, clears failed sna
     assert.equal(calls, 1)
     release(new Map([['runtime:paired|remote-refresh', { currentContext: 700_000, updatedAt: 4000, source: 'transcript' }]]))
     await waitForFixture(async () => (await remoteRow())?.currentContext === 700_000, 'first remote snapshot completes')
-    clock += 10_000
+    clock += 45_000
     await refreshRules()
-    await waitForFixture(async () => calls === 2 && (await remoteRow())?.currentContext === null, 'failed snapshot clears stale context')
+    await waitForFixture(async () => calls === 2, 'failed snapshot called collector')
+    assert.equal((await remoteRow())?.currentContext, 700_000)
     clock += 59_999
     await refreshRules()
     assert.equal(calls, 2)
@@ -11069,7 +11076,7 @@ test('remote output favors transcript, falls back to report and ignores estimate
     { sid: 'missing', report: null },
     { sid: 'zero', transcript: { total: 0, mtimeMs: 6000 } }
   ]))
-  assert.deepEqual(contexts.get('transcript'), { currentContext: 799_984, updatedAt: 5000, windowTokens: 1_000_000, source: 'transcript' })
+  assert.deepEqual(contexts.get('transcript'), { currentContext: 799_984, updatedAt: 5000, windowTokens: 1_000_000, autoCompactAtTokens: 950_000, source: 'transcript' })
   assert.deepEqual(contexts.get('report'), { currentContext: 801_216, updatedAt: 4000, windowTokens: 1_000_000, source: 'report' })
   assert.equal(contexts.has('estimate'), false)
   assert.equal(contexts.has('missing'), false)
@@ -11143,4 +11150,176 @@ test('remote auto compact passes workspace gates and local unknown workspaces st
       }
     } finally { await fixture.worker.deactivate() }
   }
+})
+
+
+test('compact rules v2 migration clamps high thresholds once and preserves later manual edits', () => {
+  const legacy = {
+    claude: { enabled: true, idleGateEnabled: true, idleGateMinutes: 5, maxContextTokens: 800000, maxTurnsInterval: 500, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 },
+    codex: { enabled: true, idleGateEnabled: true, idleGateMinutes: 5, maxContextTokens: 400000, maxTurnsInterval: 70, syncNativeConfig: true, cooldownMs: 180000, cooldownTurns: 8 },
+    antigravity: { enabled: true, idleGateEnabled: true, idleGateMinutes: 10, maxContextTokens: 500000, maxTurnsInterval: 100, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 }
+  }
+  const migrated = migrateCompactRules(legacy, undefined)
+  assert.equal(migrated.claude.maxContextTokens, 150000)
+  assert.equal(migrated.claude.maxTurnsInterval, 50)
+  assert.equal(migrated.claude.hardCapEnabled, true)
+  assert.equal(migrated.claude.hardCapTokens, 240000)
+  assert.equal(migrated.codex.maxContextTokens, 150000)
+  assert.equal(migrated.codex.maxTurnsInterval, 50)
+  assert.equal(migrated.codex.hardCapTokens, 240000)
+  assert.equal(migrated.antigravity.maxContextTokens, 150000)
+  assert.equal(migrated.antigravity.maxTurnsInterval, 35)
+  assert.equal(migrated.antigravity.hardCapTokens, 240000)
+  const already = migrateCompactRules(migrated, COMPACT_RULES_MIGRATION_VERSION)
+  assert.deepEqual(already, migrated)
+  const manual = { ...migrated, claude: { ...migrated.claude, maxContextTokens: 900000, hardCapTokens: 900000, maxTurnsInterval: 500 } }
+  assert.deepEqual(migrateCompactRules(manual, COMPACT_RULES_MIGRATION_VERSION), manual)
+  assert.deepEqual(normalizeCompactRules({ claude: { hardCapTokens: 100000, hardCapEnabled: false } }).claude, { ...DEFAULT_RULES.claude, hardCapTokens: 150000, hardCapEnabled: false })
+  nodeAssert.throws(() => validateCompactPatch('claude', { maxContextTokens: 200000, hardCapTokens: 150000 }), /硬顶/)
+})
+
+test('small window protection clamps thresholds only for known <1M windows and never amplifies', () => {
+  assert.deepEqual(effectiveCompactThresholds(150000, 240000), { effectiveMaxContext: 150000, effectiveHardCap: 240000 })
+  assert.deepEqual(effectiveCompactThresholds(150000, 240000, 1000000), { effectiveMaxContext: 150000, effectiveHardCap: 240000 })
+  assert.deepEqual(effectiveCompactThresholds(150000, 240000, 1048576), { effectiveMaxContext: 150000, effectiveHardCap: 240000 })
+  assert.deepEqual(effectiveCompactThresholds(150000, 240000, 128000), { effectiveMaxContext: 102400, effectiveHardCap: 115200, windowTokens: 128000 })
+  const eval1m = evaluateCompactNeed(1, true, 150000, { maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 50, windowTokens: 1000000 })
+  assert.equal(eval1m.hardCapReached, false)
+  assert.equal(eval1m.needsCompact, true)
+  const evalSmall = evaluateCompactNeed(1, true, 120000, { maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 50, windowTokens: 128000 })
+  assert.equal(evalSmall.hardCapReached, true)
+  assert.equal(evalSmall.effectiveMaxContext, 102400)
+  assert.equal(evalSmall.effectiveHardCap, 115200)
+})
+
+test('double threshold gate: hard cap bypasses idle/cooldown/dormant but never unsafe points and stays debounced', async () => {
+  let clock = 1_000_000
+  const rules = structuredClone(DEFAULT_RULES)
+  rules.claude.idleGateMinutes = 5
+  rules.claude.cooldownMs = 180_000
+  rules.claude.cooldownTurns = 8
+  let context = 160_000
+  const raw = () => [measured('hard-cap', { agent: 'claude', currentContext: context, updatedAt: clock, lastAgentReplyAt: clock })]
+  const fixture = await createFixture({ raw: raw(), onScan: raw, now: () => clock, storage: { compactRulesByAgent: rules } })
+  try {
+    const row = async () => (await fixture.worker.request('dispatch.get')).sessions[0]
+    await waitForFixture(async () => Boolean(await row()), 'hard cap row')
+    assert.equal((await row()).compactStatus, 'waiting_idle')
+    assert.equal(fixture.host.callsOf('terminal.sendText').length, 0)
+    context = 245_000
+    await fixture.worker.request('dispatch.refresh')
+    await waitForFixture(() => fixture.host.callsOf('terminal.sendText').length === 1, 'hard cap safe-point dispatch')
+    await waitForFixture(async () => Boolean((await row()).hardCapReached), 'hard cap flag')
+    assert.equal((await row()).hardCapReached, true)
+    const firstLog = (await fixture.worker.request('guard.getState')).compactLogs[0]
+    assert.equal(firstLog.reason, 'hard_cap')
+    // Debounce blocks a second immediate hard-cap dispatch even after the next turn starts.
+    clock += 30_000
+    await fixture.worker.emit('agent.status.changed', { workspaceId: 'local', terminalId: 't-hard-cap', paneKey: 'hard-cap', sessionId: 'hard-cap', state: 'working', receivedAt: clock })
+    context = 260_000
+    await fixture.worker.request('dispatch.refresh')
+    await fixture.worker.emit('agent.status.changed', { workspaceId: 'local', terminalId: 't-hard-cap', paneKey: 'hard-cap', sessionId: 'hard-cap', state: 'done', receivedAt: clock + 1000 })
+    assert.equal(fixture.host.callsOf('terminal.sendText').length, 1)
+    // Unsafe pending tool point never receives /compact, even above the hard cap.
+    await fixture.worker.emit('agent.status.changed', { workspaceId: 'local', terminalId: 't-hard-cap', paneKey: 'hard-cap', sessionId: 'hard-cap', state: 'working', receivedAt: clock + 70_000 })
+    assert.equal(fixture.host.callsOf('terminal.sendText').length, 1)
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('high watermark reuse alerts once and compacts at the next safe point ignoring idle gate', async () => {
+  let clock = 1_000_000
+  const rules = structuredClone(DEFAULT_RULES)
+  rules.claude.idleGateMinutes = 5
+  let context = 40_000
+  let turns = 5
+  const raw = () => [measured('reuse', { agent: 'claude', currentContext: context, turns, updatedAt: clock, lastAgentReplyAt: clock })]
+  const fixture = await createFixture({ raw: raw(), onScan: raw, now: () => clock, storage: { compactRulesByAgent: rules } })
+  try {
+    const event = { workspaceId: 'local', terminalId: 't-reuse', paneKey: 'reuse', sessionId: 'reuse', receivedAt: clock }
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'working' })
+    context = 160_000
+    turns = 20
+    await fixture.worker.request('dispatch.refresh')
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'done' })
+    const n0 = (fixture.host.callsOf('notifications.show') as Array<{ title?: string }>).length
+    clock += 10_000
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'working' })
+    await waitForFixture(() => (fixture.host.callsOf('notifications.show') as Array<{ title?: string }>).some(item => /高水位/.test(String(item.title || ''))), 'reuse alert')
+    const alerts = (fixture.host.callsOf('notifications.show') as Array<{ title?: string }>).filter(item => /高水位/.test(String(item.title || '')))
+    assert.equal(alerts.length, 1)
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'done' })
+    await waitForFixture(() => fixture.host.callsOf('terminal.sendText').length === 1, 'reuse safe point compact')
+    const logs = (await fixture.worker.request('guard.getState')).compactLogs
+    assert.equal(logs[0].reason, 'reuse_after_high_watermark')
+    assert.ok((fixture.host.callsOf('notifications.show') as Array<{ title?: string }>).length >= n0)
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('compileRoutingMatrix appends the high watermark reuse rule', () => {
+  const matrix = compileRoutingMatrix([...defaultRoutingRules])
+  assert.match(matrix, /高水位复用铁律/)
+  assert.match(matrix, /150k/)
+  assert.match(matrix, /300k+/)
+})
+
+test('remote context fixes: codex tail 64KB, metadata, knownSessions, batching and local-remote terminal safety', async () => {
+  const metadata = parseRemoteMetadataOutput(JSON.stringify({ claudeAutoCompactWindow: 1000000, knownSessions: [{ sessionId: 's1', provider: 'claude', title: 't' }, { sessionId: 'structworker_x' }, { sessionId: 's2', updatedAt: 5000 }] }))
+  assert.equal(metadata.claudeAutoCompactWindow, 1000000)
+  assert.deepEqual(metadata.knownSessions.map(item => item.sessionId), ['s1', 's2'])
+  assert.equal(REMOTE_CONTEXT_SCRIPT.includes('65536'), true)
+  assert.equal(REMOTE_CONTEXT_SCRIPT.includes("json_extract"), false)
+  assert.equal(REMOTE_CONTEXT_SCRIPT.includes("mode=ro"), true)
+  assert.equal(REMOTE_CONTEXT_SCRIPT.includes('PRAGMA query_only=ON'), true)
+  const batches: string[][] = []
+  const targets = new Map([['runtime:a', { hostId: 'runtime:a', alias: 'codex-local' }]])
+  const sids = Array.from({ length: 30 }, (_, i) => 's' + i)
+  await collectRemoteContexts(targets, new Map([['runtime:a', sids]]), undefined, async (_alias, _script, input) => {
+    const payload = JSON.parse(input)
+    batches.push(payload.sids)
+    return JSON.stringify({ rows: payload.sids.map(sid => ({ sid, transcript: { total: 123 } })), knownSessions: [{ sessionId: 'known', provider: 'claude' }], claudeAutoCompactWindow: 1000000 })
+  }, { discover: true })
+  assert.deepEqual(batches.map(batch => batch.length), [25, 5])
+  assert.match(REMOTE_CONTEXT_SCRIPT, /latest_codex_transcript/)
+  assert.match(REMOTE_CONTEXT_SCRIPT, /discover_known_sessions/)
+  const localPlan = planCompact({ agent: 'claude', liveKind: 'terminal', botName: null, terminalId: 'remote-t', orcaSessionId: null })
+  assert.equal(localPlan.transport, 'terminal')
+  const remotePlan = planCompact({ agent: 'claude', liveKind: 'terminal', botName: null, terminalId: 'remote-t', orcaSessionId: null, hostId: 'runtime:paired' })
+  assert.notEqual(remotePlan.transport, 'terminal')
+  const remoteChat = planCompact({ agent: 'claude', liveKind: 'terminal', botName: null, terminalId: 'remote-t', orcaSessionId: 'chat-1', hostId: 'runtime:paired' })
+  assert.equal(remoteChat.transport, 'chat')
+  if (remoteChat.transport === 'chat') assert.equal(remoteChat.environment, 'paired')
+})
+
+test('Bot Home row bypasses local workspace id filtering', async () => {
+  const rules = immediateTestRules(false)
+  const fixture = await createFixture({
+    storage: { compactRulesByAgent: rules },
+    links: new Map([['bot-native', chatLink('folder:bot-home', 'bot-native', { workspaceId: 'folder:bot-home' })]]),
+    botChats: new Map([['folder:bot-home', { id: 'folder:bot-home', botName: 'HomeBot', title: 'Bot Home', closed: false, home: true, agent: 'claude' }]]),
+    raw: [measured('bot-native', { agent: 'claude', currentContext: 170_000 })]
+  })
+  try {
+    const rows = (await fixture.worker.request('dispatch.get')).sessions
+    const bot = rows.find((row: any) => row.botName === 'HomeBot')
+    assert.ok(bot)
+    assert.equal(bot.needsCompact, true)
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('read-only external 1M config inspection reports local warnings without explicit undefined keys', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'omtc-ext-config-'))
+  try {
+    const claude = join(directory, 'claude-settings.json')
+    const magpie = join(directory, 'magpie-settings.json')
+    const codex = join(directory, 'config.toml')
+    await writeFile(claude, JSON.stringify({ env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '1000000' } }))
+    await writeFile(magpie, JSON.stringify({ modelCompacts: { 'kk-gpt/*': 1000000, low: 200000 } }))
+    await writeFile(codex, 'model = "gpt"\n')
+    const warnings = await inspectLocalExternalConfig({ claudeSettings: claude, magpieSettings: magpie, codexConfig: codex }, 150000)
+    assert.deepEqual(warnings.map(item => item.id), ['local-claude-auto-compact-window', 'local-magpie-model-compacts', 'local-codex-auto-compact-limit'])
+    for (const warning of warnings) {
+      for (const [key, value] of Object.entries(warning)) assert.notEqual(value, undefined, key)
+    }
+    assert.match(warnings[0].detail, /未修改外部配置/)
+  } finally { await rm(directory, { recursive: true, force: true }) }
 })

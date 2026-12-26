@@ -485,17 +485,54 @@ export function buildOccupancyBreakdown(
   return { items, dominant }
 }
 
+export const SMALL_WINDOW_MAX_RATIO = 0.8
+export const SMALL_WINDOW_HARD_RATIO = 0.9
+export const LARGE_WINDOW_BYPASS_TOKENS = 1_000_000
+
+// Effective thresholds shrink only for known small windows; unknown or >=1M windows never amplify them.
+export function effectiveCompactThresholds(
+  maxContextTokens: number,
+  hardCapTokens: number,
+  windowTokens?: number | null
+): { effectiveMaxContext: number; effectiveHardCap: number; windowTokens?: number } {
+  const validWindow = typeof windowTokens === 'number' && Number.isFinite(windowTokens) && windowTokens > 0 &&
+    windowTokens < LARGE_WINDOW_BYPASS_TOKENS
+    ? Math.floor(windowTokens)
+    : undefined
+  if (validWindow === undefined) {
+    const effectiveMaxContext = maxContextTokens
+    const effectiveHardCap = Math.max(maxContextTokens, hardCapTokens)
+    return { effectiveMaxContext, effectiveHardCap }
+  }
+  const effectiveMaxContext = Math.min(maxContextTokens, Math.floor(validWindow * SMALL_WINDOW_MAX_RATIO))
+  const effectiveHardCap = Math.max(
+    effectiveMaxContext,
+    Math.min(hardCapTokens, Math.floor(validWindow * SMALL_WINDOW_HARD_RATIO))
+  )
+  return { effectiveMaxContext, effectiveHardCap, windowTokens: validWindow }
+}
+
 export function evaluateCompactNeed(
   turns: number,
   estimatedTurns: boolean,
   currentContext: number | null,
-  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'> & { minTurnsContextFloor?: number }
-): { needsCompact: boolean; reason: string | null; waterlineRatio: number } {
+  config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'> & {
+    minTurnsContextFloor?: number
+    hardCapEnabled?: boolean
+    hardCapTokens?: number
+    windowTokens?: number | null
+  }
+): { needsCompact: boolean; reason: string | null; waterlineRatio: number; hardCapReached: boolean; effectiveMaxContext: number; effectiveHardCap: number; windowTokens?: number } {
   const floor = typeof config.minTurnsContextFloor === 'number' && Number.isFinite(config.minTurnsContextFloor) && config.minTurnsContextFloor > 0
     ? config.minTurnsContextFloor
     : limits.minTurnsContextFloor
-  const ctxRatio = currentContext !== null && config.maxContextTokens > 0
-    ? currentContext / config.maxContextTokens
+  const hardCapRequested = config.hardCapEnabled !== false && typeof config.hardCapTokens === 'number' && Number.isFinite(config.hardCapTokens)
+    ? config.hardCapTokens
+    : config.maxContextTokens
+  const thresholds = effectiveCompactThresholds(config.maxContextTokens, hardCapRequested, config.windowTokens)
+  const { effectiveMaxContext, effectiveHardCap } = thresholds
+  const ctxRatio = currentContext !== null && effectiveMaxContext > 0
+    ? currentContext / effectiveMaxContext
     : 0
   const turnEligible = !estimatedTurns && (currentContext ?? 0) >= floor
   const turnRatio = turnEligible && config.maxTurnsInterval > 0
@@ -503,22 +540,50 @@ export function evaluateCompactNeed(
     : 0
   const displayTurnRatio = config.maxTurnsInterval > 0 ? (turns / config.maxTurnsInterval) * ((currentContext ?? 0) >= floor ? 1 : 0.65) : 0
   const waterlineRatio = Number(Math.max(ctxRatio, displayTurnRatio).toFixed(3))
+  const hardCapReached = config.hardCapEnabled !== false && currentContext !== null && currentContext >= effectiveHardCap && effectiveHardCap >= effectiveMaxContext
 
-  if (currentContext !== null && currentContext >= config.maxContextTokens) {
+  if (hardCapReached) {
     return {
       needsCompact: true,
-      reason: `单轮上下文 ${Math.round(currentContext / 1000)}k ≥ ${Math.round(config.maxContextTokens / 1000)}k`,
-      waterlineRatio: Math.max(1, waterlineRatio)
+      reason: `硬顶上下文 ${Math.round(currentContext! / 1000)}k ≥ ${Math.round(effectiveHardCap / 1000)}k（常规线 ${Math.round(effectiveMaxContext / 1000)}k）`,
+      waterlineRatio: Math.max(1, waterlineRatio),
+      hardCapReached: true,
+      effectiveMaxContext,
+      effectiveHardCap,
+      ...(thresholds.windowTokens !== undefined ? { windowTokens: thresholds.windowTokens } : {})
+    }
+  }
+  if (currentContext !== null && currentContext >= effectiveMaxContext) {
+    return {
+      needsCompact: true,
+      reason: `单轮上下文 ${Math.round(currentContext / 1000)}k ≥ ${Math.round(effectiveMaxContext / 1000)}k`,
+      waterlineRatio: Math.max(1, waterlineRatio),
+      hardCapReached: false,
+      effectiveMaxContext,
+      effectiveHardCap,
+      ...(thresholds.windowTokens !== undefined ? { windowTokens: thresholds.windowTokens } : {})
     }
   }
   if (turnEligible && turns >= config.maxTurnsInterval) {
     return {
       needsCompact: true,
       reason: `已连续 ${turns} 轮（且上下文 ${Math.round((currentContext ?? 0) / 1000)}k ≥ ${Math.round(floor / 1000)}k）`,
-      waterlineRatio: Math.max(1, waterlineRatio)
+      waterlineRatio: Math.max(1, waterlineRatio),
+      hardCapReached: false,
+      effectiveMaxContext,
+      effectiveHardCap,
+      ...(thresholds.windowTokens !== undefined ? { windowTokens: thresholds.windowTokens } : {})
     }
   }
-  return { needsCompact: false, reason: null, waterlineRatio }
+  return {
+    needsCompact: false,
+    reason: null,
+    waterlineRatio,
+    hardCapReached: false,
+    effectiveMaxContext,
+    effectiveHardCap,
+    ...(thresholds.windowTokens !== undefined ? { windowTokens: thresholds.windowTokens } : {})
+  }
 }
 
 export function classifyDepthTier(
@@ -1606,6 +1671,7 @@ export function assembleLedger(
     const isRemote = Boolean(remoteHost && remoteHost !== 'local')
     const remote = isRemote && remoteId ? remoteContexts?.get(hostSessionKey(remoteId, remoteHost)) : undefined
     const currentContext = isRemote ? remote?.currentContext ?? null : measurement?.currentContext ?? null
+    const windowTokens = isRemote ? remote?.windowTokens ?? null : null
     const peakContext = isRemote ? Math.max(remote?.currentContext ?? 0, measurement?.peakContext ?? 0) : measurement?.peakContext ?? currentContext
     const measuredUsage = measurement?.totalTokens !== undefined && measurement.hasRecordedTokenUsage !== false
     const usage = measuredUsage ? measurement : aggregate?.totalTokens !== undefined ? aggregate : undefined
@@ -1648,7 +1714,8 @@ export function assembleLedger(
     const effectiveRule = config.compactRulesByAgent ? getRuleForAgent(config.compactRulesByAgent, agent) : null
     const compactEval = evaluateCompactNeed(turns, estimatedTurns, currentContext, {
       ...(effectiveRule ?? config),
-      minTurnsContextFloor: config.minTurnsContextFloor
+      minTurnsContextFloor: config.minTurnsContextFloor,
+      ...(windowTokens !== null ? { windowTokens } : {})
     })
     const depthTier = classifyDepthTier(turns, currentContext, peakContext, compactEval.needsCompact)
 
@@ -1743,6 +1810,10 @@ export function assembleLedger(
       topConsumers,
       needsCompact: compactEval.needsCompact,
       compactReason: compactEval.reason,
+      hardCapReached: compactEval.hardCapReached,
+      effectiveMaxContext: compactEval.effectiveMaxContext,
+      effectiveHardCap: compactEval.effectiveHardCap,
+      ...(compactEval.windowTokens !== undefined ? { windowTokens: compactEval.windowTokens } : {}),
       waterlineRatio: compactEval.waterlineRatio,
       updatedAt: Math.max(hist?.updatedAt ?? 0, measurement?.updatedAt ?? 0, aggregate?.updatedAt ?? 0, live?.updatedAt ?? 0)
     })

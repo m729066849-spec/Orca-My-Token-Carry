@@ -883,6 +883,11 @@ export type SessionRow = {
   topConsumers: TopConsumer[]
   needsCompact: boolean
   compactReason: string | null
+  hardCapReached?: boolean
+  effectiveMaxContext?: number
+  effectiveHardCap?: number
+  windowTokens?: number
+  highWatermarkReusePending?: boolean
   compactCapability: 'auto_supported' | 'engine_native_auto' | 'manual_slash_only'
   compactStatus: 'waterline_ok' | 'pending_turn_end' | 'dispatched' | 'manual_required' | 'waiting_idle'
   compactStatusDetail?: string
@@ -950,6 +955,7 @@ export type CompactLogEntry = CompactAssist & {
   agent: string
   trigger: 'auto' | 'manual'
   channel: 'terminal' | 'chat'
+  reason?: 'normal' | 'hard_cap' | 'reuse_after_high_watermark'
   command: string
   turns: number
   contextTokens: number | null
@@ -978,9 +984,26 @@ export type GuardState = {
   waitingCount: number
   compactDailyStat: CompactDailyStat
   compactLogs: CompactLogEntry[]
+  externalConfigWarnings?: ExternalConfigWarning[]
   scanning: boolean
   globalSettings: GlobalSettings
   globalSettingsRevision: number
+}
+
+export type ExternalConfigWarning = {
+  id: string
+  scope: 'local' | 'remote'
+  source: string
+  value: string
+  detail: string
+}
+export type RemoteKnownSession = {
+  sessionId: string
+  provider?: string
+  title?: string
+  workspaceId?: string
+  updatedAt?: number
+  status?: string
 }
 
 export type GuardRulesResult = {

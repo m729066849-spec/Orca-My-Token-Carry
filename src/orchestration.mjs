@@ -1,4 +1,5 @@
 export const RULE_MARKER = '【Orca 编排模型路由矩阵】'
+export const HIGH_WATERMARK_REUSE_RULE = '高水位复用铁律：向已有 Worker 续发返工任务或向上下文 ≥150k 的会话派新任务前，先确认水位；高水位优先 /compact 或改派干净新会话，禁止在 300k+ 上下文上叠加无关新任务。'
 export const INJECTION_SCOPES = ['bot_only', 'all']
 export const DEFAULT_INJECTION_SCOPE = 'bot_only'
 
@@ -69,6 +70,7 @@ export function compileRoutingMatrix(rules, options) {
         lines.push('  次级路由（备选' + (index + 1) + '）: ' + args(target))
       })
     }
+    lines.push(HIGH_WATERMARK_REUSE_RULE)
     return lines.join('\n')
   }
   const valid = target => target.agent.trim() && target.model.trim()
@@ -86,6 +88,7 @@ export function compileRoutingMatrix(rules, options) {
       lines.push('  次级路由（备选' + (index + 1) + '）: ' + args(target))
     })
   }
+  lines.push(HIGH_WATERMARK_REUSE_RULE)
   return lines.join('\n')
 }
 

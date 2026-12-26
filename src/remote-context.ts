@@ -9,10 +9,26 @@ export type RemoteContext = {
   currentContext: number | null
   updatedAt?: number
   windowTokens?: number
+  autoCompactAtTokens?: number
   source: 'transcript' | 'report'
 }
+export type RemoteKnownSession = {
+  sessionId: string
+  provider?: string
+  title?: string
+  workspaceId?: string
+  updatedAt?: number
+  status?: string
+}
+export type RemoteHostMetadata = {
+  claudeAutoCompactWindow?: number
+  knownSessions: RemoteKnownSession[]
+}
 export type RemoteHostTarget = { hostId: string; alias: string }
-export type RemoteContexts = Map<string, RemoteContext> & { failedHosts?: Set<string> }
+export type RemoteContexts = Map<string, RemoteContext> & {
+  failedHosts?: Set<string>
+  metadata?: Map<string, RemoteHostMetadata>
+}
 export type RemoteTargetOptions = {
   homeDir?: string
   environmentsPath?: string
@@ -20,6 +36,7 @@ export type RemoteTargetOptions = {
   aliases?: Map<string, string>
   onFailure?: (hostId: string, reason: string) => void
 }
+export type RemoteCollectOptions = { discover?: boolean }
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -37,6 +54,7 @@ export function parseRemoteContextOutput(stdout: string): Map<string, RemoteCont
   const contexts = new Map<string, RemoteContext>()
   let rows: unknown
   try { rows = JSON.parse(stdout) } catch { return contexts }
+  if (rows && typeof rows === 'object' && !Array.isArray(rows)) rows = record(rows).rows
   if (!Array.isArray(rows)) return contexts
   for (const entry of rows) {
     const row = record(entry)
@@ -49,15 +67,48 @@ export function parseRemoteContextOutput(stdout: string): Map<string, RemoteCont
     if (currentContext === undefined) continue
     const fromTranscript = transcriptTotal !== undefined
     const updatedAt = fromTranscript ? timestamp(transcript.mtimeMs) ?? timestamp(transcript.ts) : timestamp(report.capturedAt)
-    const windowTokens = nonnegative(report.windowTokens)
+    const windowTokens = nonnegative(transcript.windowTokens) ?? nonnegative(report.windowTokens)
+    const autoCompactAtTokens = nonnegative(report.autoCompactAtTokens)
     contexts.set(row.sid.toLowerCase(), {
       currentContext,
       ...(updatedAt !== undefined ? { updatedAt } : {}),
       ...(windowTokens !== undefined ? { windowTokens } : {}),
+      ...(autoCompactAtTokens !== undefined ? { autoCompactAtTokens } : {}),
       source: fromTranscript ? 'transcript' : 'report'
     })
   }
   return contexts
+}
+
+export function parseRemoteMetadataOutput(stdout: string): { claudeAutoCompactWindow?: number; knownSessions: RemoteKnownSession[] } {
+  let parsed: unknown
+  try { parsed = JSON.parse(stdout) } catch { return { knownSessions: [] } }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { knownSessions: [] }
+  const metadata = record(parsed)
+  const window = nonnegative(metadata.claudeAutoCompactWindow)
+  const knownSessions: RemoteKnownSession[] = []
+  const seen = new Set<string>()
+  for (const entry of Array.isArray(metadata.knownSessions) ? metadata.knownSessions : []) {
+    const row = record(entry)
+    if (typeof row.sessionId !== 'string' || !row.sessionId.trim()) continue
+    if (/^structworker_/i.test(row.sessionId)) continue
+    const key = row.sessionId.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const updatedAt = timestamp(row.updatedAt)
+    knownSessions.push({
+      sessionId: row.sessionId.trim(),
+      ...(typeof row.provider === 'string' && row.provider ? { provider: row.provider } : {}),
+      ...(typeof row.title === 'string' && row.title ? { title: row.title } : {}),
+      ...(typeof row.workspaceId === 'string' && row.workspaceId ? { workspaceId: row.workspaceId } : {}),
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
+      ...(typeof row.status === 'string' && row.status ? { status: row.status } : {})
+    })
+  }
+  return {
+    ...(window !== undefined ? { claudeAutoCompactWindow: window } : {}),
+    knownSessions
+  }
 }
 
 // Resolve explicit Host blocks only. Includes, Match and wildcard-dependent aliases remain unresolved.
@@ -114,6 +165,9 @@ export async function resolveRemoteHostTargets(hostIds: string[], options: Remot
   return output
 }
 
+export const REMOTE_CONTEXT_BATCH_SIZE = 25
+export const REMOTE_CONTEXT_SOURCE_TAIL_BYTES = 65536
+
 export const REMOTE_CONTEXT_SCRIPT = String.raw`import base64
 import glob
 import json
@@ -130,8 +184,24 @@ def number(value):
     return value if math.isfinite(value) and value >= 0 else None
 
 
-def latest_transcript(provider, native):
-    if provider != 'claude' or not isinstance(native, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', native):
+def open_ro(path):
+    database = sqlite3.connect('file:' + os.path.expanduser(path) + '?mode=ro', uri=True, timeout=3)
+    database.execute('PRAGMA query_only=ON')
+    return database
+
+
+def read_claude_window():
+    try:
+        with open(os.path.expanduser('~/.claude/settings.json'), 'rb') as handle:
+            data = json.loads(handle.read().decode('utf-8', 'replace'))
+        raw = (data.get('env') or {}).get('CLAUDE_CODE_AUTO_COMPACT_WINDOW')
+        return number(float(raw)) if isinstance(raw, (str, int, float)) and str(raw).strip() else None
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def latest_claude_transcript(native):
+    if not isinstance(native, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', native):
         return None
     paths = glob.glob(os.path.expanduser('~/.claude/projects/*/' + native + '.jsonl'))
     if not paths:
@@ -170,37 +240,171 @@ def latest_transcript(provider, native):
     return None
 
 
-def collect(database, sid):
-    row = database.execute('select record_json from agent_session_records where session_id=?', (sid,)).fetchone()
-    provider = native = None
-    if row:
-        record = json.loads(row[0])
-        provider = record.get('provider')
-        for item in reversed(record.get('providerHandleChain', [])):
-            handle = item.get('handle', {})
-            provider = handle.get('provider') or handle.get('agent') or provider
-            field = 'sessionId' if provider == 'claude' else 'threadId' if provider == 'codex' else 'nativeId'
-            native = handle.get(field)
-            if native:
-                break
-    transcript = latest_transcript(provider, native)
-    report = None
-    row = database.execute("""
-        select json_extract(payload_json, '$.body.contextUsage.used'),
-               json_extract(payload_json, '$.body.state')
-          from journal_items
-         where session_id=? and kind='turn'
-           and json_extract(payload_json, '$.body.contextUsage.used.kind')='report'
-         order by sequence desc, ordinal desc limit 1
-    """, (sid,)).fetchone()
-    if row:
-        used = json.loads(row[0])
+def latest_codex_transcript(thread):
+    if not isinstance(thread, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', thread):
+        return None
+    paths = glob.glob(os.path.expanduser('~/.codex/sessions/**/*' + thread + '*.jsonl'), recursive=True)
+    if not paths:
+        return None
+    try:
+        path = max(paths, key=os.path.getmtime)
+        mtime_ms = os.path.getmtime(path) * 1000
+        with open(path, 'rb') as rollout:
+            rollout.seek(0, 2)
+            end = rollout.tell()
+            rollout.seek(max(0, end - 65536))
+            lines = rollout.read().splitlines()
+        for line in reversed(lines):
+            try:
+                entry = json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(entry, dict) or entry.get('type') != 'event_msg':
+                continue
+            payload = entry.get('payload') or {}
+            if payload.get('type') != 'token_count':
+                continue
+            info = payload.get('info') or {}
+            last = info.get('last_token_usage') or {}
+            total = number(last.get('total_tokens'))
+            if total is not None:
+                return {
+                    'total': total,
+                    'windowTokens': number(info.get('model_context_window')),
+                    'mtimeMs': mtime_ms,
+                }
+    except OSError:
+        pass
+    return None
+
+
+def latest_transcript(provider, native):
+    if provider == 'claude':
+        return latest_claude_transcript(native)
+    if provider == 'codex':
+        return latest_codex_transcript(native)
+    return None
+
+
+def latest_report(database, sid):
+    try:
+        rows = database.execute("""
+            select payload_json
+              from journal_items
+             where session_id=? and kind='turn'
+             order by sequence desc, ordinal desc limit 20
+        """, (sid,)).fetchall()
+    except sqlite3.Error:
+        return None
+    for (payload_json,) in rows:
+        try:
+            payload = json.loads(payload_json)
+        except (ValueError, TypeError):
+            continue
+        body = (payload or {}).get('body') or {}
+        used = ((body.get('contextUsage') or {}).get('used')) or {}
+        if used.get('kind') != 'report':
+            continue
         report = {key: number(used.get(key)) for key in ('usedTokens', 'windowTokens', 'autoCompactAtTokens', 'capturedAt')}
-        report['turnState'] = row[1] if row[1] in ('running', 'completed', 'failed', 'cancelled', 'done') else None
+        state = body.get('state')
+        report['turnState'] = state if state in ('running', 'completed', 'failed', 'cancelled', 'done') else None
+        return report
+    return None
+
+
+def load_records(database):
+    records = {}
+    try:
+        for sid, record_json in database.execute('select session_id, record_json from agent_session_records'):
+            try:
+                record = json.loads(record_json)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            provider = record.get('provider')
+            native = None
+            for item in reversed(record.get('providerHandleChain') or []):
+                handle = (item or {}).get('handle') or {}
+                provider = handle.get('provider') or handle.get('agent') or provider
+                field = 'sessionId' if provider == 'claude' else 'threadId' if provider == 'codex' else 'nativeId'
+                native = handle.get(field)
+                if native:
+                    break
+            location = record.get('location') or {}
+            records[str(sid)] = {
+                'provider': provider if provider in ('claude', 'codex', 'antigravity', 'dsh') else None,
+                'native': native if isinstance(native, str) and re.fullmatch(r'[A-Za-z0-9_-]+', native) else None,
+                'title': record.get('conversationName') or record.get('title') or None,
+                'workspaceId': location.get('workspaceId') or record.get('workspaceId') or None,
+                'updatedAt': number(record.get('updatedAt')),
+            }
+    except sqlite3.Error:
+        pass
+    return records
+
+
+def discover_known_sessions(records):
+    merged = {}
+    try:
+        orchestration = open_ro('~/.orca/orchestration.db')
+        try:
+            rows = orchestration.execute("""
+                select assignee_orca_session_id, task_id, status, coalesce(last_heartbeat_at, completed_at, created_at)
+                  from dispatch_contexts
+                 where coalesce(assignee_orca_session_id, '') <> ''
+                   and (status in ('pending', 'dispatched') or capability_revoked_at is null)
+                 order by coalesce(last_heartbeat_at, completed_at, created_at) desc limit 40
+            """).fetchall()
+        finally:
+            orchestration.close()
+        for sid, task_id, status, ts in rows:
+            if not isinstance(sid, str) or not sid.strip() or sid.startswith('structworker_'):
+                continue
+            entry = merged.setdefault(sid, {'sessionId': sid})
+            if isinstance(task_id, str) and task_id and not entry.get('title'):
+                entry['title'] = task_id
+            if isinstance(status, str) and status:
+                entry['status'] = status
+            spec = records.get(sid) or {}
+            if spec.get('provider') and not entry.get('provider'):
+                entry['provider'] = spec['provider']
+            if spec.get('workspaceId') and not entry.get('workspaceId'):
+                entry['workspaceId'] = spec['workspaceId']
+            if spec.get('title') and not entry.get('title'):
+                entry['title'] = spec['title']
+            updated = number(ts)
+            if updated is not None and updated > 0 and updated < 100000000000:
+                updated = updated * 1000
+            if updated is not None:
+                entry['updatedAt'] = max(entry.get('updatedAt') or 0, updated)
+    except (sqlite3.Error, OSError):
+        pass
+    recent = sorted(records.items(), key=lambda item: item[1].get('updatedAt') or 0, reverse=True)[:40]
+    for sid, spec in recent:
+        entry = merged.setdefault(sid, {'sessionId': sid})
+        if spec.get('provider') and not entry.get('provider'):
+            entry['provider'] = spec['provider']
+        if spec.get('workspaceId') and not entry.get('workspaceId'):
+            entry['workspaceId'] = spec['workspaceId']
+        if spec.get('title') and not entry.get('title'):
+            entry['title'] = spec['title']
+        if spec.get('updatedAt') is not None:
+            entry['updatedAt'] = max(entry.get('updatedAt') or 0, spec['updatedAt'])
+    ordered = sorted(merged.values(), key=lambda item: item.get('updatedAt') or 0, reverse=True)[:40]
+    return [item for item in ordered if isinstance(item.get('sessionId'), str) and not item['sessionId'].startswith('structworker_')]
+
+
+def collect(database, records, sid):
+    spec = records.get(sid) or {}
+    provider = spec.get('provider')
+    native = spec.get('native')
+    transcript = latest_transcript(provider, native)
+    report = latest_report(database, sid)
     return {
         'sid': sid,
-        'provider': provider if provider in ('claude', 'codex', 'antigravity', 'dsh') else None,
-        'native': native if isinstance(native, str) and re.fullmatch(r'[A-Za-z0-9_-]+', native) else None,
+        'provider': provider,
+        'native': native,
         'transcript': transcript,
         'report': report,
     }
@@ -208,24 +412,40 @@ def collect(database, sid):
 
 payload = json.loads(base64.b64decode(sys.argv[1]))
 output = []
-database_uri = 'file:' + os.path.expanduser('~/.orca/agent-session-domain.db') + '?mode=ro'
-with sqlite3.connect(database_uri, uri=True, timeout=1) as database:
+known_sessions = []
+window = None
+try:
+    database = open_ro('~/.orca/agent-session-domain.db')
+    try:
+        records = load_records(database)
+        if payload.get('discover'):
+            known_sessions = discover_known_sessions(records)
+            window = read_claude_window()
+        for sid in payload.get('sids', []):
+            try:
+                output.append(collect(database, records, sid))
+            except (ValueError, TypeError, AttributeError, sqlite3.Error):
+                output.append({'sid': sid, 'transcript': None, 'report': None})
+    finally:
+        database.close()
+except sqlite3.Error:
     for sid in payload.get('sids', []):
-        try:
-            output.append(collect(database, sid))
-        except (ValueError, TypeError, AttributeError, sqlite3.Error):
-            output.append({'sid': sid, 'transcript': None, 'report': None})
-print(json.dumps(output, separators=(',', ':')))
+        output.append({'sid': sid, 'transcript': None, 'report': None})
+if payload.get('discover'):
+    print(json.dumps({'rows': output, 'knownSessions': known_sessions, 'claudeAutoCompactWindow': window}, separators=(',', ':')))
+else:
+    print(json.dumps(output, separators=(',', ':')))
 `
 
 export type RemoteSshExecutor = (alias: string, script: string, input: string, signal?: AbortSignal) => Promise<string>
 
 export async function collectRemoteContexts(
   targets: Map<string, RemoteHostTarget | null>, sidsByHost: Map<string, string[]>, signal?: AbortSignal,
-  execute: RemoteSshExecutor = runRemoteSsh
+  execute: RemoteSshExecutor = runRemoteSsh, options: RemoteCollectOptions = {}
 ): Promise<RemoteContexts> {
   const contexts: RemoteContexts = new Map()
   contexts.failedHosts = new Set()
+  contexts.metadata = new Map()
   const groups = new Map<string, { hosts: string[]; sids: Set<string> }>()
   for (const [hostId, sids] of sidsByHost) {
     const target = targets.get(hostId)
@@ -236,26 +456,45 @@ export async function collectRemoteContexts(
     groups.set(target.alias, group)
   }
   await Promise.all([...groups].map(async ([alias, group]) => {
-    try {
-      const stdout = await execute(alias, REMOTE_CONTEXT_SCRIPT, JSON.stringify({ sids: [...group.sids] }), signal)
-      if (!Array.isArray(JSON.parse(stdout))) throw new Error('Invalid remote context response')
-      const bySid = parseRemoteContextOutput(stdout)
-      for (const hostId of group.hosts) for (const sid of sidsByHost.get(hostId) ?? []) {
-        const context = bySid.get(sid.toLowerCase())
-        if (context) contexts.set(hostSessionKey(sid, hostId), context)
+    const all = [...group.sids]
+    const batches: string[][] = []
+    for (let index = 0; index < all.length; index += REMOTE_CONTEXT_BATCH_SIZE) batches.push(all.slice(index, index + REMOTE_CONTEXT_BATCH_SIZE))
+    if (!batches.length) batches.push([])
+    let failed = false
+    let discovered = false
+    for (let index = 0; index < batches.length; index++) {
+      const batch = batches[index]
+      const request: { sids: string[]; discover?: boolean } = { sids: batch }
+      if (options.discover && !discovered) { request.discover = true; discovered = true }
+      try {
+        const stdout = await execute(alias, REMOTE_CONTEXT_SCRIPT, JSON.stringify(request), signal)
+        const parsed = JSON.parse(stdout)
+        const rows = Array.isArray(parsed) ? parsed : record(parsed).rows
+        if (rows !== undefined && !Array.isArray(rows)) throw new Error('Invalid remote context response')
+        const bySid = parseRemoteContextOutput(stdout)
+        for (const sid of batch) {
+          const context = bySid.get(sid.toLowerCase())
+          if (!context) continue
+          for (const hostId of group.hosts) contexts.set(hostSessionKey(sid, hostId), context)
+        }
+        if (options.discover) {
+          const metadata = parseRemoteMetadataOutput(stdout)
+          for (const hostId of group.hosts) contexts.metadata!.set(hostId, { ...metadata })
+        }
+      } catch {
+        failed = true
       }
-    } catch {
-      for (const hostId of group.hosts) contexts.failedHosts!.add(hostId)
     }
+    if (failed) for (const hostId of group.hosts) contexts.failedHosts!.add(hostId)
   }))
   return contexts
 }
 
-export async function readRemoteContexts(sidsByHost: Map<string, string[]>, signal?: AbortSignal): Promise<RemoteContexts> {
+export async function readRemoteContexts(sidsByHost: Map<string, string[]>, signal?: AbortSignal, options: RemoteCollectOptions = {}): Promise<RemoteContexts> {
   const targets = await resolveRemoteHostTargets([...sidsByHost.keys()], {
     onFailure: (hostId, reason) => console.warn('Remote context target unavailable', hostId, reason)
   })
-  return collectRemoteContexts(targets, sidsByHost, signal)
+  return collectRemoteContexts(targets, sidsByHost, signal, runRemoteSsh, options)
 }
 
 export function runRemoteSsh(alias: string, script: string, input: string, signal?: AbortSignal): Promise<string> {
@@ -280,7 +519,7 @@ export function runRemoteSsh(alias: string, script: string, input: string, signa
       if (code === 0) resolve(Buffer.concat(chunks).toString('utf8'))
       else reject(new Error('Remote context SSH failed'))
     })
-    const timer = setTimeout(() => { child.kill(); reject(new Error('Remote context collection timed out')) }, 6000)
+    const timer = setTimeout(() => { child.kill(); reject(new Error('Remote context collection timed out')) }, 15_000)
     timer.unref?.()
     child.stdin.end(script)
   })

@@ -1476,6 +1476,7 @@ function computeCockpitBodySig(row, mode, idx) {
     row?.turns, row?.estimatedTurns, row?.toolSteps, row?.refetchMultiplier,
     row?.totalTokens, row?.totalInputTokens, row?.cachedInputTokens, row?.freshInputTokens, row?.totalOutputTokens, row?.hasTokenBreakdown,
     row?.needsCompact, row?.compactStatus, stableStatusDetail, row?.compactCapability,
+    row?.hardCapReached, row?.effectiveHardCap, row?.effectiveMaxContext, row?.windowTokens, row?.highWatermarkReusePending,
     row?.effectiveGuardEnabled, row?.effectiveRule?.action, row?.idleGateEnabled, row?.idleRequiredMs, row?.idleBlockedReason,
     state.sendingCompactKey === row?.key, relTime,
     gs.tpsYellowMin, gs.tpsGreenMin, gs.tpsBlueMin, gs.tpsRainbowMin, gs.tpsGaugeMax,
@@ -2601,11 +2602,11 @@ function renderRoutingTab() {
 const GUARD_AGENTS = ['antigravity', 'codex', 'claude']
 const GUARD_LABELS = { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude' }
 const GUARD_DEFAULTS = {
-  antigravity: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 160000, maxTurnsInterval: 35, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 },
-  codex: { enabled: true, idleGateEnabled: true, idleGateMinutes: 5, maxContextTokens: 200000, maxTurnsInterval: 50, syncNativeConfig: true, cooldownMs: 180000, cooldownTurns: 8 },
-  claude: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 240000, maxTurnsInterval: 50, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 }
+  antigravity: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 35, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 },
+  codex: { enabled: true, idleGateEnabled: true, idleGateMinutes: 5, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 50, syncNativeConfig: true, cooldownMs: 180000, cooldownTurns: 8 },
+  claude: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 50, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 }
 }
-const GUARD_RANGES = { maxContextTokens: [20000, 1000000], maxTurnsInterval: [5, 500], cooldownMs: [0, 3600000], cooldownTurns: [0, 500], idleGateMinutes: [1, 60] }
+const GUARD_RANGES = { maxContextTokens: [20000, 1000000], hardCapTokens: [40000, 1000000], maxTurnsInterval: [5, 500], cooldownMs: [0, 3600000], cooldownTurns: [0, 500], idleGateMinutes: [1, 60] }
 const guardSaveTimers = {}
 let guardMutationSequence = 0
 let guardTicker
@@ -2752,9 +2753,11 @@ function renderGuardEditor() {
     button.disabled = !draft.idleGateEnabled
     if (button.dataset.idlePreset) button.setAttribute('aria-pressed', String(Number(button.dataset.idlePreset) === draft.idleGateMinutes))
   }
+  ensureGuardHardCapField(agent, draft)
   for (const element of document.querySelectorAll('#guard-rule-editor [data-rule-field]')) {
     const field = element.dataset.ruleField
     if (field === 'idleGateMinutes') element.disabled = !draft.idleGateEnabled
+    if (field === 'hardCapTokens') element.disabled = draft.hardCapEnabled === false
     if (!(field in draft) || document.activeElement === element || element.dataset.invalid === 'true') continue
     const value = draft[field]
     if (element.type === 'checkbox') element.checked = value
@@ -2765,6 +2768,50 @@ function renderGuardEditor() {
   $('#guard-rule-save-status').textContent = error ? `保存失败：${error}` : state.guardSavingByAgent[agent] ? '正在保存…' : dirty ? '待保存…' : '已保存 · 即改即存'
   $('#guard-rule-retry').classList.toggle('hidden', !error)
 }
+function ensureGuardHardCapField(agent, draft) {
+  const editor = $('#guard-rule-editor')
+  if (!editor || typeof editor.querySelector !== 'function') return
+  if (editor.querySelector('[data-guard-hardcap-field]')) return
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return
+  const field = document.createElement('div')
+  field.className = 'guard-field guard-hardcap-field'
+  if (field.dataset) field.dataset.guardHardcapField = '1'
+  field.innerHTML = `
+    <label class="guard-waiting-toggle"><input type="checkbox" data-rule-field="hardCapEnabled" aria-label="硬顶强破门禁" /> 硬顶强破门禁（安全点越线即压）</label>
+    <div class="guard-slider-group">
+      <input aria-label="硬顶阈值滑杆 K" type="range" min="40" max="1000" step="1" data-rule-field="hardCapTokens" data-unit="k" />
+      <div class="guard-stepper"><button type="button" data-rule-step="hardCapTokens" data-delta="-10000" aria-label="硬顶减少 10K">−</button><input aria-label="硬顶阈值 K" type="number" min="40" max="1000" step="1" data-rule-field="hardCapTokens" data-unit="k" /><span>K</span><button type="button" data-rule-step="hardCapTokens" data-delta="10000" aria-label="硬顶增加 10K">+</button></div>
+    </div>
+  `
+  const anchor = editor.querySelector('#guard-idle-card') || editor.querySelector('.guard-field')
+  if (anchor?.parentNode && typeof anchor.parentNode.insertBefore === 'function') anchor.parentNode.insertBefore(field, anchor.nextSibling)
+  else if (typeof editor.appendChild === 'function') editor.appendChild(field)
+}
+
+function renderExternalConfigWarnings() {
+  const host = $('#tab-guard')
+  const existing = $('#external-config-warnings')
+  const warnings = state.guard?.externalConfigWarnings || []
+  if (!warnings.length) {
+    existing?.classList?.add?.('hidden')
+    return
+  }
+  if (!host || typeof document === 'undefined' || typeof document.createElement !== 'function') return
+  const box = existing || document.createElement('details')
+  box.id = 'external-config-warnings'
+  box.className = 'external-config-warnings'
+  box.innerHTML = `
+    <summary>${iconSvg('alert-triangle')}<span>外部 1M 配置只读巡检：${warnings.length} 项（点击展开）</span></summary>
+    <div class="external-config-warnings-note">OMTC 已按 150k 绝对阈值独立兜底，未修改外部配置。</div>
+    <ul class="external-config-warnings-list">${warnings.map(item => `<li><span class="pill pill-compact pill-muted">${esc(item.scope === 'remote' ? '远端' : '本机')}</span><span class="mono">${esc(item.source)}</span> · ${esc(item.detail)}</li>`).join('')}</ul>
+  `
+  if (!existing) {
+    const anchor = $('#guard-agent-tabs')
+    if (anchor?.parentNode && typeof anchor.parentNode.insertBefore === 'function') anchor.parentNode.insertBefore(box, anchor)
+    else if (typeof host.insertBefore === 'function') host.insertBefore(box, host.firstChild)
+  }
+}
+
 function queueGuardPatch(agent, patch, immediate = false) {
   mergeGuardRules({ [agent]: {} })
   for (const [field, value] of Object.entries(patch)) {
@@ -2981,6 +3028,8 @@ function syncGuardTicker(rows) {
 
 function getGuardStatusMeta(row) {
   if (row?.effectiveGuardEnabled === false) return { status: 'waterline_ok', label: '已暂停 · 仅监测', dotClass: '', pillClass: 'pill-muted', detail: row.compactStatusDetail || '' }
+  if (row?.hardCapReached) return { status: row.compactStatus === 'dispatched' ? 'dispatched' : row.compactStatus === 'manual_required' ? 'manual_required' : 'pending_turn_end', label: row.compactStatus === 'dispatched' ? '硬顶 · 已自动下发 /compact' : row.compactStatus === 'manual_required' ? '硬顶 · 需手动压缩' : '硬顶触发 · 安全点立即压缩', dotClass: row.compactStatus === 'dispatched' ? 'ok' : 'warn', pillClass: row.compactStatus === 'dispatched' ? 'pill-ok' : 'pill-warning', detail: row.compactStatusDetail || '' }
+  if (row?.highWatermarkReusePending) return { status: row.compactStatus === 'dispatched' ? 'dispatched' : 'pending_turn_end', label: row.compactStatus === 'dispatched' ? '高水位复用 · 已补压' : '高水位复用 · 待安全点补压', dotClass: row.compactStatus === 'dispatched' ? 'ok' : 'warn', pillClass: row.compactStatus === 'dispatched' ? 'pill-ok' : 'pill-warning', detail: row.compactStatusDetail || '' }
   if (row?.compactStatus === 'waiting_idle') return { status: 'waiting_idle', label: guardIdleCountdown(row), dotClass: 'warn', pillClass: 'pill-warning', detail: '' }
   if (row?.idleBlockedReason === 'pending_tool' || row?.idleBlockedReason === 'working') return { status: 'pending_turn_end', label: '超限 · 等待安全点', dotClass: 'warn', pillClass: 'pill-warning', detail: row.compactStatusDetail || '' }
   if (row?.effectiveRule?.action === 'remind') return { status: row.needsCompact ? 'manual_required' : 'waterline_ok', label: '仅提醒', dotClass: row.needsCompact ? 'warn' : '', pillClass: row.needsCompact ? 'pill-warning' : 'pill-muted', detail: '按该客户端规则监测，手动执行 /compact' }
@@ -3065,6 +3114,7 @@ function renderGuardTab() {
   const commandEl = $('#cfg-compact-cmd')
   if (commandEl && document.activeElement !== commandEl && !commandEl.dataset.dirty) commandEl.value = state.config?.compactCommand || '/compact'
   renderGuardEditor()
+  renderExternalConfigWarnings()
   const cs = g?.codexEngineSync
   const syncBadge = $('#codex-sync-badge')
   const syncLabel = $('#codex-sync-label')

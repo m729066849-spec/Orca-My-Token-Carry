@@ -1044,7 +1044,12 @@ type BoardPresentation = {
   oceanSettings: BoardOceanSettings
   revision: number
 }
+export type BoardViewport = { scale: number; panX: number; panY: number }
 export type BoardWindowState = {
+  boardViewport?: BoardViewport
+  maximized?: boolean
+  iconic?: boolean
+  focused?: boolean
   visible: boolean
   drawerState: 'expanded' | 'tucked' | 'closed'
   pinned: boolean
@@ -1213,6 +1218,7 @@ export type AgentRoutesFileResult = Partial<Omit<RoutesImportResult, 'saved'>> &
 declare module 'orca' {
   interface PluginRequests {
     'board.getState': { input: BoardQuery | undefined; output: BoardTopologySnapshot & BoardPresentation }
+    'board.saveViewport': { input: BoardViewport; output: void }
     'board.openWindow': { output: BoardWindowState }
     'board.tuckWindow': { output: BoardWindowState }
     'board.closeWindow': { output: BoardWindowState }

@@ -26,11 +26,12 @@ import { planCompact } from './compact-channel'
 import { readRemoteContexts, type RemoteContext, type RemoteContexts, type RemoteKnownSession } from './remote-context'
 import { inspectExternalCompactConfigs, externalConfigFingerprint, EXTERNAL_CONFIG_INSPECT_TTL_MS } from './external-compact-config'
 import {
-  createBoardWindowController, createFloatingHttpServer, createFloatingWindowController, createPanelBridge,
+  createFloatingHttpServer, createPanelBridge,
   floatingPrefs, initialFloatingState, resetFloatingPrefs, within,
   type BoardWindowController, type FloatingLayoutResetMode, type FloatingWindowController, type FloatingWindowSnapshot
 } from './floating-window'
-import type { BoardQuery, BoardWindowState } from './protocol'
+import { createWindowHost } from './window-host'
+import type { BoardQuery, BoardViewport, BoardWindowState } from './protocol'
 import { boardOnline, buildBoardTopology, type BoardTopologyInput } from './board-topology'
 import {
   createKernelBridge, normalizeCatalog, readBoardWorktreePs, readBotAvatarCatalog, runOrcaJson,
@@ -163,6 +164,7 @@ export type WorkerDeps = {
   floating?: FloatingWindowController
   boardWindow?: BoardWindowController
   floatingHttpPort?: number
+  windowDataDir?: string
   panelBridge?: ReturnType<typeof createPanelBridge>
   agyRetryDelayMs?: number
   memoryManager?: MemoryManager
@@ -724,8 +726,16 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     lastBoardSignature = signature
     bridge.events.emit('board.changed', { revision: ++boardChangedRevision, windowState: boardWindowState })
   }
-  async function persistBoardState(): Promise<void> {
-    await orca.storage.set(STORAGE_BOARD, boardWindowState as unknown as JsonValue).catch(error => logError('看板窗口设置保存', error))
+  function validViewport(value?: BoardViewport): value is BoardViewport {
+    return Boolean(value && [value.scale, value.panX, value.panY].every(Number.isFinite) && value.scale >= 0.42 && value.scale <= 1.65 &&
+      Math.abs(value.panX) < 1e7 && Math.abs(value.panY) < 1e7)
+  }
+  let boardPersistence = Promise.resolve()
+  function persistBoardState() {
+    const state = boardWindowState
+    boardPersistence = boardPersistence.then(() => orca.storage.set(STORAGE_BOARD, state as unknown as JsonValue))
+      .catch(error => logError('看板窗口设置保存', error))
+    return boardPersistence
   }
   const floatingHttp = createFloatingHttpServer({
     ...bridge,
@@ -738,17 +748,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     shouldFreezeSse: () => globalSettings.freezeWhenHidden && Boolean(windowState.hwnd) && !windowState.visible && !boardWindowState.visible,
     log: message => orca.log(message)
   })
-  const floating = deps.floating ?? createFloatingWindowController({
-    getLaunchUrl: () => floatingHttp.launchUrl, title: floatingHttp.title, log: message => orca.log(message)
+  const windowHost = createWindowHost({
+    getLaunchUrl: () => floatingHttp.launchUrl,
+    getBoardState: () => boardWindowState,
+    getShortcut: () => globalSettings.boardShortcut,
+    dataDir: deps.windowDataDir,
+    log: message => orca.log(message)
   })
-  const boardWindow = deps.boardWindow ?? createBoardWindowController({
-    getLaunchUrl: () => { const url = new URL(floatingHttp.launchUrl); url.pathname = '/board'; return url.toString() },
-    title: floatingHttp.title + '-board', log: message => orca.log(message),
-    onCommand(event) {
-      if (event === 'refresh') refresh()
-      bridge.events.emit('ui', { type: 'ui', event })
-    }
-  })
+  const floating = deps.floating ?? windowHost.floating
+  const boardWindow = deps.boardWindow ?? windowHost.board
   const presentation = () => ({
     epoch: boardEpoch,
     windowState: boardWindowState,
@@ -777,16 +785,17 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }
   boardWindow.onEvent(next => {
     const prefsChanged = boardWindowState.pinned !== next.pinned || boardWindowState.width !== next.width ||
-      boardWindowState.height !== next.height || boardWindowState.dockMode !== next.dockMode
+      boardWindowState.height !== next.height || boardWindowState.dockMode !== next.dockMode ||
+      JSON.stringify(boardWindowState.bounds) !== JSON.stringify(next.bounds)
     const presentationChanged = boardWindowState.pinned !== next.pinned || boardWindowState.dockMode !== next.dockMode || boardWindowState.visible !== next.visible
     const changed = boardWindowState.drawerState !== next.drawerState || boardWindowState.visible !== next.visible
     boardWindowState = next
     if (changed || presentationChanged) pushPresentation()
-    if (prefsChanged) void persistBoardState()
+    if (prefsChanged || changed) void persistBoardState()
     publishBoard()
   })
   async function configureBoardHotkey(tuckOnStart = false) {
-    if (signal.aborted || !boardWindow.setHotkey || (!deps.boardWindow && (process.platform !== 'win32' || deps.panelBridge || deps.floating))) return
+    if (signal.aborted || !boardWindow.setHotkey || (!deps.boardWindow && (deps.panelBridge || deps.floating) && !deps.windowDataDir)) return
     await ensureFloatingStarted()
     await boardWindow.setHotkey(globalSettings.boardShortcut, boardWindowState.pinned, boardWindowState.dockMode ?? 'horizontal', boardWindowState.width ?? 0, boardWindowState.height ?? 0)
     if (tuckOnStart && !boardWindowState.visible && !openingBoard) boardWindowState = await boardWindow.tuck()
@@ -873,6 +882,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       hwnd: next.hwnd,
       visible: next.visible,
       iconic: next.iconic,
+      maximized: next.maximized, focused: next.focused,
       settingsOpen: next.settingsOpen === true
     }
     if (signal.aborted || JSON.stringify(windowState) === JSON.stringify(normalized)) return
@@ -3073,6 +3083,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (storedBoard && typeof storedBoard === 'object' && !Array.isArray(storedBoard)) {
       const saved = storedBoard as Partial<typeof boardWindowState>
       boardWindowState.pinned = saved.pinned === true
+      if (validViewport(saved.boardViewport)) boardWindowState.boardViewport = saved.boardViewport
+      const b = saved.bounds
+      if (b && [b.x, b.y, b.width, b.height].every(Number.isSafeInteger) && b.width >= 340 && b.height >= 240) boardWindowState.bounds = b
       if (typeof saved.width === 'number' && Number.isSafeInteger(saved.width) && saved.width >= 0 && saved.width <= 100000) boardWindowState.width = saved.width
       if (typeof saved.height === 'number' && Number.isSafeInteger(saved.height) && saved.height >= 240 && saved.height <= 100000) boardWindowState.height = saved.height === 420 ? 0 : saved.height
       boardWindowState.dockMode = saved.dockMode === 'vertical' ? 'vertical' : 'horizontal'
@@ -3158,6 +3171,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
   })
 
+  // Reattach before a slow host refresh can exhaust the lease. Session actions must never wait for Chromium.
+  const windowReady = fastReady.then(() => configureBoardHotkey(true)).catch(error => {
+    if (!signal.aborted) logError('看板快捷键启动', error)
+  })
   const ready = hydrate.catch(error => {
     guardInitializationError = error
     masterEpoch++
@@ -3181,7 +3198,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       }, 10_000)
       remoteContextTimer.unref?.()
     }
-    try { await configureBoardHotkey(true) } catch (error) { logError('看板快捷键启动', error) }
   })
   scheduleScan(2000)
   void localCatalogReady.then(() => {
@@ -3446,6 +3462,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     await persistBoardState()
     return boardWindowState
   }
+  bridge.rpc.register('board.saveViewport', async value => {
+    if (!validViewport(value)) throw Object.assign(new Error('看板视口参数无效'), { code: 'invalid_params' })
+    const { panX, panY, scale } = value
+    boardWindowState = { ...boardWindowState, boardViewport: { panX, panY, scale } }
+    await persistBoardState()
+  })
   bridge.rpc.register('board.openWindow', openBoard)
   bridge.rpc.register('board.tuckWindow', async () => {
     boardWindowState = await boardWindow.tuck()
@@ -3453,7 +3475,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return boardWindowState
   })
   bridge.rpc.register('board.closeWindow', async () => {
-    boardWindowState = await boardWindow.tuck()
+    boardWindowState = await boardWindow.close()
     await persistBoardState()
     return boardWindowState
   })
@@ -3788,7 +3810,22 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (typeof input?.value !== 'boolean') throw Object.assign(new Error('invalid_params'), { code: 'invalid_params' })
     return windowAction(() => floating.setTopmost(input.value))
   })
-  bridge.rpc.register('window.minimize', () => windowAction(() => floating.hide()))
+  bridge.rpc.register('window.chrome', async input => {
+    if (!input || !['panel', 'board'].includes(input.window) || !['refresh', 'minimize', 'maximize', 'sync'].includes(input.action)) {
+      throw Object.assign(new Error('窗口动作无效'), { code: 'invalid_params' })
+    }
+    if (input.action === 'sync') return broadcastPresentation()
+    if (input.action === 'refresh') {
+      refresh()
+      bridge.events.emit('dispatch.refresh.requested', { scanning })
+      bridge.events.emit('ui', { type: 'ui', event: 'refresh' })
+      return
+    }
+    const target = input.window === 'board' ? boardWindow : floating
+    if (input.action === 'maximize') await target.maximize?.()
+    else await target.minimize?.()
+  })
+  bridge.rpc.register('window.minimize', () => windowAction(() => floating.minimize?.() ?? floating.hide()))
   bridge.rpc.register('window.close', () => windowAction(() => floating.close()))
   bridge.rpc.register('window.move', input => {
     if (![input?.x, input?.y].every(value => Number.isInteger(value) && Math.abs(value) <= 100000)) {
@@ -3843,7 +3880,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let stopping: Promise<void> | undefined
   return {
     floatingHttp,
-    ready,
+    ready: Promise.all([ready, windowReady]).then(() => {}),
     dispose() {
       return stopping ??= (async () => {
         controller.abort()
@@ -3854,6 +3891,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         try {
           await Promise.all([
             within(windowPersistence, 1200, () => {}),
+            within(boardPersistence, 1200, () => {}),
             floatingHttp.close(),
             boardWindow.dispose(),
             botSync.close(),

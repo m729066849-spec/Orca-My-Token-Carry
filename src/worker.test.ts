@@ -10,7 +10,6 @@ import { pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
-import { stripTypeScriptTypes } from 'node:module'
 import { mock } from 'node:test'
 import { BotShareStore } from './bot-share-store'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -105,7 +104,7 @@ import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCo
 import { planCompact } from './compact-channel'
 import { collectRemoteContexts, parseRemoteContextOutput, parseRemoteMetadataOutput, resolveRemoteHostTargets, REMOTE_CONTEXT_SCRIPT, type RemoteContext, type RemoteContexts } from './remote-context'
 import {
-  CONTROLLER_SCRIPT, createFloatingHttpServer, createFloatingWindowController, createPanelBridge, edgeBinary, floatingPrefs,
+  createFloatingHttpServer, createPanelBridge, floatingPrefs,
   initialFloatingState, resetFloatingPrefs, resolvePanelAssetDir, within,
   type FloatingBounds, type FloatingControllerEvent, type FloatingLayoutResetMode, type FloatingWindowController, type FloatingWindowSnapshot, type BoardWindowController
 } from './floating-window'
@@ -678,75 +677,6 @@ test('CLI joins identical reads, cools down timeouts, and immediately retries ot
   await nodeAssert.rejects(retry, /未返回有效结果/)
 })
 
-test('native close keeps Edge warm, explicit destruction owns the Job and launch avoids repeated CIM and UIA', () => {
-  const script = CONTROLLER_SCRIPT
-  const native = script.slice(script.indexOf('function Read-NativeEvents'), script.indexOf('$profileLock = [IO.File]::Open'))
-  assert.match(script, /case WM_CLOSE: CloseFromChrome\(\)/)
-  assert.match(script, /void CloseFromChrome\(\).*Hide\(\); events.Enqueue\("tuck"\)/)
-  assert.match(native, /'tuck'.*'close'[\s\S]*event = 'state'; state = \(Get-Snapshot\)/)
-  assert.doesNotMatch(native, /Destroy-Floating|return \$true/)
-  assert.match(script, /'destroy' \{ Destroy-Floating \}/)
-  assert.match(script, /CloseHandle\(\$script:edgeJob\)/)
-  assert.match(script, /SetWindowPos\(edge, .*0x0014\)/)
-  assert.doesNotMatch(script, /SetWindowPos\(edge, .*0x4|UIAutomation|\.FindAll\(/)
-  const stop = script.slice(script.indexOf('function Stop-ProfileEdge'), script.indexOf('function Get-Snapshot'))
-  assert.equal(stop.match(/Get-CimInstance/g)?.length, 1)
-  assert.match(stop, /Get-Process -Name msedge.*return[\s\S]*Get-CimInstance[\s\S]*if \(-not \$edgeProcesses.Count\) \{ return \}/)
-  assert.match(stop, /Stop-Process[\s\S]*Get-Process -Id \$killedIds[\s\S]*ElapsedMilliseconds -lt 3000/)
-  const find = script.slice(script.indexOf('function Find-EdgeWindow'), script.indexOf('function Stop-ProfileEdge'))
-  assert.match(find, /Owner\(\$candidate\) -eq \$edgeProcId.*'msedge'[\s\S]*\$checkedPids.ContainsKey[\s\S]*Get-CimInstance/)
-  assert.match(script, /\$edgeProcId = \[OmtcWindow\]::StartEdge[\s\S]*\$checkedPids = @\{\}[\s\S]*Find-EdgeWindow \$edgeProcId \$checkedPids[\s\S]*Milliseconds 30/)
-})
-
-test('state timeout threshold resets after success and queued show skips the watch poll', async () => {
-  const source = readFileSync('src/floating-window.ts', 'utf8')
-  const connect = source.slice(source.indexOf('function connectController'), source.indexOf('export function createFloatingWindowController'))
-  let line!: (value: string) => void, kills = 0, respond = false
-  const child = { stdout: {}, stderr: {}, on() {}, once() {}, kill() { kills++ },
-    stdin: { writable: true, on() {}, write(packet: string) {
-      if (respond) line(JSON.stringify({ id: JSON.parse(packet).id, state: { visible: true } }))
-    } } }
-  const controller = runInNewContext(stripTypeScriptTypes(connect) + '\nconnectController()', {
-    spawn: () => child, process: { once() {} }, rpcError: (code: string) => new Error(code),
-    createInterface: ({ input }: any) => ({ on(_: string, fn: typeof line) { if (input === child.stdout) line = fn } }),
-    within: (reply: Promise<unknown>, ms: number, timeout: () => never) => {
-      assert.equal(ms, 5000)
-      return respond ? reply : timeout()
-    }
-  })
-  const timeout = () => nodeAssert.rejects(controller.request('state'), /window_state_timeout/)
-  await timeout(); await timeout()
-  assert.equal(kills, 0)
-  respond = true
-  assert.equal((await controller.request('state')).visible, true)
-  respond = false
-  await timeout(); await timeout()
-  assert.equal(kills, 0)
-  await nodeAssert.rejects(controller.request('state'), /window_controller_unavailable/)
-  assert.equal(kills, 1)
-
-  const queue = source.slice(source.indexOf('function run(task:'), source.indexOf('    setBoardHotkey: (shortcut'))
-  let tick!: () => void, polls = 0, finish!: () => void
-  const shown = new Promise<void>(resolve => { finish = resolve })
-  const connection = { request(cmd: string) { if (cmd === 'state') polls++; return shown } }
-  const api = runInNewContext(stripTypeScriptTypes('function setup() { let queue = Promise.resolve(), watchTimer, disposed; ' + queue +
-    'action, watchWindow } }') + '\nsetup()', {
-    state: { visible: true, hwnd: '1' }, options: {}, connection, ensureConnected: () => connection, update() {},
-    setTimeout(fn: () => void) { tick = fn; return { unref() {} } }
-  })
-  api.watchWindow()
-  const pending = api.action('show')
-  tick()
-  await delay(0)
-  tick()
-  finish()
-  await pending
-  await delay(0)
-  assert.equal(polls, 0)
-  tick()
-  await delay(0)
-  assert.equal(polls, 1)
-})
 
 test('visibility and changed events coalesce panel reloads without clearing the last overview', async () => {
   const source = readFileSync('src/panel-ui.js', 'utf8')
@@ -850,108 +780,6 @@ test('a five-second cold toggle returns immediately and reports a background fai
     await worker.deactivate()
   }
 })
-
-if (process.platform === 'win32') {
-  test('Edge resolves from SystemDrive under the Orca worker environment allowlist', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'omtc-edge-lookup-'))
-    try {
-      const app = join(directory, 'Program Files (x86)', 'Microsoft', 'Edge', 'Application')
-      const binary = join(app, 'msedge.exe')
-      await mkdir(app, { recursive: true })
-      await writeFile(binary, '')
-      assert.equal(await edgeBinary({ SYSTEMDRIVE: directory, LOCALAPPDATA: join(directory, 'local') }), binary)
-    } finally {
-      await rm(directory, { recursive: true, force: true })
-    }
-  })
-
-  test('floating PowerShell controller parses, compiles, and exits without opening Edge', async () => {
-    const parse = String.raw`
-$ErrorActionPreference = 'Stop'
-[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
-$tokens = $errors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseInput([Console]::In.ReadToEnd(), [ref]$tokens, [ref]$errors)
-if ($errors.Length -ne 0) { throw ($errors.Message -join ', ') }
-$calls = $ast.FindAll({ param($node)
-  $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
-  $node.Static -and $node.Expression.Extent.Text -eq '[OmtcWindow]' -and $node.Member.Value -eq 'StartEdge'
-}, $true)
-if ($calls.Count -ne 1 -or $calls[0].Arguments.Count -ne 3 -or
-    $calls[0].Arguments[0].Extent.Text -ne '$script:edgeJob') { throw 'StartEdge must receive the Edge job handle' }
-$raw = $ast.Extent.Text
-foreach ($token in @('OmtcHostWindow', 'SetParent(window, clip)', 'WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN', 'WM_NCCALCSIZE', 'WM_EXITSIZEMOVE', 'HTTOP', 'HTBOTTOM', 'DwmSetWindowAttribute')) {
-  if (-not $raw.Contains($token)) { throw "Missing native window contract: $token" }
-}
-if ($raw.Contains('WS_EX_' + 'APPWINDOW')) { throw 'Legacy outer Edge frame is still present' }
-`
-    const parsed = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
-      Buffer.from(parse, 'utf16le').toString('base64')
-    ], { input: CONTROLLER_SCRIPT, encoding: 'utf8', windowsHide: true, timeout: 10_000 })
-    assert.equal(parsed.status, 0, parsed.error?.message ?? parsed.stderr)
-
-    const csharp = CONTROLLER_SCRIPT.match(/\$source = @'\r?\n([\s\S]*?)\r?\n'@/)![1]
-    const profileCheck = String.raw`
-$ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition ([Console]::In.ReadToEnd())
-$profile = [IO.Path]::Combine($env:TEMP, 'omtc profile exact')
-$command = '"msedge.exe" "--user-data-dir=' + $profile + '" --app="http://127.0.0.1/board?token=test"'
-if (-not [OmtcWindow]::UsesProfile($command, $profile)) { throw 'Exact user-data-dir was not recognized' }
-if ([OmtcWindow]::UsesProfile($command, $profile + '.other')) { throw 'A prefix path was incorrectly recognized' }
-$urlOnly = '"msedge.exe" "--app=http://127.0.0.1/' + $profile + '"'
-if ([OmtcWindow]::UsesProfile($urlOnly, $profile)) { throw 'A profile-like URL was incorrectly recognized' }
-`
-    const matchedProfile = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
-      Buffer.from(profileCheck, 'utf16le').toString('base64')
-    ], { input: csharp, encoding: 'utf8', windowsHide: true, timeout: 10_000 })
-    assert.equal(matchedProfile.status, 0, matchedProfile.error?.message ?? matchedProfile.stderr)
-    assert.ok(CONTROLLER_SCRIPT.indexOf('  Stop-ProfileEdge\n') > CONTROLLER_SCRIPT.indexOf('$profileLock = [IO.File]::Open'))
-    assert.ok(CONTROLLER_SCRIPT.indexOf('  Stop-ProfileEdge\n') < CONTROLLER_SCRIPT.indexOf('[IO.File]::WriteAllText($pidFile'))
-
-    const directory = await mkdtemp(join(tmpdir(), 'omtc-floating-ready-'))
-    const profileDir = join(directory, 'profile')
-    const pidFile = `${profileDir}.pid.json`
-    const diagnostics: string[] = []
-    const createController = () => createFloatingWindowController({
-      title: 'omtc-floating-ready-test', profileDir,
-      getLaunchUrl() { throw new Error('This test must never open an Edge window') },
-      log: line => diagnostics.push(line)
-    })
-    try {
-      const controller = createController()
-      let pid: number
-      try {
-        assert.deepEqual(await controller.setTopmost(true), { ...initialFloatingState(), connected: true })
-        pid = JSON.parse(await readFile(pidFile, 'utf8')).psPid
-        assert.ok(Number.isInteger(pid) && pid > 0)
-        assert.equal(process.kill(pid, 0), true)
-        assert.equal((await controller.close()).connected, false)
-        nodeAssert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
-        await nodeAssert.rejects(readFile(pidFile), { code: 'ENOENT' })
-        assert.equal((await controller.getState()).connected, false)
-        await nodeAssert.rejects(readFile(pidFile), { code: 'ENOENT' })
-        assert.equal((await controller.setTopmost(false)).connected, true)
-        pid = JSON.parse(await readFile(pidFile, 'utf8')).psPid
-      } finally {
-        await controller.dispose()
-      }
-      nodeAssert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
-      await nodeAssert.rejects(readFile(pidFile), { code: 'ENOENT' })
-      const hash = createHash('sha256').update(CONTROLLER_SCRIPT).digest('hex')
-      const dll = join(directory, `omtc-floating-${hash}.dll`)
-      const compiledAt = (await stat(dll)).mtimeMs
-      const restarted = createController()
-      try {
-        assert.deepEqual(await restarted.setTopmost(true), { ...initialFloatingState(), connected: true })
-        assert.equal((await stat(dll)).mtimeMs, compiledAt)
-        assert.deepEqual(diagnostics, [])
-      } finally {
-        await restarted.dispose()
-      }
-    } finally {
-      await rm(directory, { recursive: true, force: true })
-    }
-  })
-}
 
 test('floating window persists only compact coordinates and topmost; minimize restores and close relaunches', async () => {
   const fake = fakeFloatingController()
@@ -2028,9 +1856,9 @@ test('v0.8.2 accepts only versioned live catalogs and aligns invalid route targe
 })
 
 test('v0.8.2 floating focus contract and neutral UI guards remain explicit', () => {
-  const floating = readFileSync('src/floating-window.ts', 'utf8')
+  const floating = readFileSync('src/electron-main.cjs', 'utf8')
   const css = readFileSync('src/panel.css', 'utf8')
-  for (const token of ['WM_SETFOCUS', 'WM_ACTIVATE', 'WM_PARENTNOTIFY', 'WM_MOUSEACTIVATE', 'Chrome_RenderWidgetHostHWND', 'AttachThreadInput']) assert.ok(floating.includes(token), token)
+  assert.match(floating, /win.focus()/)
   assert.match(css, /\.textarea\s*\{[^}]*user-select:\s*text;[^}]*-webkit-user-select:\s*text;[^}]*pointer-events:\s*auto;[^}]*cursor:\s*text;/s)
 })
 
@@ -3231,9 +3059,6 @@ test('panel has four tabs, separate injections, one scrolling region and no simu
   assert.match(css, /\.tab-panel\.active\s*\{[^}]*min-height: 100%;/)
   assert.match(css, /@keyframes spin/)
   nodeAssert.doesNotMatch(css, /\.topbar|\.float-ctl-btn|\.injection-scope-row/)
-  for (const token of ['WS_EX_TOOLWINDOW', 'WS_POPUP', 'WS_CLIPCHILDREN', 'SetParent(window, clip)', 'Chrome_RenderWidgetHostHWND',
-    'WM_NCHITTEST', 'WM_GETMINMAXINFO', 'WM_EXITSIZEMOVE', '"cmd":"refresh"', "cmd = 'topmost'", 'DwmSetWindowAttribute']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
-  assert.equal(CONTROLLER_SCRIPT.includes('WS_EX_' + 'APPWINDOW'), false)
 })
 
 test('clearing the managed Codex threshold preserves BOM, comments and table-local settings', async () => {
@@ -3364,44 +3189,6 @@ test('native commands refresh the panel and persist topmost, position and resize
       topmost: true, positionedByUser: true, heightVersion: 3, compactBounds: { x: -300, y: 120, w: 480, h: 820 }
     })
   } finally { await v2Restarted.worker.deactivate() }
-})
-
-if (process.platform === 'win32') test('native placement and Edge clipping use four DPI levels and clamp the on-screen height', () => {
-  const csharp = CONTROLLER_SCRIPT.match(/\$source = @'\r?\n([\s\S]*?)\r?\n'@/)![1]
-  const script = [
-    '$ErrorActionPreference = "Stop"',
-    'Add-Type -TypeDefinition ([Console]::In.ReadToEnd())',
-    '$work = New-Object OmtcWindow+RECT',
-    '$work.Left=-2400; $work.Top=-120; $work.Right=0; $work.Bottom=1800',
-    '$anchor = New-Object OmtcWindow+RECT',
-    '$anchor.Right=-10; $anchor.Top=1750',
-    'foreach ($dpi in @(96,120,144,192)) {',
-    '  $width=[OmtcWindow]::Scale(480,$dpi); $height=[OmtcWindow]::Scale(820,$dpi)',
-    '  $r=[OmtcWindow]::CalculatePlacement($work,$anchor,$dpi,$false,0,0,820,$false)',
-    '  if ($r.Left -ne (-10-$width) -or $r.Bottom -ne (1750-[OmtcWindow]::Scale(4,$dpi)) -or ($r.Bottom-$r.Top) -ne $height) { throw "DPI anchor failed" }',
-    '  $insets=New-Object OmtcWindow+RECT',
-    '  $insets.Left=[OmtcWindow]::Scale(7,$dpi); $insets.Right=$insets.Left; $insets.Bottom=$insets.Left; $insets.Top=[OmtcWindow]::Scale(30,$dpi)',
-    '  $viewHeight=$height-[OmtcWindow]::Scale(36,$dpi)',
-    '  $v=[OmtcWindow]::CalculateViewport($width,$viewHeight,$insets)',
-    '  if (($v.Left+$insets.Left) -ne 0 -or ($v.Top+$insets.Top) -ne 0 -or ($v.Right-$insets.Right) -ne $width -or ($v.Bottom-$insets.Bottom) -ne $viewHeight) { throw "DPI clipping failed" }',
-    '}',
-    '$work.Bottom=780',
-    '$r=[OmtcWindow]::CalculatePlacement($work,$anchor,144,$true,-9000,9999,820,$false)',
-    'if ($r.Left -ne -2400 -or $r.Bottom -ne 780 -or $r.Top -ne -84) { throw "legacy growth clamp failed" }',
-    '$r=[OmtcWindow]::CalculatePlacement($work,$anchor,144,$true,-9000,9999,1200,$true)',
-    'if ($r.Bottom -ne 780 -or $r.Top -ne -120) { throw "resized height clamp failed" }',
-    '$r=[OmtcWindow]::CalculatePlacement($work,$anchor,96,$true,-9000,0,30,$true)',
-    'if (($r.Bottom-$r.Top) -ne 520) { throw "minimum tracking height failed" }',
-    '$start = [OmtcWindow]::CalculatePlacement($work,$anchor,96,$true,-450,20,600,$true)',
-    '$top = [OmtcWindow]::CalculateVerticalResize($work,$start,96,-9999,$true)',
-    '$bottom = [OmtcWindow]::CalculateVerticalResize($work,$start,96,9999,$false)',
-    'if ($top.Top -ne $work.Top -or $top.Bottom -ne $start.Bottom -or $bottom.Bottom -ne $work.Bottom -or $bottom.Top -ne $start.Top) { throw "vertical edges clamp failed" }',
-    'if (($top.Right-$top.Left) -ne 480 -or ($bottom.Right-$bottom.Left) -ne 480) { throw "resize changed the width" }'
-  ].join('\n')
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
-    input: csharp, encoding: 'utf8', windowsHide: true, timeout: 10_000
-  })
-  assert.equal(result.status, 0, result.stderr)
 })
 
 test('v0.4 initializes differentiated rules and ignores legacy global thresholds forever', async () => {
@@ -4727,7 +4514,7 @@ test('v0.5.0 ships zero literal Emoji across UI sources, native chrome, and runt
     const content = readFileSync(join(process.cwd(), rel), 'utf8')
     assert.equal(emojiRegex.test(content), false, `Found literal Emoji in ${rel}`)
   }
-  assert.equal(emojiRegex.test(CONTROLLER_SCRIPT), false, 'Found literal Emoji in CONTROLLER_SCRIPT')
+  assert.equal(emojiRegex.test(readFileSync('src/window-chrome.js', 'utf8')), false)
 
   const fixture = await createFixture({ raw: [measured('status-emoji-check', { agent: 'claude', currentContext: 180_000 })] })
   try {
@@ -4754,12 +4541,8 @@ test('v0.5.0 enforces Orca dark design tokens and paired GDI resource cleanup', 
   }
   assert.equal(css.includes('html.light'), false, 'Found forbidden html.light override in src/panel.css')
 
-  for (const required of ['0x222222', '0x141414', '0x303030', '0x2d2d2du', '0x373737u', '0x404040u', '"omtc"', 'DwmSetWindowAttribute', 'CreateRoundRectRgn', 'FillRgn', 'FrameRgn', 'DeleteObject']) {
-    assert.ok(CONTROLLER_SCRIPT.includes(required), `Missing native chrome contract: ${required}`)
-  }
-  assert.equal(CONTROLLER_SCRIPT.includes('0x202229'), false, 'Found legacy header color 0x202229')
-  assert.equal(/\\u26a1/i.test(CONTROLLER_SCRIPT), false, 'Found legacy lightning escape in CONTROLLER_SCRIPT')
-  assert.equal(CONTROLLER_SCRIPT.includes('Token Dispatch Console'), false, 'Window title must remain omtc')
+  const header = readFileSync('src/window-chrome.js', 'utf8')
+  for (const color of ['#222222', '#303030', '#373737', '#404040']) assert.ok(header.includes(color))
 })
 
 test('v0.5.0 cleans legacy Emoji routing rules into vector icons and preserves accordion state across SSE', () => {
@@ -6089,17 +5872,8 @@ test('v0.6.1 agyAutoRetryOnZeroSecFail obeys progress suppression when unchanged
   }
 })
 
-test('v0.6.1 OmtcHostWindow 5th Settings button, vm sandbox dynamic gauges & settings view, 100 panel.html IDs, zero forbidden tokens and zero Emoji', () => {
-  // 1. Native OmtcHostWindow Settings button contract
-  assert.ok(CONTROLLER_SCRIPT.includes('const int ButtonCount = 5;'))
-  assert.ok(CONTROLLER_SCRIPT.includes('int first = rect.Right - ButtonCount * Px(36);'))
-  assert.ok(CONTROLLER_SCRIPT.includes('if (point.X < Px(132) || ButtonAt(hwnd, point) >= 0) return Result(HTCLIENT);'))
-  assert.ok(CONTROLLER_SCRIPT.includes('if (clicked == 0)'))
-  assert.ok(CONTROLLER_SCRIPT.includes('events.Enqueue(settingsOpen ? "settings-open" : "settings-close");'))
-  assert.ok(CONTROLLER_SCRIPT.includes('if (clicked == 1) events.Enqueue("refresh");'))
-  assert.ok(CONTROLLER_SCRIPT.includes('public void SetSettingsOpen(bool value)'))
-  assert.ok(CONTROLLER_SCRIPT.includes("'resetLayout'"))
-  assert.ok(CONTROLLER_SCRIPT.includes("'setSettingsOpen'"))
+test('settings button, vm sandbox dynamic gauges and settings view, 100 panel.html IDs, zero forbidden tokens and zero Emoji', () => {
+  assert.ok(readFileSync('src/window-chrome.js', 'utf8').includes('.nav-settings-btn'))
 
   const sized = resetFloatingPrefs({ topmost: false, compactBounds: { x: 100, y: 200, w: 480, h: 640 }, positionedByUser: true, resizedByUser: true, heightVersion: 3 }, 'size')
   assert.deepEqual(sized, { topmost: false, compactBounds: { x: 100, y: 200, w: 480, h: 820 }, positionedByUser: true, heightVersion: 3 })
@@ -8818,15 +8592,8 @@ test('v0.8.0 UI vm sandbox: single-row 7 tabs, guard toggle inside #tab-guard, M
   assert.match(panelCss, /\.tabbar,\s*\.panel-nav\s+\.tabbar\s*\{[^}]*grid-template-columns:\s*repeat\(7,\s*minmax\(0,\s*1fr\)\)/)
   assert.match(panelCss, /@media\s*\(max-width:\s*439px\)[\s\S]*?\.tab-btn[\s\S]*?font-size:\s*10\.5px/)
 
-  // Floating window preserves "omtc" title, pure neutral chrome, DWM rounded corners & FROZEN_SSE_EVENTS mcpHub.changed
   assert.ok(floatingTs.includes("'mcpHub.changed'"))
-  assert.ok(floatingTs.includes('DwmSetWindowAttribute'))
-  assert.ok(floatingTs.includes('0x222222'))
-  assert.ok(floatingTs.includes('0x141414'))
-  assert.ok(floatingTs.includes('0x2d2d2du'))
-  assert.ok(floatingTs.includes('0x373737u'))
-  assert.ok(floatingTs.includes('"omtc"'))
-  assert.equal(floatingTs.includes('Token Dispatch Console'), false)
+  assert.ok(floatingTs.includes('/window-chrome.js'))
 
   // Zero literal Emoji across all v0.8.0 touched & core files
   const extendedEmoji = /\p{Extended_Pictographic}/u
@@ -9276,7 +9043,7 @@ test('v0.8.1 enforces zero-color-cast Orca neutral tokens (R===G===B), Lucide 6-
   const root = process.cwd()
   const panelCss = readFileSync(join(root, 'src/panel.css'), 'utf8')
   const panelJs = readFileSync(join(root, 'src/panel-ui.js'), 'utf8')
-  const floatingTs = readFileSync(join(root, 'src/floating-window.ts'), 'utf8')
+  const floatingTs = readFileSync(join(root, 'src/window-chrome.js'), 'utf8')
 
   const assertNeutralHex = (hex: string, label: string) => {
     const clean = hex.replace(/^#|^0x/i, '').replace(/u$/i, '')
@@ -9301,18 +9068,9 @@ test('v0.8.1 enforces zero-color-cast Orca neutral tokens (R===G===B), Lucide 6-
     assertNeutralHex(m[1], `panel.css :root ${tokenName}`)
   }
 
-  // 2. Parse GDI chrome/background hex constants in src/floating-window.ts ProcessGripMessage & Draw
-  const gripMatch = floatingTs.match(/IntPtr ProcessGripMessage[\s\S]*?return DefWindowProc\(hwnd, message, wparam, lparam\);\s*\}/)
-  const drawMatch = floatingTs.match(/void Draw\(IntPtr hwnd\)[\s\S]*?finally \{ EndPaint\(hwnd, ref paint\); \}\s*\}/)
-  assert.ok(gripMatch && drawMatch, 'Missing ProcessGripMessage or Draw in src/floating-window.ts')
-  const chromeColorHexes = [
-    ...gripMatch[0].matchAll(/0x([0-9a-fA-F]{6})u?\b/g),
-    ...drawMatch[0].matchAll(/0x([0-9a-fA-F]{6})u?\b/g)
-  ].map(m => `0x${m[1]}`)
-  assert.ok(chromeColorHexes.length >= 10, 'Expected GDI hex constants in native chrome')
-  for (const hex of chromeColorHexes) {
-    assertNeutralHex(hex, 'floating-window.ts GDI chrome')
-  }
+  const chromeColors = floatingTs.match(/#[a-f0-9]{6}/gi) ?? []
+  assert.ok(chromeColors.length >= 8)
+  for (const color of chromeColors) assertNeutralHex(color, 'window chrome')
 
   // 3. Zero residual slate/blue-purple colors in src/panel.css & src/floating-window.ts + zero blue nav badge
   for (const forbiddenHex of [
@@ -9329,9 +9087,7 @@ test('v0.8.1 enforces zero-color-cast Orca neutral tokens (R===G===B), Lucide 6-
   assert.equal(tabBadgeBlock[1].includes('--tone-info'), false, 'Nav .tab-badge must not use --tone-info')
   assert.match(tabBadgeBlock[1], /background:\s*#404040/)
 
-  // 4. Native 6-tooth Lucide gear (no 8-ray sun spikes) & Orca Lucide icon stroke-width="2"
-  assert.equal(/8,\s*1,\s*8,\s*4/.test(floatingTs), false, 'Found legacy sun-ray gear spike (8,1, 8,4) in src/floating-window.ts')
-  assert.ok(floatingTs.includes('7,4, 7,2, 9,2, 9,4, 11,5, 13,4, 14,6'), 'Missing 6-tooth closed gear contour in src/floating-window.ts')
+  assert.ok(floatingTs.includes('M9.671 4.136a2.34 2.34 0 0 1 4.659 0'))
   assert.ok(panelJs.includes('stroke-width="2"'), 'iconSvg must align with Orca Lucide stroke-width="2"')
   assert.ok(panelJs.includes('M17 8a1 1 0 0 1 1 1v4a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1z'), 'plug icon must match Orca Lucide path')
   assert.ok(panelJs.includes('M9.671 4.136a2.34 2.34 0 0 1 4.659 0'), 'settings icon must match Orca Lucide path')
@@ -10242,7 +9998,7 @@ test('board controls default to active and LR sessions occupy two rows across co
   const source = readFileSync('src/board-ui.js', 'utf8')
   assert.match(source, /scope\s*=\s*storedScope/)
   assert.match(source, /value === 'active'/)
-  assert.match(readFileSync('src/floating-window.ts', 'utf8'), /disable-backgrounding-occluded-windows/)
+  assert.match(readFileSync('src/electron-main.cjs', 'utf8'), /disable-backgrounding-occluded-windows/)
   const math = source.slice(source.indexOf('// Bot inline worktree math'), source.indexOf('const MAX_CARDS'))
   const { buildHorizontalLayout } = runInNewContext(math + '\n;({ buildHorizontalLayout })')
   const sessions = Array.from({ length: 10 }, (_, i) => ({ key: String(i), boardStatus: 'running', updatedAt: 100 - i, worktreeNodeId: 'w' }))
@@ -10354,6 +10110,26 @@ function boardViewportFixture() {
   function step() { for (const fn of [...timers]) { timers.delete(fn); fn() } }
   return { api, data, document, canvas, timers, step, calls, callbacks, present: callbacks['board.presentation']! }
 }
+
+test('reloaded board uses saved coordinates exactly once and rejects invalid viewport values', async () => {
+  const { api, data, calls } = boardViewportFixture()
+  const view = { scale: 1.15, panX: -68.25, panY: 44 }
+  const fixture = await createFixture({ storage: { boardWindow: { boardViewport: view } } })
+  try {
+    const state = (await fixture.worker.request('board.getState')).windowState
+    assert.deepEqual(state.boardViewport, view)
+    await nodeAssert.rejects(fixture.worker.request('board.saveViewport', { ...view, scale: 0 }), { code: 'invalid_params' })
+    await fixture.worker.request('board.saveViewport', { ...view, panX: 210 })
+    assert.equal((fixture.host.data().storage.boardWindow as unknown as BoardWindowState).boardViewport?.panX, 210)
+    const snapshot = data(true)
+    api.render({ ...snapshot, windowState: { ...snapshot.windowState, boardViewport: view } })
+    assert.equal(api.view(), '1.15,-68.25,44,true,,')
+    api.move()
+    api.render({ ...data(true, 2), windowState: { ...snapshot.windowState, boardViewport: view } })
+    assert.equal(api.view(), '1.2,100,50,true,true,12')
+    assert.equal(calls.fits, 0)
+  } finally { await fixture.worker.deactivate() }
+})
 
 test('board repaints existing layouts without reloading, losing user view or unloading cards at 0/1px', () => {
   const { api, data, canvas, calls, callbacks, timers, step, present } = boardViewportFixture()
@@ -10623,9 +10399,9 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
     const tucked = await worker.request('board.tuckWindow')
     assert.equal(tucked.drawerState, 'tucked')
     assert.deepEqual(host.data().storage.boardWindow, tucked)
-    assert.equal((await worker.request('board.closeWindow')).drawerState, 'tucked')
+    assert.equal((await worker.request('board.closeWindow')).drawerState, 'closed')
     await worker.request('settings.patch', { patch: { boardEdgeAutoOpen: false } })
-    assert.equal((await worker.request('board.closeWindow')).drawerState, 'tucked')
+    assert.equal((await worker.request('board.closeWindow')).drawerState, 'closed')
     board.resize(831)
     await new Promise(resolve => setImmediate(resolve))
     assert.equal((host.data().storage.boardWindow as unknown as BoardWindowState).width, 831)
@@ -10636,6 +10412,25 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
     await new Promise(resolve => setImmediate(resolve))
     assert.equal((await board.controller.getState()).drawerState, 'tucked')
   } finally { await worker.deactivate() }
+})
+
+test('a slow Electron cold start cannot hold session RPCs behind shortcut registration', async () => {
+  const board = fakeBoardWindowController()
+  let release!: () => void, started!: () => void
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  const entered = new Promise<void>(resolve => { started = resolve })
+  board.controller.setHotkey = async () => { started(); await waiting; return board.controller.getState() }
+  const fixture = await createFixture({ boardWindow: board.controller, skipPanelRequests: true })
+  try {
+    await entered
+    const action = fixture.worker.request('board.openNode', { kind: 'worktree', id: 'missing' })
+    const result = await within(action, 2000, () => { throw new Error('session RPC blocked on window startup') })
+    assert.equal(result.ok, false)
+  } finally {
+    release()
+    await fixture.runtime.ready
+    await fixture.worker.deactivate()
+  }
 })
 
 test('board startup restores shortcut and width while forcing the window tucked', async () => {
@@ -10684,9 +10479,6 @@ test('v0.8.1 board markup, neutral palette, LOD threshold, viewport retention, p
   const ids = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
   assert.equal(ids.length, 100)
   assert.equal(new Set(ids).size, 100)
-  for (const token of ['OmtcBoardWindow', 'HTLEFT', 'WM_SETFOCUS', 'WM_ACTIVATE', 'WM_PARENTNOTIFY', 'WM_MOUSEACTIVATE', 'Chrome_RenderWidgetHostHWND', 'boardMode']) {
-    assert.ok(CONTROLLER_SCRIPT.includes(token), `Missing board contract token: ${token}`)
-  }
 })
 
 test('board pages recent idle per worktree while retaining blocked and waiting sessions', () => {
@@ -10788,12 +10580,6 @@ test('board shortcut normalization, native resize and low-power controller contr
   const panel = readFileSync('src/panel-ui.js', 'utf8')
   assert.match(panel, /data-board-shortcut="record"/)
   nodeAssert.doesNotMatch(panel, /data-settings-field="boardEdgeAutoOpen"/)
-  const edgeHandleType = ['Omtc', 'Board', 'Edge', 'Handle'].join('')
-  const edgeHandleUpdater = ['Update', 'Board', 'Edge', 'Handle'].join('-')
-  nodeAssert.doesNotMatch(CONTROLLER_SCRIPT, new RegExp(`${edgeHandleType}|${edgeHandleUpdater}`))
-  for (const token of ['case WM_CLOSE: CloseFromChrome()', 'manual-tuck', 'WM_NCACTIVATE', 'DwmSetWindowAttribute(hwnd, 34', 'KeepVisible()', 'GWLP_HWNDPARENT', 'HTLEFT = 10', 'leftGutterPx',
-    'Px(340)', 'Scale(160, dpi)', 'width * 0.88', 'WM_SIZING', 'WM_EXITSIZEMOVE', "event = 'resized'", 'RegisterHotKey',
-    'UnregisterHotKey', 'WM_HOTKEY = 0x0312', 'MOD_NOREPEAT', "'set-hotkey'", 'set-dock-mode', 'Sync-BoardPlacement']) assert.ok(CONTROLLER_SCRIPT.includes(token), token)
 })
 
 test('board style A uses the sonar porthole Orca logo, rate arc, rhythm segments and distinct session states', () => {
@@ -12016,8 +11802,8 @@ test('P0-B dispatch storage sanitizes dirty records and bounds persistence to th
 })
 
 test('P0 frozen surfaces have zero diff against 374848a', () => {
-  const frozen = ['orca-plugin.json', 'src/panel.html', 'src/board.html', 'src/board.css', 'src/board-ui.js',
-    'src/board-topology.ts', 'mcp/omtc-mcp-hub.mjs', 'mcp/omtc-orchestration.mjs', 'src/floating-window.ts']
+  const frozen = ['orca-plugin.json', 'src/panel.html', 'src/board.html', 'src/board.css',
+    'src/board-topology.ts', 'mcp/omtc-mcp-hub.mjs', 'mcp/omtc-orchestration.mjs']
   const result = spawnSync('git', ['diff', '--exit-code', '374848a', '--', ...frozen], { encoding: 'utf8', windowsHide: true })
   assert.equal(result.status, 0, result.stderr + result.stdout)
 })

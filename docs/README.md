@@ -154,7 +154,7 @@ omtc 是面向 Orca 的独立悬浮窗插件（沿用 `token-dispatch-console` �
 ## 核心业务能力（完整保留）
 
 1. **独立悬浮窗（单实例 Toggle · 无边框紧凑卡 · 坐标与置顶记忆）**：
-   - 点击右下角状态栏胶囊（`dispatch.toggleFloating`）单实例显隐独立悬浮窗，保留 `dispatch.refresh` 独立刷新命令；支持系统盘定位 Edge、按 SHA-256 缓存 PowerShell/C# 控制器程序集、拖动移动、上下边缘拉伸及显示器工作区校正。
+   - 点击右下角状态栏胶囊（`dispatch.toggleFloating`）切换独立悬浮窗，保留 `dispatch.refresh` 独立刷新命令。控制台与全局看板由同一进程托管，复用本机 Orca 的 Electron，详见[三端窗口宿主](omtc-electron-shell-cross-platform.md)。
 2. **内容占用剖析与全视图会话深链**：
    - 只读增量扫描本机 Claude、Codex 与 Antigravity 会话日志并合并 Orca 实时会话态；按 6 档深度画像（含巨型重刷雪球与重刷倍率、短轮巨载）、10 类研发任务场景与 7 类会话内部内容占用深度解剖，提取每场会话 Top 5 单次最高占用项并支持智能深链直达。
 3. **模型路由与编排注入**：

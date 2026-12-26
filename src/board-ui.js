@@ -1031,6 +1031,18 @@
     }, 50)
   }
 
+  let savedViewport, viewportTimer
+  function saveViewport() {
+    if (!window.__OMTC_FLOATING__ || !snapshot || fitPending) return
+    const next = { scale, panX, panY }
+    if (savedViewport && savedViewport.scale === scale && savedViewport.panX === panX && savedViewport.panY === panY) return
+    savedViewport = next
+    clearTimeout(viewportTimer)
+    viewportTimer = setTimeout(() => {
+      void plugin.request('board.saveViewport', next).catch(() => { if (savedViewport === next) savedViewport = undefined })
+    }, 100)
+  }
+
   function viewport() {
     if (!layout && snapshot) ensureLayout()
     if (!layout || boardHiddenByHost || document.hidden) return
@@ -1059,6 +1071,7 @@
     paintEdges(edgeTime())
     readout.value = Math.round(scale * 100) + '%'
     canvas.style.backgroundPosition = panX + 'px ' + panY + 'px'
+    saveViewport()
     applyHoverHighlight()
   }
 
@@ -1135,6 +1148,15 @@
   }
 
   function render(next) {
+    const view = next.windowState?.boardViewport
+    if (!snapshot && view && [view.scale, view.panX, view.panY].every(Number.isFinite)) {
+      scale = clamp(view.scale)
+      panX = view.panX
+      panY = view.panY
+      savedViewport = view
+      fitPending = false
+      userViewportDirty = true
+    }
     presentation(next, true)
     applySnapshotMeta(next)
     if (boardHiddenByHost || !canvasReady()) {

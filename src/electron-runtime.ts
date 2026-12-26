@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { constants, existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, constants, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, posix, sep, win32 } from 'node:path'
@@ -9,13 +9,49 @@ import { promisify } from 'node:util'
 const execute = promisify(execFile)
 const coreFiles = ['icudtl.dat', 'v8_context_snapshot.bin', 'resources.pak']
 const linuxNames = ['orca-ide', 'orca', 'Orca']
+const linuxPaths = [...linuxNames, 'resources/bin/orca-ide']
 const pathFor = (platform: NodeJS.Platform) => platform === 'win32' ? win32 : posix
 const cache = (env: NodeJS.ProcessEnv) => env.XDG_CACHE_HOME || posix.join(env.HOME || homedir(), '.cache')
+
+type LinuxGuiOptions = {
+  ppid?: number
+  uid?: number
+  read?: (file: string) => string
+  exists?: (file: string) => boolean
+}
+
+// Orca's trusted-worker allowlist drops display variables. Only borrow the nearest GUI session.
+export function mergeLinuxGuiEnv(base: NodeJS.ProcessEnv, {
+  ppid = process.ppid, uid = process.getuid?.(), read = file => readFileSync(file, 'utf8'), exists = existsSync
+}: LinuxGuiOptions = {}) {
+  const env = { ...base }
+  for (let i = 0; i < 12 && ppid > 1; i++) {
+    const dir = '/proc/' + ppid
+    try {
+      const entries = read(dir + '/environ').split('\0')
+      if (entries.some(entry => /^(DISPLAY|WAYLAND_DISPLAY)=./.test(entry))) {
+        for (const key of ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP', 'XDG_CACHE_HOME']) {
+          const entry = entries.find(item => item.startsWith(key + '='))
+          if (entry && env[key] === undefined) env[key] = entry.slice(key.length + 1)
+        }
+        break
+      }
+    } catch { /* A restricted environ can still have a readable PPid. */ }
+    try { ppid = Number(read(dir + '/status').match(/^PPid:\s*(\d+)/m)?.[1]) } catch { break }
+  }
+  const runtime = env.XDG_RUNTIME_DIR || (uid !== undefined && '/run/user/' + uid)
+  if (!env.WAYLAND_DISPLAY && !env.DISPLAY && runtime && exists(posix.join(runtime, 'wayland-0'))) {
+    env.XDG_RUNTIME_DIR = runtime
+    env.WAYLAND_DISPLAY = 'wayland-0'
+  }
+  return env
+}
 
 export function shellRoot(profile: string, env = process.env, platform = process.platform) {
   const path = pathFor(platform)
   const base = platform === 'win32' ? env.LOCALAPPDATA || path.join(env.USERPROFILE || homedir(), 'AppData', 'Local')
-    : platform === 'darwin' ? path.join(env.HOME || homedir(), 'Library', 'Caches') : cache(env)
+    : platform === 'darwin' ? path.join(env.HOME || homedir(), 'Library', 'Caches')
+    : cache(platform === 'linux' && !env.XDG_CACHE_HOME ? mergeLinuxGuiEnv(env) : env)
   return path.join(base, 'Orca', 'omtc-electron-shell', createHash('sha256').update(profile).digest('hex').slice(0, 24))
 }
 
@@ -36,7 +72,7 @@ export function orcaCandidates(env = process.env, platform = process.platform, e
     const appDir = env.APPDIR
     const roots = appDir && !appDir.includes('/.mount_') ? [appDir, ...extracted] : [...extracted, appDir]
     for (const dir of [...roots, '/opt/Orca', '/opt/orca-ide', '/opt/orca']) {
-      if (dir) for (const name of linuxNames) candidates.push(posix.join(dir, name))
+      if (dir) for (const name of linuxPaths) candidates.push(posix.join(dir, name))
     }
     candidates.push(executable)
   }
@@ -44,20 +80,30 @@ export function orcaCandidates(env = process.env, platform = process.platform, e
 }
 
 function list(dir: string) { try { return readdirSync(dir) } catch { return [] } }
-function isExecutable(file: string) {
-  try { const info = statSync(file); return info.isFile() && (process.platform === 'win32' || (info.mode & 0o111) !== 0) } catch { return false }
+function isExecutable(file: string, platform = process.platform) {
+  try { const info = statSync(file); return info.isFile() && (platform === 'win32' || (info.mode & 0o111) !== 0) } catch { return false }
+}
+function isElf(file: string) {
+  try {
+    const fd = openSync(file, 'r')
+    try {
+      const header = Buffer.alloc(4)
+      return readSync(fd, header, 0, 4, 0) === 4 && header.readUInt32BE() === 0x7f454c46
+    } finally { closeSync(fd) }
+  } catch { return false }
 }
 function extractedRoots(env: NodeJS.ProcessEnv) {
   const base = posix.join(cache(env), 'orca/appimage')
   return list(base).map(name => posix.join(base, name, 'squashfs-root'))
-    .filter(dir => isExecutable(posix.join(dir, 'resources/bin/orca-ide')))
+    .filter(dir => linuxPaths.some(name => isExecutable(posix.join(dir, name), 'linux')))
     .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)
 }
 
 // Electron 45's LoadAppPackage resolves app.asar before app and default_app.asar, even on macOS.
 // A positional argument is interpreted only by default_app.asar. Never spawn the IDE as a fallback.
-export function runtimeKind(file: string, platform = process.platform, exists = existsSync as (file: string) => boolean) {
+export function runtimeKind(file: string, platform = process.platform, exists = existsSync as (file: string) => boolean, elf = isElf) {
   const path = pathFor(platform), name = path.basename(file)
+  if (platform === 'linux' && !elf(file)) return
   const resources = platform === 'darwin' ? path.join(path.dirname(file), '../Resources') : path.join(path.dirname(file), 'resources')
   const packaged = exists(path.join(resources, 'app.asar')) || exists(path.join(resources, 'app/package.json'))
   if (platform !== 'win32' && !packaged && exists(path.join(resources, 'default_app.asar'))) return 'default'
@@ -71,15 +117,16 @@ export function runtimeKind(file: string, platform = process.platform, exists = 
   if (platform === 'win32' && /^orca\.exe$/i.test(name) || platform === 'linux' && linuxNames.includes(name)) return 'mirror'
 }
 
-export async function resolveOrcaExecutable(env = process.env, platform = process.platform) {
+export async function resolveOrcaExecutable(env = process.env, platform = process.platform, gui?: LinuxGuiOptions) {
+  if (platform === 'linux') env = mergeLinuxGuiEnv(env, gui)
   if (platform === 'linux' && !env.WAYLAND_DISPLAY && !env.DISPLAY) throw new Error('无图形显示环境，无法打开独立窗口')
   const candidates = orcaCandidates(env, platform, process.execPath, platform === 'linux' ? extractedRoots(env) : [])
   function find(paths: string[]) {
     for (let file of paths) {
-      if (!isExecutable(file)) continue
+      if (!isExecutable(file, platform)) continue
       try { file = realpathSync(file) } catch { continue }
       const kind = runtimeKind(file, platform)
-      if (kind) return { file, kind }
+      if (kind) return { file, kind, env }
     }
   }
   const installed = find(candidates)
@@ -106,7 +153,7 @@ export async function resolveOrcaExecutable(env = process.env, platform = proces
     const system = find(names)
     if (system) return system
     for (const file of names) {
-      if (!isExecutable(file)) continue
+      if (!isExecutable(file, platform)) continue
       const lib = join('/usr/lib', basename(file), 'electron')
       const aur = find([lib])
       if (aur) return aur
@@ -122,19 +169,40 @@ export function linuxSwitches(root: boolean, userNamespaces: boolean, suidHelper
 
 export function shellEnvironment(userData: string, source = process.env) {
   const env: NodeJS.ProcessEnv = { ...source, ORCA_USER_DATA_PATH: userData, OMTC_USER_DATA_DIR: userData }
-  for (const key of ['ELECTRON_RUN_AS_NODE', 'BUN_BE_BUN', 'ELECTRON_NO_ASAR', 'NODE_OPTIONS', 'NODE_PATH', 'ORCA_BYPASS_SINGLE_INSTANCE_LOCK']) delete env[key]
+  const appDir = source.APPDIR?.replace(/\/+$/, '')
+  for (const key of ['ELECTRON_RUN_AS_NODE', 'BUN_BE_BUN', 'ELECTRON_NO_ASAR', 'NODE_OPTIONS', 'NODE_PATH',
+    'ORCA_BYPASS_SINGLE_INSTANCE_LOCK', 'APPIMAGE', 'APPDIR', 'ARGV0', 'OWD', 'APPIMAGE_LIBRARY_PATH', 'LD_PRELOAD']) delete env[key]
+  for (const key of ['LD_LIBRARY_PATH', 'XDG_DATA_DIRS']) {
+    const paths = env[key]?.split(':').filter(dir => dir && !dir.startsWith('/tmp/.mount_') &&
+      !(appDir && (dir === appDir || dir.startsWith(appDir + '/'))))
+    if (paths?.length) env[key] = paths.join(':')
+    else delete env[key]
+  }
   return env
 }
 
+export function resolveMacHelperPrefix(contents: string, cfBundleName: string, listDir = list,
+  executable = (file: string) => isExecutable(file, 'darwin')) {
+  const frameworks = posix.join(contents, 'Frameworks')
+  const entries = listDir(frameworks)
+  // Electron's main delegate checks its product name, then CFBundleName. A stray Orca helper cannot satisfy either.
+  for (const prefix of new Set(['Electron', cfBundleName])) {
+    const helper = prefix + ' Helper'
+    if (prefix && entries.includes(helper + '.app') && executable(posix.join(frameworks, helper + '.app', 'Contents/MacOS', helper))) return prefix
+  }
+  throw new Error('缺少可执行的 Electron Helper.app 或 ' + cfBundleName + ' Helper.app，请检查原应用 Contents/Frameworks 和 CFBundleName')
+}
+
 export async function prepareLaunch(root: string, main: string) {
-  const { file, kind } = await resolveOrcaExecutable()
+  const { file, kind, env } = await resolveOrcaExecutable()
   const { exe, appDir } = await prepareElectronShell(root, file, main, link, kind)
   const userData = join(root, 'userData')
   const args = [...(kind === 'default' ? [appDir] : []), '--user-data-dir=' + userData, '--password-store=basic', '--use-mock-keychain']
-  if (process.platform === 'darwin' && kind === 'bundle') {
-    const plist = join(dirname(dirname(exe)), 'Info.plist')
-    const { stdout } = await execute('/usr/bin/plutil', ['-extract', 'CFBundleExecutable', 'raw', '-o', '-', plist], { timeout: 2000 })
-    if (stdout.trim() !== basename(exe)) throw new Error('Orca.app CFBundleExecutable 不匹配')
+  if (process.platform === 'darwin') {
+    const contents = dirname(dirname(exe)), plist = join(contents, 'Info.plist')
+    const field = async (key: string) => (await execute('/usr/bin/plutil', ['-extract', key, 'raw', '-o', '-', plist], { timeout: 2000 })).stdout.trim()
+    if (await field('CFBundleExecutable') !== basename(exe)) throw new Error('应用 CFBundleExecutable 不匹配')
+    resolveMacHelperPrefix(contents, await field('CFBundleName'))
   }
   if (process.platform === 'linux') {
     const helper = await stat(join(dirname(exe), 'chrome-sandbox')).catch(() => null)
@@ -142,7 +210,7 @@ export async function prepareLaunch(root: string, main: string) {
     const userns = await execute('unshare', ['-Ur', 'true'], { timeout: 2000 }).then(() => true, () => false)
     args.push(...linuxSwitches(process.getuid?.() === 0, userns, suid))
   }
-  return { exe, args, env: shellEnvironment(userData), appDir }
+  return { exe, args, env: shellEnvironment(userData, env), appDir }
 }
 
 // Run only after the new process owns the profile lock. Never follow framework directory links.

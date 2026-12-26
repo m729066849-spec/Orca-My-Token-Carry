@@ -370,6 +370,7 @@ async function createFixture(options?: {
   codexConfigPath?: string
   floating?: FloatingWindowController
   boardWindow?: BoardWindowController
+  windowRuntime?: main.WorkerDeps['windowRuntime']
   execBoardJson?: typeof runOrcaJson
   panelBridge?: ReturnType<typeof createPanelBridge>
   skipPanelRequests?: boolean
@@ -472,8 +473,10 @@ async function createFixture(options?: {
         botShareDataDir: analysisHome,
         orcaBotsDir,
         codexConfigPath,
-        floating: options?.floating ?? fakeFloatingController().controller,
+        floating: options?.floating ?? (options?.windowRuntime ? undefined : fakeFloatingController().controller),
         boardWindow: options?.boardWindow,
+        windowRuntime: options?.windowRuntime,
+        windowDataDir: options?.windowRuntime ? analysisHome : undefined,
         floatingHttpPort: 0,
         panelBridge: bridge,
         agyRetryDelayMs: options?.agyRetryDelayMs,
@@ -10243,6 +10246,30 @@ test('board RPC persists pin, focuses terminals and idle worktrees and tucks onl
   } finally { await worker.deactivate() }
 })
 
+test('worker activation, shortcut edits and session RPCs launch zero Electron processes', async () => {
+  let launches = 0, spawns = 0
+  const { worker, analysisHome } = await createFixture({
+    windowRuntime: {
+      async prepareLaunch() { launches++; throw new Error('unexpected launch') },
+      spawn() { spawns++; throw new Error('unexpected spawn') }
+    },
+    extraHistory: [history('no-window')], results: { 'terminal.focus': { focused: true } }, now: () => 5000
+  })
+  try {
+    const initial = await worker.request('board.getState')
+    assert.equal(initial.windowState.drawerState, 'tucked')
+    assert.equal(initial.windowState.handleArmed, false)
+    assert.equal(initial.globalSettings.boardShortcut, 'Alt+B')
+    const session = worker.request('board.openNode', { kind: 'session', key: 'codex:no-window' })
+    assert.equal((await within(session, 2000, () => { throw new Error('blocked') })).mode, 'focused_terminal')
+    await worker.request('settings.patch', { patch: { boardShortcut: 'Ctrl+Shift+F8' } })
+    assert.equal((await worker.request('settings.get')).globalSettings.boardShortcut, 'Ctrl+Shift+F8')
+    assert.equal(launches, 0)
+    assert.equal(spawns, 0)
+    assert.equal(existsSyncSafe(join(analysisHome, 'electron-shell')), false)
+  } finally { await worker.deactivate() }
+})
+
 test('a slow Electron cold start cannot hold session RPCs behind shortcut registration', async () => {
   const board = fakeBoardWindowController()
   let release!: () => void, started!: () => void
@@ -10252,6 +10279,7 @@ test('a slow Electron cold start cannot hold session RPCs behind shortcut regist
   const fixture = await createFixture({ boardWindow: board.controller, skipPanelRequests: true })
   try {
     await entered
+    await within(fixture.runtime.ready, 2000, () => { throw new Error('worker ready blocked on window startup') })
     const action = fixture.worker.request('board.openNode', { kind: 'worktree', id: 'missing' })
     const result = await within(action, 2000, () => { throw new Error('session RPC blocked on window startup') })
     assert.equal(result.ok, false)
@@ -10262,7 +10290,7 @@ test('a slow Electron cold start cannot hold session RPCs behind shortcut regist
   }
 })
 
-test('board startup restores shortcut and width while forcing the window tucked', async () => {
+test('board startup restores shortcut and width locally without sending a hide command', async () => {
   const board = fakeBoardWindowController()
   const { worker, host } = await createFixture({
     storage: {
@@ -10273,9 +10301,8 @@ test('board startup restores shortcut and width while forcing the window tucked'
   })
   try {
     await worker.request('board.getState')
-    for (let attempt = 0; attempt < 50 && !board.calls.tuck; attempt++) await new Promise(resolve => setTimeout(resolve, 10))
     assert.equal(board.calls.setHotkey, 1)
-    assert.ok(board.calls.tuck > 0)
+    assert.equal(board.calls.tuck, 0)
     assert.deepEqual(board.hotkey, { shortcut: 'Ctrl+Shift+F8', pinned: true, dockMode: 'horizontal', width: 812, height: 0 })
     assert.equal((await board.controller.getState()).visible, false)
     assert.equal((await board.controller.getState()).drawerState, 'tucked')

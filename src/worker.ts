@@ -30,7 +30,7 @@ import {
   floatingPrefs, initialFloatingState, resetFloatingPrefs, within,
   type BoardWindowController, type FloatingLayoutResetMode, type FloatingWindowController, type FloatingWindowSnapshot
 } from './floating-window'
-import { createWindowHost } from './window-host'
+import { createWindowHost, type WindowRuntime } from './window-host'
 import type { BoardQuery, BoardViewport, BoardWindowState } from './protocol'
 import { boardOnline, buildBoardTopology, type BoardTopologyInput } from './board-topology'
 import {
@@ -159,6 +159,7 @@ export type WorkerDeps = {
   boardWindow?: BoardWindowController
   floatingHttpPort?: number
   windowDataDir?: string
+  windowRuntime?: WindowRuntime
   panelBridge?: ReturnType<typeof createPanelBridge>
   agyRetryDelayMs?: number
   memoryManager?: MemoryManager
@@ -627,7 +628,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let botAvatarCatalog: Awaited<ReturnType<typeof readBotAvatarCatalog>> = { knownFolders: new Set(), byFolder: new Map<string, BotAvatarMetadata>() }
   let boardCacheFlight: Promise<void> | undefined
   function awaitBoardState(): BoardWindowState {
-    return { visible: false, drawerState: 'closed' as const, pinned: false, handleArmed: false, width: 0, height: 0, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, bounds: null }
+    return { visible: false, drawerState: 'tucked' as const, pinned: false, handleArmed: false, width: 0, height: 0, dockMode: 'horizontal', directionByMode: { horizontal: 'lr', vertical: 'lr' }, bounds: null }
   }
   function boardCacheFresh(maxAge: number) {
     return boardCache.worktreePs !== undefined && boardCache.workerList !== undefined && now() - boardCache.at <= maxAge
@@ -733,7 +734,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const windowHost = createWindowHost({
     getLaunchUrl: () => floatingHttp.launchUrl,
     getBoardState: () => boardWindowState,
-    getShortcut: () => globalSettings.boardShortcut,
+    runtime: deps.windowRuntime,
     dataDir: deps.windowDataDir,
     log: message => orca.log(message)
   })
@@ -776,11 +777,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (prefsChanged || changed) void persistBoardState()
     publishBoard()
   })
-  async function configureBoardHotkey(tuckOnStart = false) {
+  async function configureBoardHotkey() {
     if (signal.aborted || !boardWindow.setHotkey || (!deps.boardWindow && (deps.panelBridge || deps.floating) && !deps.windowDataDir)) return
-    await ensureFloatingStarted()
     await boardWindow.setHotkey(globalSettings.boardShortcut, boardWindowState.pinned, boardWindowState.dockMode ?? 'horizontal', boardWindowState.width ?? 0, boardWindowState.height ?? 0)
-    if (tuckOnStart && !boardWindowState.visible && !openingBoard) boardWindowState = await boardWindow.tuck()
   }
   let botSyncStatus: BotSyncStatus = { syncedBots: 0, totalBots: 0, watching: false, lastError: null }
   let committedBotText: string | null | undefined
@@ -3111,8 +3110,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
   })
 
-  // Reattach before a slow host refresh can exhaust the lease. Session actions must never wait for Chromium.
-  const windowReady = fastReady.then(() => configureBoardHotkey(true)).catch(error => {
+  // Restore tucked locally. Alt+B is registered on first window attach and released when the shell exits.
+  // A surviving shell can reattach during worker rotation without blocking session RPCs.
+  void fastReady.then(configureBoardHotkey).catch(error => {
     if (!signal.aborted) logError('看板快捷键启动', error)
   })
   const ready = hydrate.catch(error => {
@@ -3388,14 +3388,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (!boardCacheFresh(5000)) void refreshBoardCache(5000).then(publishBoard).catch(() => {})
     return { ...snapshot, ...presentation() }
   })
-  let openingBoard = false
   async function openBoard() {
     await ensureFloatingStarted()
-    openingBoard = true
-    try {
-      if (boardWindowState.pinned) await boardWindow.setPinned(true)
-      boardWindowState = await boardWindow.open()
-    } finally { openingBoard = false }
+    if (boardWindowState.pinned) await boardWindow.setPinned(true)
+    boardWindowState = await boardWindow.open()
     await persistBoardState()
     return boardWindowState
   }
@@ -3817,7 +3813,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let stopping: Promise<void> | undefined
   return {
     floatingHttp,
-    ready: Promise.all([ready, windowReady]).then(() => {}),
+    ready,
     dispose() {
       return stopping ??= (async () => {
         controller.abort()
@@ -3830,7 +3826,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             within(windowPersistence, 1200, () => {}),
             within(boardPersistence, 1200, () => {}),
             floatingHttp.close(),
-            boardWindow.dispose(),
+            within(boardWindow.dispose(), 1500, () => {}),
             botSync.close(),
             within(botShareController.dispose(), 1200, () => {}),
             within(mcpHubManager.handleWorkerDispose({ restoreImmediately: !globalSettings.mcpHubEnabled }), 1200, () => {})

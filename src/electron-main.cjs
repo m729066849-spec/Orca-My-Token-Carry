@@ -150,7 +150,7 @@ function createWindows({ BrowserWindow, screen, globalShortcut, session }, publi
     changed()
   }
   function create(item) {
-    const win = item.win = new BrowserWindow({ ...place(item), title: item.title, frame: false, show: false,
+    const win = item.win = new BrowserWindow({ ...place(item), title: item.title, frame: false, show: false, resizable: true,
       backgroundColor: '#171717', autoHideMenuBar: true, alwaysOnTop: item.pinned,
       minWidth: item === panel ? 480 : 340, minHeight: item === panel ? 520 : 240,
       webPreferences: { session: webSession, sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false }
@@ -294,7 +294,10 @@ function start(electron) {
   app.commandLine.appendSwitch('use-mock-keychain')
   if (process.platform === 'linux' && smallSharedMemory()) app.commandLine.appendSwitch('disable-dev-shm-usage')
   if (!app.requestSingleInstanceLock()) return app.quit()
+  // Occluded boards must keep painting. Hidden and minimized windows retain Chromium's normal throttling.
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+  const disabled = app.commandLine.getSwitchValue('disable-features').split(',').map(name => name.trim()).filter(Boolean)
+  app.commandLine.appendSwitch('disable-features', [...new Set([...disabled, 'HardwareMediaKeyHandling', 'MediaSessionService'])].join(','))
   app.on('window-all-closed', () => {}) // Global shortcut stays armed until shutdown or lease expiry.
   const ready = path.join(root, 'ready.json')
   app.whenReady().then(() => {

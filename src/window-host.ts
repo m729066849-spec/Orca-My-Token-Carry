@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
@@ -52,7 +52,7 @@ function connect(endpoint: Endpoint, apply: (state: Windows) => void, onClose: (
       socket.write(JSON.stringify({ ...data, id, cmd }) + '\n')
     })
   }
-  return { request, pid: endpoint.pid, close: () => socket.destroy() }
+  return { request, pid: endpoint.pid, shortcut: '', close: () => socket.destroy() }
 }
 
 export type WindowHost = {
@@ -61,20 +61,25 @@ export type WindowHost = {
   dispose(): Promise<void>
 }
 
+export type WindowRuntime = { prepareLaunch: typeof prepareLaunch; spawn: typeof spawn }
+
 export function createWindowHost(options: {
   getLaunchUrl(): string
   getBoardState(): BoardWindowState
-  getShortcut(): string
+  runtime?: WindowRuntime
   dataDir?: string
   assetDir?: string
   log?(message: string): void
 }): WindowHost {
   const root = options.dataDir ? join(options.dataDir, 'electron-shell') : shellRoot(resolvePluginDataPaths().dataDir)
   const metadata = join(root, 'ready.json')
+  const runtime = options.runtime ?? { prepareLaunch, spawn }
   const panelListeners = new Set<(e: FloatingControllerEvent) => void>()
   const boardListeners = new Set<(state: BoardWindowState) => void>()
   let panel = initialFloatingState(), board = options.getBoardState()
   let active: Channel | undefined, connecting: Promise<Channel> | undefined
+  let discovery: Promise<Channel | undefined> | undefined, handshake: Channel | undefined
+  let starting: ChildProcess | undefined, pendingShortcut = ''
   let retry: ReturnType<typeof setTimeout> | undefined, heartbeat: ReturnType<typeof setInterval> | undefined
   let stopped = false, stopping: Promise<void> | undefined, failures = 0
 
@@ -98,13 +103,17 @@ export function createWindowHost(options: {
     if (retry || stopped) return
     retry = setTimeout(() => {
       retry = undefined
-      void ensureConnected().catch(error => { options.log?.('omtc reconnect: ' + error.message); reconnect() })
+      void discover().catch(error => { options.log?.('omtc reconnect: ' + error.message); reconnect() })
     }, Math.min(10000, 500 * 2 ** Math.min(5, failures++)))
     retry.unref()
   }
-  async function discover(): Promise<Channel | undefined> {
+  function discover() {
+    return discovery ??= attachExisting().finally(() => { discovery = undefined })
+  }
+  async function attachExisting(): Promise<Channel | undefined> {
     let entry: Endpoint
     try { entry = JSON.parse(await readFile(metadata, 'utf8')) } catch { return }
+    if (stopped || active) return active
     if (entry?.protocol !== 1 || entry.userData !== join(root, 'userData') || !Number.isInteger(entry.port) ||
         entry.port < 1 || entry.port > 65535 || !/^[a-f0-9]{64}$/.test(entry.token)) return
     const current = connect(entry, apply, replaced => {
@@ -114,10 +123,16 @@ export function createWindowHost(options: {
       if (replaced) stopped = true
       else reconnect()
     })
+    handshake = current
     try { await current.request('hello', { token: entry.token }) } catch { current.close(); return }
+    finally { handshake = undefined }
+    if (stopped) { current.close(); return }
     active = current
     try {
-      await current.request('attach', { url: options.getLaunchUrl(), shortcut: options.getShortcut(), panel, board: options.getBoardState() })
+      current.shortcut = pendingShortcut
+      await current.request('attach', { url: options.getLaunchUrl(), shortcut: current.shortcut, panel, board: options.getBoardState() })
+      if (stopped) throw new Error('cancelled')
+      if (current.shortcut && !board.handleArmed) options.log?.('看板快捷键不可用 ' + current.shortcut)
       failures = 0
       heartbeat = setInterval(() => { void current.request('ping').catch(() => current.close()) }, 5000)
       heartbeat.unref()
@@ -126,26 +141,35 @@ export function createWindowHost(options: {
   }
   async function launch() {
     const existing = await discover()
-    if (existing) return existing
-    const { exe, args, env, appDir } = await prepareLaunch(root, join(resolvePanelAssetDir(options.assetDir), 'electron-main.cjs'))
     if (stopped) throw new Error('cancelled')
-    const child = spawn(exe, args, { env, detached: true, stdio: 'ignore', windowsHide: false })
+    if (existing) return existing
+    const { exe, args, env, appDir } = await runtime.prepareLaunch(root, join(resolvePanelAssetDir(options.assetDir), 'electron-main.cjs'))
+    if (stopped) throw new Error('cancelled')
+    const child = starting = runtime.spawn(exe, args, { env, detached: true, stdio: 'ignore', windowsHide: false })
     let failed: Error | undefined
     child.once('error', error => { failed = error })
     child.unref()
     const deadline = Date.now() + 60000
-    do {
-      await delay(75)
-      if (failed) throw failed
-      const channel = await discover()
-      if (channel) {
-        if (channel.pid === child.pid) void pruneRuntimes(root, appDir).catch(error => options.log?.('omtc cache: ' + error.message))
-        return channel
+    try {
+      while (Date.now() < deadline) {
+        if (stopped) throw new Error('cancelled')
+        await delay(75)
+        if (stopped) throw new Error('cancelled')
+        if (failed) throw failed
+        const channel = await discover()
+        if (stopped) throw new Error('cancelled')
+        if (channel) {
+          if (channel.pid === child.pid) void pruneRuntimes(root, appDir).catch(error => options.log?.('omtc cache: ' + error.message))
+          return channel
+        }
+        if (child.exitCode !== null) throw new Error('Electron shell exited before ready: ' + child.exitCode)
       }
-      if (child.exitCode !== null) throw new Error('Electron shell exited before ready: ' + child.exitCode)
-    } while (Date.now() < deadline)
-    child.kill()
-    throw new Error('window_host_start_timeout')
+      throw new Error('window_host_start_timeout')
+    } catch (error) {
+      if (!child.killed && child.exitCode === null) child.kill()
+      if (stopped) throw new Error('cancelled')
+      throw error
+    } finally { starting = undefined }
   }
   function ensureConnected() {
     if (stopped) return Promise.reject(new Error('cancelled'))
@@ -166,7 +190,8 @@ export function createWindowHost(options: {
       clearTimeout(retry)
       panelListeners.clear()
       boardListeners.clear()
-      await connecting?.catch(() => {})
+      handshake?.close()
+      if (starting && starting.exitCode === null) starting.kill()
       clearInterval(heartbeat)
       const current = active
       if (current) {
@@ -199,13 +224,17 @@ export function createWindowHost(options: {
       getState: async () => active ? boardAction('state') : board,
       afterJump: async () => options.getBoardState(),
       async setHotkey(shortcut) {
-        if (!shortcut && !active && !connecting && !await readFile(metadata).catch(() => null)) {
-          board = options.getBoardState()
-          return board
+        // Alt+B lives only in a running shell. A settings change can reattach, never launch one.
+        pendingShortcut = shortcut
+        if (stopped) return board
+        const current = await (connecting ?? active ?? discover())
+        if (!current || stopped) return options.getBoardState()
+        if (current.shortcut !== pendingShortcut) {
+          current.shortcut = pendingShortcut
+          await current.request('hotkey', { window: 'board', shortcut: pendingShortcut })
+          if (pendingShortcut && !board.handleArmed) options.log?.('看板快捷键不可用 ' + pendingShortcut)
         }
-        const state = await boardAction('hotkey', { shortcut })
-        if (shortcut && !state.handleArmed) options.log?.('看板快捷键不可用 ' + shortcut)
-        return state
+        return board
       },
       onEvent(fn) { boardListeners.add(fn); return () => boardListeners.delete(fn) }, dispose
     },

@@ -97,6 +97,8 @@ const STORAGE_LOGS = 'compactLogs'
 const STORAGE_COOLDOWNS = 'compactCooldowns'
 const STORAGE_ASSIST_AT = 'compactAssistAt'
 const STORAGE_DAILY_STAT = 'compactDailyStat'
+const STORAGE_COMPACT_DISPATCH = 'compactDispatchState'
+const MAX_COMPACT_DISPATCH_STATES = 500
 const STORAGE_ROUTES_MTIME = 'lastAgentRoutesMtimeMs'
 const STORAGE_FLOATING = 'floatingWindow'
 const STORAGE_BOARD = 'boardWindow'
@@ -114,6 +116,7 @@ const HIDDEN_REMOTE_REFRESH_MS = 45_000
 const VISIBLE_REMOTE_REFRESH_MS = 10_000
 const REMOTE_CONTEXT_TTL_MS = 600_000
 const REMOTE_OPEN_TURN_FRESH_MS = 600_000
+const AUTO_COMPACT_FRESH_WINDOW_MS = 30 * 60_000
 const REUSE_ALERT_THROTTLE_MS = 600_000
 const COMPACT_ASSIST_DETAIL = '请在原生 Chat 输入框粘贴 /compact 并回车执行压缩'
 
@@ -135,6 +138,15 @@ type HostAgent = HostResult<'agents.list'>['agents'][number]
 type Binding = { sessionId: string; workspaceId: string | null; hostId?: string | null; agent?: string; paneKey?: string }
 type ObservedBinding = Binding & { since: number }
 type CooldownRecord = { at: number; turns: number }
+type CompactDispatchState = {
+  phase: 'idle' | 'awaiting_progress' | 'suppressed_no_progress' | 'suppressed_terminal'
+  acceptedAt: number
+  acceptedTurns: number
+  acceptedContext: number | null
+  acceptedActivityAt: number
+  attempts: number
+  lastProgressKey: string
+}
 type HostSessionLink = { key: string; mode?: DeepLinkHistoryMode }
 export type WorkerDeps = {
   collectRemoteContexts?: typeof readRemoteContexts
@@ -329,6 +341,31 @@ function serializeCooldowns(map: Map<string, CooldownRecord>): JsonValue {
   return obj
 }
 
+function recentCompactDispatchStates(map: Map<string, CompactDispatchState>): Map<string, CompactDispatchState> {
+  return new Map([...map].sort((a, b) => b[1].acceptedAt - a[1].acceptedAt).slice(0, MAX_COMPACT_DISPATCH_STATES))
+}
+
+function normalizeCompactDispatchStates(raw: unknown): Map<string, CompactDispatchState> {
+  const map = new Map<string, CompactDispatchState>()
+  const nonnegative = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0
+  for (const [key, value] of Object.entries(object(raw))) {
+    const { phase, acceptedAt, acceptedTurns, acceptedContext, acceptedActivityAt, attempts, lastProgressKey } = object(value)
+    if (phase === 'idle') continue
+    map.set(key, { phase: 'suppressed_terminal', acceptedAt: nonnegative(acceptedAt) ? acceptedAt : 0, acceptedTurns: 0, acceptedContext: null,
+      acceptedActivityAt: 0, attempts: 2, lastProgressKey: '0|null|0' })
+    if (phase !== 'awaiting_progress' && phase !== 'suppressed_no_progress' && phase !== 'suppressed_terminal') continue
+    if (!nonnegative(acceptedAt) || !nonnegative(acceptedTurns) || !nonnegative(acceptedActivityAt) ||
+      (acceptedContext !== null && !nonnegative(acceptedContext)) || (attempts !== 1 && attempts !== 2) ||
+      typeof lastProgressKey !== 'string') continue
+    const prefix = `${acceptedTurns}|${acceptedContext ?? 'null'}|`
+    if (!lastProgressKey.startsWith(prefix) || !/^\d+(?:\.\d+)?$/.test(lastProgressKey.slice(prefix.length)) ||
+      !Number.isFinite(Number(lastProgressKey.slice(prefix.length)))) continue
+    map.set(key, { phase, acceptedAt, acceptedTurns, acceptedContext, acceptedActivityAt, attempts, lastProgressKey })
+  }
+  return recentCompactDispatchStates(map)
+}
+
 function compactCooldownRemaining(prior: CooldownRecord | undefined, turns: number, at: number, rule: Pick<CompactRule, 'cooldownMs' | 'cooldownTurns'>) {
   if (!prior) return
   const seconds = Math.max(0, Math.ceil((rule.cooldownMs - (at - prior.at)) / 1000))
@@ -491,6 +528,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   type DiscoveredHostAgent = HostAgent & { workspaceId?: string | null; hostId?: string | null; orcaSessionId?: string | null }
   let hostAgents: DiscoveredHostAgent[] = []
   let cliLiveAgents: LiveAgentInfo[] = []
+  const eventLiveAgents = new Map<string, LiveAgentInfo>()
   let observedLinks = new Map<string, SessionLink>()
   let botChats = new Map<string, BotChatInfo>()
   let injectionScopeIndex: InjectionScopeIndex = { byTerminal: new Map(), botSessionIds: new Set() }
@@ -501,7 +539,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let hostRevision = 0
   let remoteContexts = new Map<string, RemoteContext>()
   const remoteContextSeenAt = new Map<string, number>()
-  let remoteKnownSessions = new Map<string, { hostId: string; session: RemoteKnownSession }>()
+  const remoteKnownSessions = new Map<string, { hostId: string; session: RemoteKnownSession }>()
+  const dormantRemoteDiscoveries = new Map<string, boolean>()
   let remoteAutoCompactWindow = new Map<string, number>()
   let remoteContextFlight: Promise<void> | undefined
   let remoteContextTimer: ReturnType<typeof setInterval> | undefined
@@ -531,7 +570,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   const lastAgentState = new Map<string, string>()
   const activeEventSessions = new Set<string>()
-  const activityByKey = new Map<string, { lastTokens: number | null; lastTurns: number; lastUpdatedAt: number; lastActivityAt: number }>()
+  const lastLiveEvidenceAt = new Map<string, number>()
+  const activityByKey = new Map<string, { progressKey: string; lastActivityAt: number }>()
   const idleEvaluations = new Set<string>()
   const idleAttempts = new Map<string, string>()
   const dormantAtBoot = new Map<string, number>()
@@ -548,6 +588,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   let cooldowns = new Map<string, CooldownRecord>()
   let compactAssistAt = new Map<string, CooldownRecord>()
   let compactDailyStat = normalizeCompactDailyStat(null, now())
+  let compactDispatchStates = new Map<string, CompactDispatchState>()
   let compactPersistence = Promise.resolve()
   const inFlightCompact = new Set<string>()
 
@@ -899,11 +940,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }
 
   function updateStatus(): void {
-    let running = 0, needsCompactCount = 0
+    let running = 0
     for (const row of ledger) {
       if (row.botChatClosed || row.liveState === 'offline') continue
       if (row.isActivelyRunning || row.liveState === 'working' || row.liveState === 'blocked') running++
-      if (row.needsCompact) needsCompactCount++
     }
     const boardText = String(running)
     if (boardStatusKey !== boardText && orca.host.has('statusBar.update')) {
@@ -930,11 +970,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const status = floatingProgressVisible
       ? { text: 'omtc · 正在唤起悬浮窗…', tone: 'neutral' as const }
       : statusLine(highest, config)
-    const tooltip = `${status.text} · ${needsCompactCount} 个会话待 /compact · ` + compactAgents.map(agent => { const rule = rules()[agent]; return `${agent} ${rule.enabled ? tokenLabel(rule.maxContextTokens) + ' / ' + rule.maxTurnsInterval + '轮' : '已关闭'}` }).join(' · ') + ` · ${config.autoCompactEnabled ? '自动 /compact 开启' : '自动 /compact 关闭'}` + (config.botInjection.enabled ? ' · Bot 已同步 ' + botSyncStatus.syncedBots + '/' + botSyncStatus.totalBots : ' · Bot 注入已关闭') + (botSyncStatus.lastError ? ' · ' + botSyncStatus.lastError : '')
-    const key = `${needsCompactCount}|${tooltip}`
+    const activeCount = activeNeedsCompactCount()
+    const tooltip = `${status.text} · 活跃待压缩 ${activeCount} · ${globalSettings.historyWindowDays}天历史高水位 ${summary.overThresholdCount} · ` + compactAgents.map(agent => { const rule = rules()[agent]; return `${agent} ${rule.enabled ? tokenLabel(rule.maxContextTokens) + ' / ' + rule.maxTurnsInterval + '轮' : '已关闭'}` }).join(' · ') + ` · ${config.autoCompactEnabled ? '自动 /compact 开启' : '自动 /compact 关闭'}` + (config.botInjection.enabled ? ' · Bot 已同步 ' + botSyncStatus.syncedBots + '/' + botSyncStatus.totalBots : ' · Bot 注入已关闭') + (botSyncStatus.lastError ? ' · ' + botSyncStatus.lastError : '')
+    const key = `${activeCount}|${tooltip}`
     if (key !== statusKey && orca.host.has('statusBar.update')) {
       statusKey = key
-      void orca.host.call('statusBar.update', { id: 'dispatch-guard', icon: 'gauge', text: String(needsCompactCount), tone: status.tone, tooltip }).catch(error => {
+      void orca.host.call('statusBar.update', { id: 'dispatch-guard', icon: 'gauge', text: String(activeCount), tone: status.tone, tooltip }).catch(error => {
         if (!signal.aborted) logError('statusBar.update', error)
         if (statusKey === key) statusKey = ''
       })
@@ -1050,8 +1091,13 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         paneKey: null,
         terminalId,
         title: ha.title,
-        updatedAt: ha.stateStartedAt || now()
+        updatedAt: ha.stateStartedAt || 0
       })
+    }
+    for (const [key, agent] of eventLiveAgents) {
+      if (!isFreshActivity(agent.updatedAt)) continue
+      const existing = merged.get(key)
+      if (!existing || existing.updatedAt <= agent.updatedAt) merged.set(key, { ...existing, ...agent })
     }
     for (const [key, entry] of remoteKnownSessions) {
       if (merged.has(key) || remoteAliases.has(key)) continue
@@ -1059,14 +1105,17 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const agent = compactAgent(session.provider ?? '') ?? session.provider ?? 'unknown'
       const hostWorkspace = workspaces.find(workspace => workspace.id === session.workspaceId && workspace.hostId === hostId)
       const updatedAt = session.updatedAt ?? 0
-      const openFresh = session.turnState === 'open' && updatedAt > 0 && now() - updatedAt <= REMOTE_OPEN_TURN_FRESH_MS
+      const open = session.turnState === 'open'
+      const openFresh = open && isFreshActivity(updatedAt, now(), REMOTE_OPEN_TURN_FRESH_MS)
+      const settledFresh = !open && !dormantRemoteDiscoveries.get(key) && isFreshActivity(updatedAt)
       merged.set(key, {
+        liveSource: 'remote_known',
         orcaSessionId: session.sessionId,
         hostId,
         workspaceId: session.workspaceId ?? null,
         kind: 'chat',
         agent,
-        state: openFresh ? 'working' : 'done',
+        state: openFresh ? 'working' : settledFresh ? 'done' : 'offline',
         worktreeId: session.workspaceId ?? null,
         workspace: hostWorkspace?.name ?? hostWorkspace?.path ?? null,
         ...(hostWorkspace?.path ? { workspacePath: hostWorkspace.path } : {}),
@@ -1087,6 +1136,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
     const tuple = `${measurementsRevision}:${hostRevision}:${rulesRevision}:${globalSettingsRevision}`
     if (!force && lastPublishedTuple === tuple) {
+      reconcileIdleGates()
       void refreshRemoteContexts()
       return
     }
@@ -1192,7 +1242,16 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             if (JSON.stringify(priorKnown) !== JSON.stringify(nextKnown)) {
               metadataChanged = true
               for (const [key, entry] of priorKnown) if (remoteKnownSessions.get(key) === entry) remoteKnownSessions.delete(key)
-              for (const [key, entry] of nextKnown) remoteKnownSessions.set(key, entry)
+              for (const [key, entry] of nextKnown) {
+                const updatedAt = entry.session.updatedAt ?? 0
+                if (!dormantRemoteDiscoveries.has(key)) {
+                  dormantRemoteDiscoveries.set(key, !isFreshActivity(updatedAt, finishedAt))
+                }
+                if (entry.session.turnState === 'open' && isFreshActivity(updatedAt, finishedAt, REMOTE_OPEN_TURN_FRESH_MS)) {
+                  dormantRemoteDiscoveries.set(key, false)
+                }
+                remoteKnownSessions.set(key, entry)
+              }
             }
           }
           const collectIds = metadata ? new Set([...ids, ...metadata.knownSessions.map(session => session.sessionId)]) : ids
@@ -1372,12 +1431,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       for (const [key, persisted] of bootObservedPersisted) {
         const row = byKey.get(key)
         if (!row) continue
-        if (persisted < workerBootAt - skipWindowMs && isSafeIdle(row) && row.liveState !== 'working') {
-          const activity = activityByKey.get(key)
-          if (!activity || activity.lastActivityAt <= persisted) {
-            dormantAtBoot.set(key, persisted)
-          }
-        } else {
+        if (persisted < workerBootAt - skipWindowMs && !lastLiveEvidenceAt.has(key)) {
+          dormantAtBoot.set(key, persisted)
+        } else if (lastLiveEvidenceAt.has(key)) {
           dormantAtBoot.delete(key)
         }
       }
@@ -1632,13 +1688,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const success = serializeCooldowns(cooldowns)
     const assists = serializeCooldowns(compactAssistAt)
     const daily = compactDailyStat
+    const dispatch = Object.fromEntries(compactDispatchStates)
     compactPersistence = compactPersistence.then(async () => {
       if (signal.aborted) return
       await Promise.allSettled([
         orca.storage.set(STORAGE_LOGS, logs),
         orca.storage.set(STORAGE_COOLDOWNS, success),
         orca.storage.set(STORAGE_ASSIST_AT, assists),
-        orca.storage.set(STORAGE_DAILY_STAT, daily)
+        orca.storage.set(STORAGE_DAILY_STAT, daily),
+        orca.storage.set(STORAGE_COMPACT_DISPATCH, dispatch)
       ])
     })
     return compactPersistence
@@ -1681,7 +1739,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   function toSessionRow(row: LedgerSession): SessionRow {
     const { paneKey: _pk, durationMs: _duration, toolCalls: _calls,
       safePoint: _safe, pendingToolCalls: _pending, awaitingAgentReply: _awaiting, fileMtimeMs: _mtime,
-      claudeMessageUsage: _usage, ...rest } = row
+      claudeMessageUsage: _usage, liveSource: _source, liveActivityAt: _liveAt, transcriptActivityAt: _transcriptAt, ...rest } = row
     const rule = getRuleForAgent(rules(), row.agent)
     const idleMs = computeIdleMs(row)
     const idleGateEnabled = rule?.idleGateEnabled ?? false
@@ -1701,8 +1759,16 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const compactCapability = planCompact(row).transport === 'assist_copy_and_open' ? 'manual_slash_only' : 'auto_supported'
     const remaining = compactCooldownRemaining(cooldowns.get(row.key), row.turns, now(), effectiveCooldown(rule!))
     const base = { ...clean, compactCapability } as const
+    const phase = compactDispatchStates.get(row.key)?.phase
+    if (phase === 'suppressed_no_progress' || phase === 'suppressed_terminal') {
+      return { ...base, compactStatus: phase,
+        compactStatusDetail: phase === 'suppressed_no_progress' ? '水位未降，已熔断暂停重试' : '会话已离线或结束，已暂停自动重试' }
+    }
     if (!row.needsCompact) return { ...base, compactStatus: remaining ? 'dispatched' : 'waterline_ok' }
     const hardCapActive = Boolean(rule?.hardCapEnabled !== false && row.hardCapReached)
+    if (!hardCapActive && phase === 'awaiting_progress' && !compactDispatchAllowsRetry(row)) {
+      return { ...base, compactStatus: 'awaiting_progress', compactStatusDetail: '已下发，等待水位下降或新的对话轮次' }
+    }
     const reuseBypass = reusePending && isSafeIdle(row)
     if (hardCapActive || reuseBypass) {
       if (!isSafeIdle(row)) {
@@ -1714,6 +1780,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         return { ...base, compactStatus: 'manual_required', compactStatusDetail: hardCapActive ? '已触发硬顶 · 需手动复制 /compact 并跳转执行' : COMPACT_ASSIST_DETAIL }
       }
       const hardRemaining = hardCapActive && hardCapDebounceRemaining(row.key, now(), rule!)
+      if (!hardRemaining && phase === 'awaiting_progress' && !compactDispatchAllowsRetry(row)) {
+        return { ...base, compactStatus: 'awaiting_progress', compactStatusDetail: '已下发，等待水位下降或新的对话轮次' }
+      }
       return { ...base, compactStatus: 'pending_turn_end',
         compactStatusDetail: hardRemaining ? `硬顶冷却中，剩余 ${hardRemaining.seconds} 秒` : hardCapActive ? '已触发硬顶 · 安全点立即下发 /compact' : '高水位复用 · 安全点自动补压 /compact' }
     }
@@ -1833,6 +1902,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const plan = planCompact(row)
     inFlightCompact.add(key)
     try {
+      if (trigger === 'manual' && compactDispatchStates.delete(key)) {
+        idleAttempts.delete(key)
+        updateStatus()
+        bridge.events.emit('guard.changed', { revision: ++guardRevision })
+        await persistLogsAndCooldowns()
+      }
       if (plan.transport === 'assist_copy_and_open' || (trigger === 'auto' && rule && 'action' in rule && rule.action === 'remind')) {
         if (trigger === 'manual') {
           const opened = await openSession({ key }, requestSignal)
@@ -1892,7 +1967,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       }
       const entry = await recordCompact(row, trigger, plan.transport, command, ok, detail, undefined, undefined, reason)
       if (ok && trigger === 'auto') highWatermarkReusePending.delete(key)
-      if (ok && !retryOptions?.isAgyZeroSecRetry && agent === 'antigravity' && globalSettings.agyAutoRetryOnZeroSecFail && settingsCurrent()) {
+      if (ok && trigger === 'auto' && !retryOptions?.isAgyZeroSecRetry && agent === 'antigravity' && globalSettings.agyAutoRetryOnZeroSecFail && settingsCurrent()) {
         scheduleAgyZeroSecRetry(row, epoch, agentEpoch)
       }
       if (ok && trigger === 'auto' && settingsCurrent() && orca.host.has('notifications.show')) {
@@ -1921,7 +1996,15 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (signal.aborted) return
     if (ok) cooldowns.set(row.key, { at: ts, turns: row.turns })
     compactDailyStat = normalizeCompactDailyStat(compactDailyStat, ts)
-    if (ok && trigger === 'auto') compactDailyStat.autoOk++
+    if (ok && trigger === 'auto') {
+      compactDailyStat.autoOk++
+      compactDispatchStates.set(row.key, {
+        phase: 'awaiting_progress', acceptedAt: ts, acceptedTurns: row.turns, acceptedContext: row.currentContext,
+        acceptedActivityAt: currentActivityAt(row), attempts: (compactDispatchStates.get(row.key)?.attempts ?? 0) + 1,
+        lastProgressKey: compactProgressKey(row)
+      })
+      compactDispatchStates = recentCompactDispatchStates(compactDispatchStates)
+    }
     if (!ok && trigger === 'auto' && action === 'copy_and_paste') compactDailyStat.manualRemind++
     const entry = upsertCompactLog({
       id: `${ts}-${Math.random().toString(36).slice(2, 8)}`,
@@ -1941,6 +2024,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       ...(action ? { action, copyText: command } : {})
     })
     await persistLogsAndCooldowns()
+    updateStatus()
     return entry
   }
 
@@ -1965,17 +2049,84 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return row.safePoint && !activeEventSessions.has(row.key)
   }
 
+  function isFreshActivity(at: number, current = now(), window = AUTO_COMPACT_FRESH_WINDOW_MS): boolean {
+    return Number.isFinite(at) && at > 0 && current - at <= window
+  }
+
+  function currentActivityAt(row: LedgerSession): number {
+    if (row.liveSource === 'remote_known') return row.liveActivityAt
+    return Math.max(row.transcriptActivityAt, lastLiveEvidenceAt.get(row.key) ?? 0)
+  }
+
+  function hasFreshAutoEvidence(row: LedgerSession): boolean {
+    if (row.liveState === 'offline' || row.botChatClosed || !row.running) return false
+    const window = row.liveSource === 'remote_known' && row.liveState === 'working' ? REMOTE_OPEN_TURN_FRESH_MS : AUTO_COMPACT_FRESH_WINDOW_MS
+    return isFreshActivity(currentActivityAt(row), now(), window)
+  }
+
+  function observeWorking(row: LedgerSession, at: number): void {
+    if (!isFreshActivity(at) || at <= (lastLiveEvidenceAt.get(row.key) ?? 0)) return
+    lastLiveEvidenceAt.set(row.key, at)
+    dormantAtBoot.delete(row.key)
+    bootObservedPersisted.delete(row.key)
+    if (row.orcaSessionId && row.hostId && row.hostId !== 'local') {
+      dormantRemoteDiscoveries.set(hostSessionKey(row.orcaSessionId, row.hostId), false)
+    }
+  }
+
+  function compactProgressKey(row: LedgerSession): string {
+    return `${row.turns}|${row.currentContext ?? 'null'}|${row.lastAgentReplyAt ?? 0}`
+  }
+
+  function compactDispatchAllowsRetry(row: LedgerSession): boolean {
+    const state = compactDispatchStates.get(row.key)
+    if (!state || state.phase === 'idle') return true
+    if (state.phase !== 'awaiting_progress' || compactProgressKey(row) === state.lastProgressKey) return false
+    return state.attempts < 2 && row.turns > state.acceptedTurns
+  }
+
+  function trackCompactDispatchState(row: LedgerSession, at: number): boolean {
+    const state = compactDispatchStates.get(row.key)
+    if (!state) return false
+    const context = row.currentContext
+    if (context !== null && context < (row.effectiveMaxContext ?? config.maxContextTokens) &&
+      (state.acceptedContext === null || context < state.acceptedContext)) {
+      compactDispatchStates.delete(row.key)
+      idleAttempts.delete(row.key)
+      return true
+    }
+    if (state.phase === 'suppressed_no_progress') return false
+    const terminal = row.botChatClosed || row.liveState === 'offline' ||
+      (row.liveSource === 'remote_known' && !hasFreshAutoEvidence(row))
+    let phase = state.phase
+    if (terminal) phase = 'suppressed_terminal'
+    else if (phase === 'suppressed_terminal' && (lastLiveEvidenceAt.get(row.key) ?? 0) > state.acceptedAt) phase = 'awaiting_progress'
+    if (phase === 'awaiting_progress' && state.attempts >= 2 &&
+      (row.turns > state.acceptedTurns || at - state.acceptedAt >= HARD_CAP_DEBOUNCE_MAX_MS)) phase = 'suppressed_no_progress'
+    if (phase === state.phase) return false
+    compactDispatchStates.set(row.key, { ...state, phase })
+    return true
+  }
+
   function trackActivity(): void {
     const at = now()
+    let dispatchStateChanged = false
     for (const row of ledger) {
       const previous = activityByKey.get(row.key)
-      const persisted = persistedActivityAt(row)
-      const dormant = dormantAtBoot.get(row.key)
-      if (dormant !== undefined && (dormant !== persisted || row.liveState === 'working')) dormantAtBoot.delete(row.key)
-      if (row.liveState === 'working' || row.liveState === 'blocked') activeEventSessions.delete(row.key)
-      const changed = previous && (row.currentContext !== previous.lastTokens || row.turns !== previous.lastTurns ||
-        row.updatedAt !== previous.lastUpdatedAt || !isSafeIdle(row))
+      if (row.liveState === 'working' && (row.liveSource === 'host' ||
+        (row.liveSource === 'remote_known' && isFreshActivity(row.liveActivityAt, at, REMOTE_OPEN_TURN_FRESH_MS)))) {
+        observeWorking(row, row.liveActivityAt)
+      }
+      const persisted = currentActivityAt(row)
+      if (!bootObservedPersisted.has(row.key) && row.currentContext !== null && row.liveSource !== 'remote_known' &&
+        !isFreshActivity(persisted) && !lastLiveEvidenceAt.has(row.key)) {
+        dormantAtBoot.set(row.key, persisted)
+        bootObservedPersisted.set(row.key, persisted)
+      }
+      const progressKey = compactProgressKey(row)
+      const changed = previous && previous.progressKey !== progressKey
       if (changed) idleAttempts.delete(row.key)
+      if (trackCompactDispatchState(row, at)) dispatchStateChanged = true
       const wave = agyRetriedWaves.get(row.key)
       if (wave && (!row.needsCompact || row.turns > wave.baseTurns + 1 ||
           (row.currentContext !== null && row.currentContext < wave.baseContext * 0.9))) {
@@ -1983,9 +2134,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       }
       trackHighWatermarkReuse(row, at)
       activityByKey.set(row.key, {
-        lastTokens: row.currentContext, lastTurns: row.turns, lastUpdatedAt: row.updatedAt,
-        lastActivityAt: previous ? changed ? Math.max(previous.lastActivityAt, at) : previous.lastActivityAt
-          : Math.min(at, persisted)
+        progressKey, lastActivityAt: changed ? at : Math.min(at, Math.max(previous?.lastActivityAt ?? 0, persisted))
       })
     }
     for (const key of activityByKey.keys()) {
@@ -2003,6 +2152,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       agyRetryTimers.delete(key)
       agyRetriedWaves.delete(key)
     }
+    if (dispatchStateChanged) void persistLogsAndCooldowns()
   }
 
   function trackHighWatermarkReuse(row: LedgerSession, at: number): void {
@@ -2042,14 +2192,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     highWatermarkAlertTimers.set(key, timer)
   }
 
-  function persistedActivityAt(row: LedgerSession): number {
-    return Math.max(row.lastAgentReplyAt || 0, row.updatedAt || 0)
-  }
-
   function computeIdleMs(row: LedgerSession): number {
     const at = now()
     const memory = activityByKey.get(row.key)?.lastActivityAt ?? 0
-    const activeAt = Math.max(0, persistedActivityAt(row), memory)
+    const activeAt = Math.max(currentActivityAt(row), memory)
     const armedAt = row.ruleAgent && rules()[row.ruleAgent].idleGateEnabled ? idleArmedAtByAgent[row.ruleAgent] : 0
     return Math.max(0, at - Math.max(activeAt, armedAt))
   }
@@ -2071,20 +2217,31 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return 'normal'
   }
 
+  function hasAutoCompactJurisdiction(row: LedgerSession, agent: CompactAgent): boolean {
+    return !signal.aborted && config.autoCompactEnabled && row.ruleAgent === agent && rules()[agent].enabled &&
+      row.needsCompact && !isEngineNativeAuto(row) && hasFreshAutoEvidence(row) && !dormantAtBoot.has(row.key) &&
+      !((!row.hostId || row.hostId === 'local') && row.workspaceId && localIds.size && !localIds.has(row.workspaceId) && !row.botName) &&
+      Boolean(row.terminalId || row.orcaSessionId || row.botName)
+  }
+
+  function activeNeedsCompactCount(): number {
+    return ledger.filter(row => {
+      const phase = compactDispatchStates.get(row.key)?.phase
+      return phase !== 'suppressed_no_progress' && phase !== 'suppressed_terminal' &&
+        row.ruleAgent && hasAutoCompactJurisdiction(row, row.ruleAgent)
+    }).length
+  }
+
   function autoCompactRow(key: string, agent: CompactAgent, bypassCooldown = false): LedgerSession | undefined {
     const row = byKey.get(key)
     const rule = rules()[agent]
-    if (!row || row.ruleAgent !== agent || !config.autoCompactEnabled || !rule.enabled || signal.aborted ||
-      !row.needsCompact || row.botChatClosed || isEngineNativeAuto(row) || row.liveState === 'working' ||
-      ((!row.hostId || row.hostId === 'local') && row.workspaceId && localIds.size && !localIds.has(row.workspaceId) && !row.botName) ||
-      !(row.terminalId || row.orcaSessionId || row.botName)) return
+    if (!row || !config.autoCompactEnabled || !rule.enabled || !row.needsCompact ||
+      !compactDispatchAllowsRetry(row) || !hasAutoCompactJurisdiction(row, agent)) return
     const trigger = compactTriggerReason(row, rule)
     const hardCap = trigger === 'hard_cap'
-    const reuse = trigger === 'reuse_after_high_watermark'
-    if (!hardCap && !reuse && rule.idleGateEnabled && dormantAtBoot.has(key)) return
     if (!hardCap && !bypassCooldown && compactCooldownRemaining(cooldowns.get(key), row.turns, now(), effectiveCooldown(rule))) return
-    if (hardCap && !bypassCooldown && hardCapDebounceRemaining(key, now(), rule)) return
-    if ((hardCap || reuse) && !isSafeIdle(row)) return
+    if ((hardCap || compactDispatchStates.has(key)) && hardCapDebounceRemaining(key, now(), rule)) return
+    if (!isSafeIdle(row)) return
     return row
   }
 
@@ -2095,15 +2252,35 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   function reconcileIdleGates(): void {
     clearTimeout(idleTimer)
     idleTimer = undefined
-    if (signal.aborted || !hasScanned || scanning || idleEvaluations.size || !config.autoCompactEnabled) return
+    if (signal.aborted || !hasScanned || scanning || idleEvaluations.size) return
+    updateStatus()
     let nextWake = Infinity
+    const at = now()
     const staggerRemaining = Math.max(0, nextIdleDispatchAt - performance.now())
     for (const row of ledger) {
+      if (hasFreshAutoEvidence(row)) {
+        const window = row.liveSource === 'remote_known' && row.liveState === 'working' ? REMOTE_OPEN_TURN_FRESH_MS : AUTO_COMPACT_FRESH_WINDOW_MS
+        nextWake = Math.min(nextWake, currentActivityAt(row) + window + 1 - at)
+      }
+      const state = compactDispatchStates.get(row.key)
+      if (state?.phase === 'awaiting_progress' && state.attempts >= 2 && at - state.acceptedAt < HARD_CAP_DEBOUNCE_MAX_MS) {
+        nextWake = Math.min(nextWake, state.acceptedAt + HARD_CAP_DEBOUNCE_MAX_MS - at)
+      }
       const agent = row.ruleAgent
-      if (!agent || !row.running || inFlightCompact.has(row.key) || idleEvaluations.has(row.key)) continue
+      if (!agent || !hasAutoCompactJurisdiction(row, agent) || inFlightCompact.has(row.key) || idleEvaluations.has(row.key)) continue
       const rule = rules()[agent]
       const candidate = autoCompactRow(row.key, agent)
-      if (!candidate) continue
+      if (!candidate) {
+        if (compactDispatchAllowsRetry(row) && isSafeIdle(row)) {
+          const hardCap = compactTriggerReason(row, rule) === 'hard_cap'
+          const timeRemaining = (hardCap || state) && hardCapDebounceRemaining(row.key, at, rule)
+          const normalRemaining = !hardCap && compactCooldownRemaining(cooldowns.get(row.key), row.turns, at, effectiveCooldown(rule))
+          if (timeRemaining || (normalRemaining && !normalRemaining.turns)) {
+            nextWake = Math.min(nextWake, 1000 * Math.max(timeRemaining ? timeRemaining.seconds : 0, normalRemaining ? normalRemaining.seconds : 0))
+          }
+        }
+        continue
+      }
       const trigger = compactTriggerReason(candidate, rule)
       if (trigger === 'hard_cap' || trigger === 'reuse_after_high_watermark') {
         if (!isSafeIdle(row) || idleAttempts.get(row.key) === idleAttemptKey(row.key, agent)) continue
@@ -2121,10 +2298,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         nextWake = Math.min(nextWake, staggerRemaining)
         continue
       }
-      if (!rule.idleGateEnabled || !isSafeIdle(row) ||
+      if ((!rule.idleGateEnabled && row.liveSource !== 'remote_known') || !isSafeIdle(row) ||
         compactCooldownRemaining(compactAssistAt.get(row.key), row.turns, now(), effectiveCooldown(rule)) ||
         idleAttempts.get(row.key) === idleAttemptKey(row.key, agent)) continue
-      const remaining = rule.idleGateMinutes * 60_000 - computeIdleMs(row)
+      const remaining = rule.idleGateEnabled ? rule.idleGateMinutes * 60_000 - computeIdleMs(row) : 0
       const delay = Math.max(remaining, staggerRemaining)
       if (delay <= 0) {
         void evaluateAutoCompactForRow(row.key, agent)
@@ -2135,8 +2312,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (Number.isFinite(nextWake)) {
       idleTimer = setTimeout(() => {
         idleTimer = undefined
-        reconcileIdleGates()
-      }, Math.max(250, Math.min(30_000, nextWake)))
+        publish(true)
+      }, Math.max(250, nextWake))
       idleTimer.unref?.()
     }
   }
@@ -2151,7 +2328,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const rule = rules()[agent]
       const trigger = compactTriggerReason(row, rule)
       if (trigger === 'hard_cap' || trigger === 'reuse_after_high_watermark') return isSafeIdle(row) && row.running ? row : undefined
-      if (rule.idleGateEnabled && idleReady(row, rule)) return row
+      if (rule.idleGateEnabled ? idleReady(row, rule) : row.liveSource === 'remote_known') return row
     }
     if (!candidate() || idleEvaluations.has(key)) return
     idleEvaluations.add(key)
@@ -2189,30 +2366,17 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     const wsId = event.workspaceListId ?? event.workspaceId
     const initialRow = resolveSessionForEvent(event)
     if ((!initialRow?.hostId || initialRow.hostId === 'local') && wsId && localIds.size > 0 && !localIds.has(wsId) && !initialRow?.botName) return
-    if (initialRow?.ruleAgent && rules()[initialRow.ruleAgent].idleGateEnabled) {
-      await (scanDone ?? startScan())
-      const key = initialRow.key
-      const row = byKey.get(key)
-      const agent = row?.ruleAgent
-      if (row && agent && rules()[agent].idleGateEnabled &&
-          compactTriggerReason(row, rules()[agent]) !== 'normal' &&
-          !inFlightCompact.has(key) && lastAgentState.get(stateKey) !== 'working') {
-        const candidate = autoCompactRow(key, agent)
-        if (candidate) await dispatchCompact(candidate, 'auto')
-      }
-      reconcileIdleGates()
-      return
-    }
-
     if (!await (scanDone ?? startScan())) return
     await settingsQueue
     if (signal.aborted || !config.autoCompactEnabled || epoch !== masterEpoch) return
 
     const key = initialRow?.key ?? resolveSessionForEvent(event)?.key
     const agent = key ? byKey.get(key)?.ruleAgent : null
-    if (!key || !agent || rules()[agent].idleGateEnabled || epochs[agent] !== ruleEpoch[agent]) return
+    if (!key || !agent || epochs[agent] !== ruleEpoch[agent]) return
     const row = autoCompactRow(key, agent)
     if (!row || inFlightCompact.has(key) || lastAgentState.get(stateKey) === 'working') return
+    const rule = rules()[agent]
+    if (rule.idleGateEnabled && compactTriggerReason(row, rule) === 'normal' && !idleReady(row, rule)) return
     await dispatchCompact(row, 'auto')
   }
 
@@ -2533,9 +2697,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         if (!hasScanned) {
           const skipWindowMs = globalSettings.bootDormantSkipHours * 3_600_000
           for (const row of ledger) {
-            const persisted = persistedActivityAt(row)
+            if (row.liveSource === 'remote_known' || lastLiveEvidenceAt.has(row.key)) continue
+            const persisted = currentActivityAt(row)
             bootObservedPersisted.set(row.key, persisted)
-            if (persisted < workerBootAt - skipWindowMs && isSafeIdle(row) && row.liveState !== 'working') {
+            if (persisted < workerBootAt - skipWindowMs) {
               dormantAtBoot.set(row.key, persisted)
             }
           }
@@ -2737,6 +2902,35 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       return
     }
 
+    const priorRow = resolveSessionForEvent(event)
+    if (priorRow) {
+      const hostId = priorRow.hostId
+      const id = priorRow.orcaSessionId
+      const key = id ? hostSessionKey(id, hostId) : hostId && hostId !== 'local'
+        ? hostSessionKey(priorRow.sessionId, hostId) : `${hostId ?? ''}:terminal:${priorRow.terminalId ?? event.terminalId}`
+      eventLiveAgents.set(key, {
+        liveSource: 'host', orcaSessionId: id, nativeId: priorRow.sessionId, hostId,
+        workspaceId: priorRow.workspaceId, kind: priorRow.liveKind ?? (event.terminalId ? 'terminal' : 'chat'),
+        agent: priorRow.agent, state: event.state, worktreeId: priorRow.workspaceId, workspace: priorRow.workspace,
+        paneKey: event.paneKey ?? null, terminalId: priorRow.terminalId ?? event.terminalId ?? null,
+        title: priorRow.title, updatedAt: now()
+      })
+      liveChanged = true
+    }
+    if (priorRow && event.state === 'working' && prevState !== 'working') {
+      observeWorking(priorRow, now())
+    }
+    if (priorRow && (event.state === 'working' || event.state === 'blocked')) {
+      activeEventSessions.add(priorRow.key)
+    } else if (priorRow) {
+      activeEventSessions.delete(priorRow.key)
+    }
+    if (priorRow && prevState === 'working' && (event.state === 'done' || event.state === 'waiting')) {
+      const activity = activityByKey.get(priorRow.key)
+      if (activity) activity.lastActivityAt = Math.max(activity.lastActivityAt, now())
+      if (lastLiveEvidenceAt.has(priorRow.key)) lastLiveEvidenceAt.set(priorRow.key, now())
+    }
+
     bindingRevision++
     if (observedChanged && !liveChanged) {
       bindTerminals()
@@ -2749,14 +2943,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
     const row = resolveSessionForEvent(event)
     if (row && (event.state === 'working' || event.state === 'blocked')) {
-      if (event.state === 'working') dormantAtBoot.delete(row.key)
-      if (row.liveState !== 'working' && row.liveState !== 'blocked') activeEventSessions.add(row.key)
+      if (event.state === 'working' && prevState !== 'working') observeWorking(row, now())
+      activeEventSessions.add(row.key)
       trackActivity()
-      if (!liveChanged) bridge.events.emit('guard.changed', { revision: ++guardRevision })
-    } else if (row && activeEventSessions.delete(row.key)) {
-      const activity = activityByKey.get(row.key)
-      if (activity) activity.lastActivityAt = Math.max(activity.lastActivityAt, now())
-      idleAttempts.delete(row.key)
       if (!liveChanged) bridge.events.emit('guard.changed', { revision: ++guardRevision })
     }
     if (prevState === 'working' && (event.state === 'done' || event.state === 'waiting')) {
@@ -2852,7 +3041,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     })
   const fastReady = (async () => {
     const [
-      storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedMtime,
+      storedSettings, storedRules, storedLogs, storedCooldowns, storedAssistAt, storedDailyStat, storedDispatchStates, storedMtime,
       storedStageFence, storedPrompts, storedInjectionScope, storedWindow, storedBoard, storedGuardEnabled, storedCompactRules, storedRulesMigration, storedManaged, storedBot, storedHarness, storedGlobalSettings, storedMemory, storedMcpHub
     ] = await Promise.all([
       orca.settings.get().catch((): Record<string, JsonValue> => ({})),
@@ -2861,6 +3050,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       orca.storage.get(STORAGE_COOLDOWNS).catch(() => null),
       orca.storage.get(STORAGE_ASSIST_AT).catch(() => null),
       orca.storage.get(STORAGE_DAILY_STAT).catch(() => null),
+      orca.storage.get(STORAGE_COMPACT_DISPATCH).catch(() => null),
       orca.storage.get(STORAGE_ROUTES_MTIME).catch(() => null),
       orca.storage.get(STORAGE_STAGE_FENCE).catch(() => null),
       orca.storage.get(STORAGE_PROMPTS).catch(() => null),
@@ -2894,6 +3084,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     cooldowns = normalizeCooldowns(storedCooldowns)
     compactAssistAt = normalizeCooldowns(storedAssistAt)
     compactDailyStat = normalizeCompactDailyStat(storedDailyStat, now())
+    compactDispatchStates = normalizeCompactDispatchStates(storedDispatchStates)
     memoryManager.hydrate(storedMemory)
     if (typeof storedMtime === 'number' && Number.isFinite(storedMtime)) lastAgentRoutesMtimeMs = storedMtime
     lastSettingsGuard = storedSettings.autoCompactEnabled
@@ -3049,6 +3240,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       globalSettings,
       globalSettingsRevision,
       summary,
+      activeNeedsCompactCount: activeNeedsCompactCount(),
       botSync: botSyncStatus,
       sessions,
       totalMatches: filtered.length,
@@ -3361,18 +3553,21 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   bridge.rpc.register('guard.getState', async (): Promise<GuardState> => {
     await fastReady
     if (guardInitializationError) throw guardInitializationError
-    const waiting = (row: LedgerSession) => (row.liveState === 'waiting' || row.liveState === 'blocked') &&
+    const waiting = (row: LedgerSession) => hasFreshAutoEvidence(row) && (row.liveState === 'waiting' || row.liveState === 'blocked') &&
       Boolean(row.terminalId || row.orcaSessionId)
     const awaitingIdleGate = (row: LedgerSession) => Boolean(row.running && row.ruleAgent && rules()[row.ruleAgent].idleGateEnabled &&
       autoCompactRow(row.key, row.ruleAgent) && (row.liveState === 'done' || row.liveState === 'waiting'))
     const hardCapCooling = (row: LedgerSession) => {
-      if (!row.running || !row.hardCapReached || !row.needsCompact || !isSafeIdle(row)) return false
+      if (!hasFreshAutoEvidence(row) || !row.running || !row.hardCapReached || !row.needsCompact || !isSafeIdle(row)) return false
       const sessionRow = toSessionRow(row)
       return sessionRow.compactStatus === 'pending_turn_end' &&
         /硬顶.*冷却中/.test(String(sessionRow.compactStatusDetail || ''))
     }
+    const showOnline = (row: LedgerSession) => hasFreshAutoEvidence(row) && (
+      row.isActivelyRunning || awaitingIdleGate(row) || hardCapCooling(row) || (config.guardShowWaiting === true && waiting(row)) ||
+      (row.needsCompact && compactDispatchStates.has(row.key)))
     const onlineSessions = ledger
-      .filter(row => row.isActivelyRunning || awaitingIdleGate(row) || hardCapCooling(row) || (config.guardShowWaiting === true && waiting(row)))
+      .filter(showOnline)
       .sort((a, b) => b.waterlineRatio - a.waterlineRatio || b.updatedAt - a.updatedAt)
       .map(toSessionRow)
     return {
@@ -3389,8 +3584,9 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       },
       codexEngineSync: nativeState(),
       onlineSessions,
-      hiddenIdleCount: ledger.filter(row => !row.isActivelyRunning && !awaitingIdleGate(row) && !hardCapCooling(row) &&
-        (row.liveState === 'done' || row.liveState === 'offline' || row.liveState === null)).length,
+      activeNeedsCompactCount: activeNeedsCompactCount(),
+      hiddenIdleCount: ledger.filter(row => !hasFreshAutoEvidence(row) || (!showOnline(row) &&
+        (row.liveState === 'done' || row.liveState === 'offline' || row.liveState === null))).length,
       waitingCount: ledger.filter(waiting).length,
       compactDailyStat: normalizeCompactDailyStat(compactDailyStat, now()),
       compactLogs,

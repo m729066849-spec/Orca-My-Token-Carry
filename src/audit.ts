@@ -25,6 +25,7 @@ export type HistorySession = HostResult<'agent.listSessions'>['sessions'][number
 export type Workspace = HostResult<'workspace.list'>['workspaces'][number]
 
 export type LiveAgentInfo = {
+  liveSource?: 'host' | 'remote_known'
   orcaSessionId: string | null
   nativeId?: string
   hostId?: string | null
@@ -32,7 +33,7 @@ export type LiveAgentInfo = {
   placementCount?: number
   kind: 'chat' | 'terminal'
   agent: string
-  state: 'working' | 'blocked' | 'waiting' | 'done'
+  state: 'working' | 'blocked' | 'waiting' | 'done' | 'offline'
   worktreeId: string | null
   workspace: string | null
   workspacePath?: string
@@ -100,6 +101,9 @@ export type Measurement = TpsMetrics & {
 }
 
 export type LedgerSession = Omit<SessionRow, 'compactCapability' | 'compactStatus' | 'compactStatusDetail'> & {
+  liveSource: 'host' | 'remote_known' | 'bot' | null
+  liveActivityAt: number
+  transcriptActivityAt: number
   hostId: string | null
   workspaceId: string | null
   workspacePath: string | null
@@ -1361,7 +1365,7 @@ export function transcriptParser(agent: SourceAgent, fallbackId: string) {
         ...result,
         ...finishTps(),
         updatedAt: missingLatestTimestamp ? Math.max(result.updatedAt, fileMtimeMs) : result.updatedAt,
-        lastAgentReplyAt: lastAgentReplyAt || result.updatedAt || 0,
+        lastAgentReplyAt,
         pendingToolCalls: pendingToolIds.size,
         awaitingAgentReply,
         safePoint: pendingToolIds.size === 0 && !awaitingAgentReply,
@@ -1721,7 +1725,7 @@ export function assembleLedger(
 
     const orcaSessionId = link?.orcaSessionId ?? bot?.id ?? live?.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live?.paneKey)
     const liveKind = link?.kind ?? (bot ? 'chat' : live?.kind ?? null)
-    const running = bot ? !bot.chat.closed : Boolean(live || hist?.running)
+    const running = live?.state === 'offline' ? false : bot ? !bot.chat.closed : Boolean(live || hist?.running)
     const liveState = !live && !bot ? 'offline' : live?.state ?? 'done'
     const isActivelyRunning = Boolean(live && (live.state === 'working' ||
       (live.kind === 'terminal' && live.terminalId && live.state !== 'done')))
@@ -1751,8 +1755,12 @@ export function assembleLedger(
       ...(link ? { chatTabId: link.tabId } : {}),
       liveKind,
       liveState,
+      liveSource: live ? live.liveSource ?? 'host' : bot ? 'bot' : null,
+      liveActivityAt: live?.updatedAt ?? 0,
+      transcriptActivityAt: remote?.source === 'transcript' ? remote.updatedAt ?? 0
+        : Math.max(measurement?.lastAgentReplyAt ?? 0, measurement?.activeHopStartedAt ?? 0),
       isActivelyRunning,
-      lastAgentReplyAt: Math.max(measurement?.lastAgentReplyAt || measurement?.fileMtimeMs || aggregate?.updatedAt || 0, remote?.updatedAt ?? 0),
+      lastAgentReplyAt: measurement?.lastAgentReplyAt ?? 0,
       pendingToolCalls,
       awaitingAgentReply,
       safePoint,

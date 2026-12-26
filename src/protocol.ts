@@ -889,7 +889,8 @@ export type SessionRow = {
   windowTokens?: number
   highWatermarkReusePending?: boolean
   compactCapability: 'auto_supported' | 'engine_native_auto' | 'manual_slash_only'
-  compactStatus: 'waterline_ok' | 'pending_turn_end' | 'dispatched' | 'manual_required' | 'waiting_idle'
+  compactStatus: 'waterline_ok' | 'pending_turn_end' | 'dispatched' | 'manual_required' | 'waiting_idle' |
+    'awaiting_progress' | 'suppressed_no_progress' | 'suppressed_terminal'
   compactStatusDetail?: string
   idleMs?: number
   idleRequiredMs?: number
@@ -931,6 +932,7 @@ export type LedgerPage = {
   globalSettings: GlobalSettings
   globalSettingsRevision: number
   summary: Summary
+  activeNeedsCompactCount: number
   botSync?: BotSyncStatus
   sessions: SessionRow[]
   totalMatches: number
@@ -980,6 +982,7 @@ export type GuardState = {
     error?: string
   }
   onlineSessions: SessionRow[]
+  activeNeedsCompactCount: number
   hiddenIdleCount: number
   waitingCount: number
   compactDailyStat: CompactDailyStat

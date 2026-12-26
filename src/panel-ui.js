@@ -844,7 +844,7 @@ function refreshOverviewMemoryCapsule() {
 
 function renderTabBadges() {
   const guardBadge = $('#guard-alert-count')
-  const alerts = state.ledger?.summary?.overThresholdCount ?? 0
+  const alerts = state.guard?.activeNeedsCompactCount ?? state.ledger?.activeNeedsCompactCount ?? 0
   if (guardBadge) {
     guardBadge.textContent = String(alerts)
     guardBadge.classList.toggle('hidden', !alerts)
@@ -989,7 +989,7 @@ function renderOverview() {
         <span class="kpi-val">${s.sessionCount}</span>
       </div>
       <div class="kpi-box ${s.overThresholdCount > 0 ? 'alert' : ''}" data-quick-depth="over_threshold">
-        <span class="kpi-label">超限待压缩</span>
+        <span class="kpi-label">历史高水位</span>
         <span class="kpi-val ${s.overThresholdCount > 0 ? 'danger' : ''}">${s.overThresholdCount}</span>
       </div>
       <div class="kpi-box" data-quick-depth="mega_snowball">
@@ -3028,6 +3028,12 @@ function syncGuardTicker(rows) {
 
 function getGuardStatusMeta(row) {
   if (row?.effectiveGuardEnabled === false) return { status: 'waterline_ok', label: '已暂停 · 仅监测', dotClass: '', pillClass: 'pill-muted', detail: row.compactStatusDetail || '' }
+  if (row?.compactStatus === 'suppressed_no_progress' || row?.compactStatus === 'suppressed_terminal' || row?.compactStatus === 'awaiting_progress') {
+    const status = row.compactStatus
+    const label = status === 'suppressed_no_progress' ? '水位未降，已熔断暂停重试'
+      : status === 'suppressed_terminal' ? '会话已离线或结束，已暂停自动重试' : '已下发，等待压缩进展'
+    return { status, label, dotClass: '', pillClass: 'pill-muted', detail: row.compactStatusDetail || '' }
+  }
   if (row?.hardCapReached) {
     const hardCooling = /硬顶.*冷却中/.test(String(row.compactStatusDetail || ''))
     return {
@@ -3177,6 +3183,7 @@ function renderGuardTab() {
   )
   const allOnline = (g?.onlineSessions || []).filter(row =>
     row.isActivelyRunning || row.compactStatus === 'waiting_idle' || Boolean(row.idleBlockedReason) ||
+    row.compactStatus === 'awaiting_progress' || row.compactStatus === 'suppressed_no_progress' || row.compactStatus === 'suppressed_terminal' ||
     isHardCapCoolingRow(row) ||
     (showWaiting && (row.liveState === 'waiting' || row.liveState === 'blocked'))
   )
@@ -3188,13 +3195,14 @@ function renderGuardTab() {
   const shownWaitingCount = showWaiting
     ? online.filter(row => !row.isActivelyRunning && (row.liveState === 'waiting' || row.liveState === 'blocked')).length
     : 0
+  const activePendingLabel = `活跃待压缩 ${g?.activeNeedsCompactCount ?? state.ledger?.activeNeedsCompactCount ?? 0}`
   if (selectedAgent) {
     const selectedLabel = GUARD_LABELS[selectedAgent] || selectedAgent
-    $('#online-count-badge').textContent = `仅显示 ${selectedLabel} · ${online.length} 条（全部活跃 ${allOnline.length} · 已隐藏 ${hiddenIdleCount} 个闲置/历史）`
+    $('#online-count-badge').textContent = `仅显示 ${selectedLabel} · ${online.length} 条（全部活跃 ${allOnline.length} · 已隐藏 ${hiddenIdleCount} 个闲置/历史）· ${activePendingLabel}`
   } else {
     $('#online-count-badge').textContent = shownWaitingCount > 0
-      ? `活跃 ${online.length}（含 ${shownWaitingCount} 等待）· 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
-      : `活跃 ${online.length} · 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+      ? `活跃 ${online.length}（含 ${shownWaitingCount} 等待）· ${activePendingLabel} · 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
+      : `活跃 ${online.length} · ${activePendingLabel} · 已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
   }
 
   const waterList = $('#online-waterline-list')

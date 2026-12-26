@@ -470,7 +470,7 @@ async function createFixture(options?: {
         kernel,
         execBoardJson: options?.execBoardJson ?? (async () => ({ result: {} })),
         readSessionLinks: async () => options?.links ?? new Map(),
-        now: options?.now,
+        now: options?.now ?? (() => 10_000),
         analysisHome,
         botShareDataDir: analysisHome,
         orcaBotsDir,
@@ -1793,7 +1793,7 @@ test('auto compact respects idle transitions and cooldown while manual compact q
       paneKey: 'pane-hot',
       terminalId: 't-tui-hot',
       sessionId: 'tui-hot',
-      state: 'waiting',
+      state: 'done',
       receivedAt: clock + 500
     })
     assert.equal(host.callsOf('terminal.sendText').length, 1)
@@ -1814,7 +1814,7 @@ test('auto compact respects idle transitions and cooldown while manual compact q
       paneKey: 'pane-hot',
       terminalId: 't-tui-hot',
       sessionId: 'tui-hot',
-      state: 'waiting',
+      state: 'done',
       receivedAt: clock + 500
     })
     assert.equal(host.callsOf('terminal.sendText').length, 2)
@@ -1845,7 +1845,7 @@ test('auto compact respects idle transitions and cooldown while manual compact q
     assert.deepEqual(kernel.sentChats, [expected, expected])
 
     const guard = await worker.request('guard.getState')
-    assert.deepEqual(guard.onlineSessions, [])
+    assert.deepEqual(guard.onlineSessions.map(row => [row.key, row.compactStatus]), [['codex:tui-hot', 'awaiting_progress']])
     assert.equal(guard.compactLogs.filter(entry => entry.ok && entry.trigger === 'auto').length, 3)
     assert.equal(guard.compactLogs.filter(entry => entry.ok && entry.trigger === 'manual').length, 1)
     assert.equal(guard.compactDailyStat.autoOk, 3)
@@ -2907,13 +2907,13 @@ test('derives pending, manual, and dispatched guard statuses from channel and co
     await worker.emit('agent.status.changed', { ...event, state: 'working' })
     await worker.emit('agent.status.changed', { ...event, state: 'done' })
     const after = await worker.request('dispatch.get')
-    assert.equal(after.sessions.find(row => row.key === 'claude:auto')?.compactStatus, 'dispatched')
+    assert.equal(after.sessions.find(row => row.key === 'claude:auto')?.compactStatus, 'awaiting_progress')
     const status = await worker.request('guard.getState')
     assert.equal(status.compactLogs[0].detail, '已自动下发 /compact 指令（渠道已接收，当前轮收尾执行）')
     await worker.emit('agent.status.changed', { ...event, state: 'working' })
     const active = (await worker.request('guard.getState')).onlineSessions.find(row => row.key === 'claude:auto')!
-    assert.equal(active.compactStatus, 'pending_turn_end')
-    assert.ok(active.compactStatusDetail?.includes('180 秒 / 8 轮'))
+    assert.equal(active.compactStatus, 'awaiting_progress')
+    assert.ok(active.compactStatusDetail?.includes('等待水位下降'))
     contextTokens = 45_000
     await worker.emit('agent.status.changed', { ...event, state: 'done' })
     const cooled = (await worker.request('dispatch.get')).sessions.find(row => row.key === 'claude:auto')!
@@ -3642,15 +3642,15 @@ test('v0.4 master pauses every remembered client without changing any rule', asy
     assert.ok(statuses.some(status => /^\d+$/.test(status.text)))
     await fixture.worker.request('guard.rules.patch', { agent: 'antigravity', patch: { enabled: false } })
     await fixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { enabled: false } })
-    assert.ok((fixture.host.callsOf('statusBar.update') as Array<{ tooltip?: string }>).some(status => String(status.tooltip).includes('0 个会话待 /compact')))
+    assert.ok((fixture.host.callsOf('statusBar.update') as Array<{ tooltip?: string }>).some(status => String(status.tooltip).includes('活跃待压缩 0')))
   } finally { await fixture.worker.deactivate() }
 })
 
 test('v0.4 success cooldowns isolate each session and use that client time and turn requirements', async () => {
   let clock = 1000000, turns = 10
   const rules = immediateTestRules()
-  rules.claude.cooldownMs = 1000; rules.claude.cooldownTurns = 2
-  rules.antigravity.cooldownMs = 5000; rules.antigravity.cooldownTurns = 1
+  rules.claude.cooldownMs = 61_000; rules.claude.cooldownTurns = 2
+  rules.antigravity.cooldownMs = 120_000; rules.antigravity.cooldownTurns = 1
   const rows = () => [measured('same', { agent: 'claude', currentContext: 350000, turns }), measured('other', { agent: 'claude', currentContext: 350000, turns }), measured('same', { agent: 'antigravity', currentContext: 350000, turns })]
   const agents = [
     { agent: 'claude', sessionId: 'same', terminalId: 't-claude-same', title: 'one', state: 'done', stateStartedAt: 1 },
@@ -3675,11 +3675,11 @@ test('v0.4 success cooldowns isolate each session and use that client time and t
     await turn('claude', 'same')
     await turn('antigravity', 'same')
     assert.equal(fixture.host.callsOf('terminal.sendText').length, 3)
-    clock += 501
+    clock += 60_501
     await turn('claude', 'same')
     await turn('antigravity', 'same')
     assert.equal(fixture.host.callsOf('terminal.sendText').length, 4)
-    clock += 4000
+    clock += 60_000
     await turn('antigravity', 'same')
     assert.equal(fixture.host.callsOf('terminal.sendText').length, 5)
     const cooldowns = fixture.host.data().storage.compactCooldowns as Record<string, unknown>
@@ -4022,7 +4022,7 @@ test('v0.5.1 indexed activity resets silence and a verification scan rechecks ru
   const row = async () => (await worker.request('dispatch.get')).sessions.find(item => item.key === 'claude:idle-race')!
   try {
     await waitForFixture(async () => Boolean(await row()), 'The initial ledger row is missing')
-    for (const change of [{ currentContext: 61_000 }, { turns: 61 }, { updatedAt: clock + 1 }]) {
+    for (const change of [{ currentContext: 61_000 }, { turns: 61 }, { lastAgentReplyAt: clock + 30_000 }]) {
       clock += 10_000
       assert.equal((await row()).idleMs, 10_000)
       measurement = { ...measurement, ...change }
@@ -5037,7 +5037,10 @@ test('v0.5.5 cold start skips dormant tabs and releases them on new activity', a
     assert.equal((await worker.request('dispatch.get')).scanning, false)
     assert.equal(host.callsOf('terminal.sendText').length, 0)
 
+    const event = { workspaceId: 'local', paneKey: 'dormant-tab', terminalId: 't-dormant-tab', sessionId: 'dormant-tab', receivedAt: clock }
+    await worker.emit('agent.status.changed', { ...event, state: 'working' })
     measurement = { ...measurement, updatedAt: clock, lastAgentReplyAt: clock }
+    await worker.emit('agent.status.changed', { ...event, state: 'done' })
     await worker.request('dispatch.refresh')
     await waitForFixture(async () => (await worker.request('dispatch.get')).sessions[0]?.compactStatus === 'waiting_idle', 'Activity did not rearm the dormant tab')
     clock += 60_000
@@ -5949,7 +5952,7 @@ test('v0.6.1 scanIntervalMs 2/3-arg modes, historyWindowDays physical disk trunc
   }
 })
 
-test('v0.6.1 agyAutoRetryOnZeroSecFail retries once on unchanged idle peak and never retries when dropped, busy, disabled, or repeated', async () => {
+test('v0.6.1 agyAutoRetryOnZeroSecFail obeys progress suppression when unchanged, dropped, busy, disabled, or repeated', async () => {
   const rules = immediateTestRules()
   // Case 1: unchanged idle Antigravity session auto-retries exactly once per wave
   {
@@ -5981,15 +5984,14 @@ test('v0.6.1 agyAutoRetryOnZeroSecFail retries once on unchanged idle peak and n
       await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
       assert.equal(fixture.kernel.sentChats.length, 1)
 
-      await waitForFixture(() => fixture.kernel.sentChats.length === 2, 'AGY 0s auto-retry did not trigger')
-      const logs = (await fixture.worker.request('guard.getState')).compactLogs
-      assert.ok(logs.some(item => item.detail.includes('Antigravity 0s 未生效自动补发 /compact')))
+      await delay(100)
+      assert.equal(fixture.kernel.sentChats.length, 1)
 
       // Same peak must never trigger a second auto-retry loop
       await fixture.worker.request('session.sendCompact', { key: `antigravity:${native}` })
-      assert.equal(fixture.kernel.sentChats.length, 3)
+      assert.equal(fixture.kernel.sentChats.length, 2)
       await delay(100)
-      assert.equal(fixture.kernel.sentChats.length, 3)
+      assert.equal(fixture.kernel.sentChats.length, 2)
     } finally {
       await fixture.worker.deactivate()
     }
@@ -11042,7 +11044,8 @@ test('remote context ledger uses transcript truth and the configured Claude 800k
     assert.equal(row.peakContext, used)
     assert.equal(row.needsCompact, used >= 800_000)
     assert.equal(row.waterlineRatio, Number((used / 800_000).toFixed(3)))
-    assert.equal(row.lastAgentReplyAt, 5000)
+    assert.equal(row.transcriptActivityAt, 5000)
+    assert.equal(row.lastAgentReplyAt, 0)
     assert.equal(row.estimatedTurns, true)
   }
   const [missing] = assembleLedger([], workspaces, [], [], [agent], configDefaults)
@@ -11192,7 +11195,7 @@ test('small window protection clamps thresholds only for known <1M windows and n
   assert.equal(evalSmall.effectiveHardCap, 115200)
 })
 
-test('double threshold gate: hard cap bypasses idle/cooldown/dormant but never unsafe points and stays debounced', async () => {
+test('double threshold gate: hard cap bypasses idle/cooldown at fresh safe points and stays debounced', async () => {
   let clock = 1_000_000
   const rules = structuredClone(DEFAULT_RULES)
   rules.claude.idleGateMinutes = 5
@@ -11742,4 +11745,279 @@ test('RO4: hard-cap debounce cooling safe-point row passes guard.getState and re
     assert.equal(guardHtml.includes('硬顶 · 已自动下发 /compact'), false)
     assert.equal(guardHtml.includes('Claude Ordinary Idle'), false)
   } finally { await fixture.worker.deactivate() }
+})
+
+test('P0-A cold local Claude and Antigravity require real working evidence for normal and hard-cap dispatch', async () => {
+  for (const agent of ['claude', 'antigravity'] as const) {
+    for (const hard of [false, true]) {
+      let clock = 20_000_000
+      const oldReply = clock - 3 * 3_600_000
+      let updatedAt = oldReply
+      let lastAgentReplyAt = oldReply
+      const id = agent + '-cold-' + hard
+      const rules = structuredClone(DEFAULT_RULES)
+      rules[agent].idleGateEnabled = false
+      const raw = () => [measured(id, { agent, currentContext: hard ? 250_000 : 160_000,
+        updatedAt, lastAgentReplyAt })]
+      const fixture = await createFixture({ now: () => clock, raw: raw(), onScan: raw,
+        storage: { compactRulesByAgent: rules } })
+      try {
+        assert.equal(fixture.host.callsOf('terminal.sendText').length, 0)
+        assert.equal((await fixture.worker.request('guard.getState')).activeNeedsCompactCount, 0)
+        updatedAt = clock
+        await fixture.worker.request('dispatch.refresh')
+        assert.equal(fixture.host.callsOf('terminal.sendText').length, 0)
+        assert.equal((await fixture.worker.request('guard.getState')).onlineSessions.length, 0)
+        lastAgentReplyAt = clock
+        await fixture.worker.request('dispatch.refresh')
+        await fixture.worker.request('settings.patch', { patch: { bootDormantSkipHours: 100 } })
+        assert.equal(fixture.host.callsOf('terminal.sendText').length, 0)
+        assert.equal((await fixture.worker.request('guard.getState')).activeNeedsCompactCount, 0)
+        const event = { workspaceId: 'local', terminalId: 't-' + id, paneKey: id, sessionId: id }
+        await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+        clock += 1
+        await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+        await waitForFixture(() => fixture.host.callsOf('terminal.sendText').length === 1, 'real safe point dispatched once')
+        clock += 181_000
+        updatedAt = clock
+        await fixture.worker.request('dispatch.refresh')
+        assert.equal(fixture.host.callsOf('terminal.sendText').length, 1)
+        clock += 30 * 60_000 + 1
+        updatedAt = clock
+        await fixture.worker.request('dispatch.refresh')
+        assert.equal((await fixture.worker.request('guard.getState')).onlineSessions.length, 0)
+        assert.equal(fixture.host.callsOf('terminal.sendText').length, 1)
+      } finally { await fixture.worker.deactivate() }
+    }
+  }
+})
+
+test('P0-A remote known sessions admit fresh settled safe points and fresh open turns with real live priority', async () => {
+  let clock = 20_000_000
+  const hostId = 'runtime:freshness'
+  const discoveredAt = clock
+  let reviveStale = false
+  const known = () => [
+    { sessionId: 'settled-old', updatedAt: reviveStale ? clock : discoveredAt - 1_800_001, turnState: 'settled' },
+    { sessionId: 'settled-missing', turnState: 'settled' },
+    { sessionId: 'settled-fresh', updatedAt: discoveredAt - 1000, turnState: 'settled' },
+    { sessionId: 'open-fresh', updatedAt: discoveredAt - 1000, turnState: 'open' },
+    { sessionId: 'live-working', updatedAt: discoveredAt - 1000, turnState: 'settled' }
+  ].map(row => ({ ...row, provider: 'claude', workspaceId: 'fresh-remote' }))
+  const fixture = await createFixture({ now: () => clock,
+    workspaces: [...workspaces, { id: 'fresh-remote', hostId, path: '/srv/fresh', kind: 'folder', branch: null, name: 'fresh' }],
+    liveAgents: [{ ...liveChat('live-working', 'claude'), hostId, workspaceId: 'fresh-remote', updatedAt: discoveredAt }],
+    collectRemoteContexts: async () => {
+      const map: RemoteContexts = new Map(known().map(row => [hostId + '|' + row.sessionId,
+        { currentContext: 250_000, updatedAt: clock, source: 'transcript' as const }]))
+      map.metadata = new Map([[hostId, { knownSessions: known() }]])
+      return map
+    }, storage: { compactRulesByAgent: structuredClone(DEFAULT_RULES) }
+  })
+  try {
+    await waitForFixture(() => fixture.kernel.sentChats.length === 1, 'fresh settled session dispatched')
+    const rows = (await fixture.worker.request('dispatch.get')).sessions
+    for (const id of ['settled-old', 'settled-missing']) {
+      const row = rows.find(row => row.orcaSessionId === id)!
+      assert.equal(row.running, false)
+      assert.equal(row.liveState, 'offline')
+    }
+    assert.equal(rows.find(row => row.orcaSessionId === 'open-fresh')!.liveState, 'working')
+    assert.equal(rows.find(row => row.orcaSessionId === 'live-working')!.liveState, 'working')
+    assert.match(fixture.kernel.sentChats[0].id, /settled-fresh/)
+    reviveStale = true
+    clock += 181_000
+    await fixture.worker.request('dispatch.refresh')
+    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions
+      .find(row => row.orcaSessionId === 'settled-old')?.updatedAt === clock, 'known metadata refreshed')
+    assert.equal((await fixture.worker.request('dispatch.get')).sessions.find(row => row.orcaSessionId === 'settled-old')!.running, false)
+    assert.equal(fixture.kernel.sentChats.length, 1)
+    const guard = await fixture.worker.request('guard.getState')
+    assert.equal(guard.onlineSessions.some(row => row.orcaSessionId === 'settled-old' || row.orcaSessionId === 'settled-missing'), false)
+    assertJsonResponse(guard)
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('P0-A Bot Home freshness matches event and idle entry gates while bypassing workspace membership', async () => {
+  for (const idleGateEnabled of [false, true]) {
+    let clock = 20_000_000
+    const replyAt = clock - 3 * 3_600_000
+    const id = 'bot-cold-' + idleGateEnabled
+    const home = 'folder:' + id
+    const rules = structuredClone(DEFAULT_RULES)
+    rules.claude.idleGateEnabled = idleGateEnabled
+    rules.claude.idleGateMinutes = 0
+    const raw = () => [measured(id, { agent: 'claude', currentContext: 250_000, updatedAt: clock, lastAgentReplyAt: replyAt })]
+    const fixture = await createFixture({ now: () => clock, raw: raw(), onScan: raw,
+      links: new Map([[id, chatLink(home, id, { workspaceId: home })]]),
+      botChats: new Map([[home, { id: home, botName: 'FreshBot', title: 'Home', closed: false, home: true, agent: 'claude' }]]),
+      storage: { compactRulesByAgent: rules } })
+    try {
+      assert.equal(fixture.kernel.sentChats.length, 0)
+      assert.equal((await fixture.worker.request('guard.getState')).activeNeedsCompactCount, 0)
+      const event = { workspaceId: home, paneKey: 'structured-agent-session-' + home, sessionId: id }
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+      clock += 1
+      await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+      await waitForFixture(() => fixture.kernel.sentChats.length === 1, 'fresh Bot Home safe point')
+      clock += 181_000
+      await fixture.worker.request('dispatch.refresh')
+      assert.equal(fixture.kernel.sentChats.length, 1)
+    } finally { await fixture.worker.deactivate() }
+  }
+})
+
+test('P0-B unchanged hard-cap progress survives timestamp jitter and time debounce until waterline drops', async () => {
+  let clock = 20_000_000, updatedAt = clock, context = 250_000, turns = 12
+  const replyAt = clock
+  const key = 'claude:stable-hard'
+  const raw = () => [measured('stable-hard', { agent: 'claude', currentContext: context, turns, updatedAt, lastAgentReplyAt: replyAt })]
+  const fixture = await createFixture({ now: () => clock, raw: raw(), onScan: raw, storage: { compactRulesByAgent: structuredClone(DEFAULT_RULES) } })
+  try {
+    await waitForFixture(() => fixture.host.callsOf('terminal.sendText').length === 1, 'initial hard cap accepted')
+    for (let attempt = 0; attempt < 4; attempt++) {
+      clock += 181_000
+      updatedAt = clock
+      await fixture.worker.request('dispatch.refresh')
+      assert.equal(fixture.host.callsOf('terminal.sendText').length, 1)
+      const saved = fixture.host.data().storage.compactDispatchState as any
+      assert.equal(saved[key].lastProgressKey, '12|250000|' + replyAt)
+      assert.equal(saved[key].attempts, 1)
+      assertJsonResponse(saved)
+    }
+    context = 100_000
+    await fixture.worker.request('dispatch.refresh')
+    await waitForFixture(() => !(fixture.host.data().storage.compactDispatchState as any)[key], 'effective compression clears state')
+    context = 250_000
+    turns++
+    const event = { workspaceId: 'local', terminalId: 't-stable-hard', paneKey: 'stable-hard', sessionId: 'stable-hard' }
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+    clock++
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+    assert.equal(fixture.host.callsOf('terminal.sendText').length, 2)
+    assert.equal((fixture.host.data().storage.compactDispatchState as any)[key].attempts, 1)
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('P0-B allows one new-turn retry then persists no-progress suppression across restart and manual unlock', async () => {
+  let clock = 20_000_000, turns = 12
+  const replyAt = clock, key = 'claude:bounded-retry'
+  const rules = structuredClone(DEFAULT_RULES)
+  const raw = () => [measured('bounded-retry', { agent: 'claude', currentContext: 250_000, turns, updatedAt: clock, lastAgentReplyAt: replyAt })]
+  const event = { workspaceId: 'local', terminalId: 't-bounded-retry', paneKey: 'bounded-retry', sessionId: 'bounded-retry' }
+  const fixture = await createFixture({ now: () => clock, raw: raw(), onScan: raw, storage: { compactRulesByAgent: rules } })
+  let saved!: Record<string, JsonValue>
+  try {
+    await waitForFixture(() => fixture.host.callsOf('terminal.sendText').length === 1, 'first dispatch')
+    clock += 181_000
+    turns++
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+    clock++
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+    assert.equal(fixture.host.callsOf('terminal.sendText').length, 2)
+    assert.equal((fixture.host.data().storage.compactDispatchState as any)[key].attempts, 2)
+    clock += 181_000
+    await fixture.worker.request('dispatch.refresh')
+    await waitForFixture(() => (fixture.host.data().storage.compactDispatchState as any)[key].phase === 'suppressed_no_progress', 'second unchanged result suppressed')
+    const guard = await fixture.worker.request('guard.getState')
+    assert.equal(guard.activeNeedsCompactCount, 0)
+    const row = guard.onlineSessions.find(row => row.key === key)!
+    assert.equal(row.compactStatus, 'suppressed_no_progress')
+    assertJsonResponse(guard)
+    const source = readFileSync('src/panel-ui.js', 'utf8').replace(/void boot\(\)\s*$/, '')
+    const api = runInNewContext(source + '\n;({ getGuardStatusMeta })', { document: { querySelector: () => null, querySelectorAll: () => [] }, structuredClone })
+    assert.match(api.getGuardStatusMeta(row).label, /水位未降.*熔断暂停重试/)
+    assert.equal(api.getGuardStatusMeta(row).pillClass, 'pill-muted')
+    saved = structuredClone(fixture.host.data().storage) as Record<string, JsonValue>
+  } finally { await fixture.worker.deactivate() }
+  const restarted = await createFixture({ now: () => clock, raw: raw(), onScan: raw, storage: saved })
+  try {
+    turns++
+    clock++
+    await restarted.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+    clock++
+    await restarted.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+    assert.equal(restarted.host.callsOf('terminal.sendText').length, 0)
+    assert.equal((await restarted.worker.request('guard.getState')).activeNeedsCompactCount, 0)
+    assert.equal((await restarted.worker.request('session.sendCompact', { key })).ok, true)
+    assert.equal(restarted.host.callsOf('terminal.sendText').length, 1)
+    assert.equal((restarted.host.data().storage.compactDispatchState as any)[key], undefined)
+    clock += 181_000
+    turns++
+    await restarted.worker.emit('agent.status.changed', { ...event, state: 'working', receivedAt: clock })
+    clock++
+    await restarted.worker.emit('agent.status.changed', { ...event, state: 'done', receivedAt: clock })
+    assert.equal(restarted.host.callsOf('terminal.sendText').length, 2)
+    assert.equal((restarted.host.data().storage.compactDispatchState as any)[key].attempts, 1)
+  } finally { await restarted.worker.deactivate() }
+})
+
+test('P0-C historical high water, daily accepts and active pending drive independent counts and neutral UI states', async () => {
+  const clock = 20_000_000
+  const oldAt = clock - 3 * 3_600_000
+  const rules = structuredClone(DEFAULT_RULES)
+  rules.claude.idleGateMinutes = 10
+  const raw = [
+    measured('history-high', { agent: 'claude', currentContext: 250_000, updatedAt: clock, lastAgentReplyAt: oldAt }),
+    measured('active-high', { agent: 'claude', currentContext: 160_000, updatedAt: clock, lastAgentReplyAt: clock }),
+    measured('suppressed-high', { agent: 'claude', currentContext: 250_000, updatedAt: clock, lastAgentReplyAt: clock })
+  ]
+  const fixture = await createFixture({ now: () => clock, raw, storage: {
+    compactRulesByAgent: rules,
+    compactDailyStat: { day: '1970-01-01', autoOk: 103, manualRemind: 13 },
+    compactDispatchState: { 'claude:suppressed-high': { phase: 'suppressed_no_progress', acceptedAt: clock - 200_000,
+      acceptedTurns: 12, acceptedContext: 250_000, acceptedActivityAt: clock - 200_000, attempts: 2, lastProgressKey: '12|250000|' + clock } }
+  } })
+  try {
+    const ledger = await fixture.worker.request('dispatch.get')
+    const guard = await fixture.worker.request('guard.getState')
+    assert.equal(ledger.summary.overThresholdCount, 3)
+    assert.equal(ledger.activeNeedsCompactCount, 1)
+    assert.equal(guard.activeNeedsCompactCount, 1)
+    assert.equal(guard.compactDailyStat.autoOk, 103)
+    assert.equal(guard.onlineSessions.some(row => row.key === 'claude:history-high'), false)
+    const statuses = fixture.host.callsOf('statusBar.update') as Array<{ id: string; text: string; tooltip: string }>
+    const capsule = statuses.filter(row => row.id === 'dispatch-guard').at(-1)!
+    assert.equal(capsule.text, '1')
+    assert.match(capsule.tooltip, /活跃待压缩 1.*30天历史高水位 3/)
+    assertJsonResponse(guard)
+    assertJsonResponse(ledger)
+    const elements = new Map<string, any>()
+    const get = (selector: string) => {
+      if (!elements.has(selector)) elements.set(selector, { textContent: '', classList: { toggle() {} } })
+      return elements.get(selector)
+    }
+    const source = readFileSync('src/panel-ui.js', 'utf8').replace(/void boot\(\)\s*$/, '')
+    const api = runInNewContext(source + '\n;({ state, renderTabBadges })', { document: { querySelector: get, querySelectorAll: () => [] }, structuredClone })
+    api.state.guard = guard
+    api.state.ledger = ledger
+    api.renderTabBadges()
+    assert.equal(get('#guard-alert-count').textContent, '1')
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('P0-B dispatch storage sanitizes dirty records and bounds persistence to the latest 500 accepted sessions', async () => {
+  const clock = 20_000_000
+  const state = { phase: 'suppressed_no_progress', acceptedAt: clock, acceptedTurns: 12,
+    acceptedContext: 250_000, acceptedActivityAt: clock, attempts: 2, lastProgressKey: '12|250000|' + clock }
+  const entries = Object.fromEntries(Array.from({ length: 505 }, (_, index) => ['claude:retained-' + index, { ...state, acceptedAt: clock - index }]))
+  const fixture = await createFixture({ now: () => clock,
+    raw: [measured('dirty', { agent: 'claude', currentContext: 250_000, updatedAt: clock, lastAgentReplyAt: clock })],
+    storage: { compactRulesByAgent: structuredClone(DEFAULT_RULES), compactDispatchState: { ...entries, 'claude:dirty': { phase: 'bad', acceptedAt: clock + 1 } } } })
+  try {
+    assert.equal(fixture.host.callsOf('terminal.sendText').length, 0)
+    await fixture.worker.request('session.sendCompact', { key: 'claude:dirty' })
+    const saved = fixture.host.data().storage.compactDispatchState as any
+    assert.ok(Object.keys(saved).length <= 500)
+    assert.ok(saved['claude:retained-0'])
+    assert.equal(saved['claude:retained-504'], undefined)
+    assertJsonResponse(saved)
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('P0 frozen surfaces have zero diff against 374848a', () => {
+  const frozen = ['orca-plugin.json', 'src/panel.html', 'src/board.html', 'src/board.css', 'src/board-ui.js',
+    'src/board-topology.ts', 'mcp/omtc-mcp-hub.mjs', 'mcp/omtc-orchestration.mjs', 'src/floating-window.ts']
+  const result = spawnSync('git', ['diff', '--exit-code', '374848a', '--', ...frozen], { encoding: 'utf8', windowsHide: true })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
 })

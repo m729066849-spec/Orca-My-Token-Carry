@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "token-dispatch-console",
   "name": "omtc",
-  "version": "0.9.9",
+  "version": "0.9.11",
   "license": "MIT",
   "repository": "https://github.com/m729066849-spec/Orca-My-Token-Carry",
   "author": { "name": "m729066849-spec" },

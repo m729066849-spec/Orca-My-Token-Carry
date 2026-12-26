@@ -544,7 +544,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.9.9')
+  assert.equal(manifest.version, '0.9.11')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.300')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -10962,12 +10962,12 @@ test('board bot container has no nested buttons and hover linkage keeps session 
   const baselineManifest = JSON.parse(baselineManifestSource.stdout)
   const manifest = JSON.parse(manifestSource.stdout)
   assert.equal(manifest.capabilities.length, 8)
-  assert.equal(manifest.version, '0.9.9')
+  assert.equal(manifest.version, '0.9.11')
   const addedSettings = manifest.contributes.settings.splice(baselineManifest.contributes.settings.length)
   assert.deepEqual(addedSettings.map((setting: { key: string }) => setting.key), [
     'botShareEnabled', 'botShareBotId', 'botSharePort', 'botShareLanEnabled', 'botSharePublicOrigin'
   ])
-  baselineManifest.version = '0.9.9'
+  baselineManifest.version = '0.9.11'
   assert.deepEqual(manifest, baselineManifest)
 })
 

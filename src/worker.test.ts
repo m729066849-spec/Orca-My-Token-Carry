@@ -11432,6 +11432,10 @@ test('B2: multi-batch collectRemoteContexts and worker cache preserve discover m
   assert.deepEqual(meta!.knownSessions.map(item => item.sessionId), ['known-a', 'known-b'])
   assertJsonResponse(meta)
 
+  // Defensive check: empty object {} without rows array must NOT be treated as a valid discover response.
+  const emptyDiscover = await collectRemoteContexts(targets, new Map([[hostId, ['sid-empty']]]), undefined, async () => '{}', { discover: true })
+  assert.equal(emptyDiscover.metadata?.has(hostId), false)
+
   // Worker must not clear remoteKnownSessions when a later collection omits metadata for hostId.
   let clock = 2_000_000
   let callCount = 0
@@ -11571,5 +11575,171 @@ test('O2 & O4: Bot Home event path bypasses localIds filter and hard-cap cooldow
     const meta = api.getGuardStatusMeta(coolingRow)
     assert.equal(meta.label, '硬顶冷却中')
     assert.notEqual(meta.label, '硬顶 · 已自动下发 /compact')
+  } finally { await fixture.worker.deactivate() }
+})
+
+test('RB3: reconcileIdleGates clears highWatermarkReusePending during compactAssistAt cooldown without duplicate reminder', async () => {
+  let clock = 2_000_000
+  const rules = structuredClone(DEFAULT_RULES)
+  rules.codex.idleGateEnabled = true
+  rules.codex.idleGateMinutes = 10
+  rules.codex.syncNativeConfig = false
+  rules.codex.cooldownMs = 180_000
+  rules.codex.cooldownTurns = 8
+  const sid = 'codex-rb3-cooldown'
+  const key = 'codex:' + sid
+  let context = 165_000
+  let turns = 12
+  const raw = () => [measured(sid, { agent: 'codex', currentContext: context, turns, updatedAt: clock, lastAgentReplyAt: clock, safePoint: true })]
+  const live = [{ ...liveChat(sid, 'codex'), state: 'working' as const, updatedAt: clock }]
+  const fixture = await createFixture({
+    now: () => clock,
+    raw: raw(),
+    onScan: raw,
+    links: new Map([[sid, chatLink(sid, sid)]]),
+    liveAgents: live,
+    storage: {
+      compactRulesByAgent: rules,
+      compactAssistAt: { [key]: { at: clock - 60_000, turns: 10 } }
+    }
+  })
+  const remindNotifications = () => (fixture.host.callsOf('notifications.show') as Array<{ title?: string }>).filter(item => item.title === 'omtc · 压缩提醒')
+  const readRow = async () => (await fixture.worker.request('dispatch.get')).sessions.find((row: any) => row.sessionId === sid)
+  let guardChangedEvents = 0
+  const unsubscribe = fixture.bridge.events.subscribe(event => {
+    if (event === 'guard.changed') guardChangedEvents++
+  })
+  try {
+    await waitForFixture(async () => Boolean(await readRow()), 'codex rb3 row loaded')
+
+    // First settle to done at 165k (prior.seenActive=true, prior.high=true, prior.active=false).
+    clock += 5_000
+    live[0].state = 'done'
+    live[0].updatedAt = clock
+    await fixture.worker.request('dispatch.refresh')
+    assert.equal(Boolean((await readRow())?.highWatermarkReusePending), false)
+
+    // Re-enter working at 165k -> marks highWatermarkReusePending=true.
+    clock += 5_000
+    live[0].state = 'working'
+    live[0].updatedAt = clock
+    await fixture.worker.request('dispatch.refresh')
+    await waitForFixture(async () => Boolean((await readRow())?.highWatermarkReusePending), 'highWatermarkReusePending marked')
+
+    // Return to done/safePoint and trigger reconcileIdleGates via dispatch.refresh while still inside 3m compactAssistAt cooldown.
+    const guardChangedBefore = guardChangedEvents
+    clock += 5_000
+    live[0].state = 'done'
+    live[0].updatedAt = clock
+    await fixture.worker.request('dispatch.refresh')
+
+    const afterCooldown = await readRow()
+    assert.equal(Boolean(afterCooldown?.highWatermarkReusePending), false)
+    assert.equal('highWatermarkReusePending' in afterCooldown, false)
+    assert.equal(remindNotifications().length, 0)
+    assert.ok(guardChangedEvents > guardChangedBefore, 'guard.changed emitted after clearing highWatermarkReusePending')
+
+    const guardState = await fixture.worker.request('guard.getState')
+    assert.equal(guardState.compactLogs.length, 0)
+    assertJsonResponse(guardState)
+    assertJsonResponse(await fixture.worker.request('dispatch.get'))
+  } finally {
+    unsubscribe()
+    await fixture.worker.deactivate()
+  }
+})
+
+test('RO4: hard-cap debounce cooling safe-point row passes guard.getState and renderGuardTab with 硬顶冷却中 badge', async () => {
+  const clock = 4_000_000
+  const rules = structuredClone(DEFAULT_RULES)
+  rules.claude.idleGateEnabled = true
+  rules.claude.idleGateMinutes = 10
+  rules.claude.cooldownMs = 180_000
+  const coolingSid = 'claude-ro4-cooling'
+  const idleSid = 'claude-ro4-idle'
+  const coolingKey = 'claude:' + coolingSid
+  const raw = () => [
+    measured(coolingSid, { agent: 'claude', title: 'Claude HardCap Cooling', currentContext: 250_000, turns: 15, updatedAt: clock - 10_000, lastAgentReplyAt: clock - 10_000, safePoint: true }),
+    measured(idleSid, { agent: 'claude', title: 'Claude Ordinary Idle', currentContext: 40_000, turns: 5, updatedAt: clock - 10_000, lastAgentReplyAt: clock - 10_000, safePoint: true })
+  ]
+  const live = [
+    { ...liveChat(coolingSid, 'claude'), state: 'done' as const, updatedAt: clock - 10_000 },
+    { ...liveChat(idleSid, 'claude'), state: 'done' as const, updatedAt: clock - 10_000 }
+  ]
+  const fixture = await createFixture({
+    now: () => clock,
+    raw: raw(),
+    onScan: raw,
+    links: new Map([
+      [coolingSid, chatLink(coolingSid, coolingSid, { title: 'Claude HardCap Cooling' })],
+      [idleSid, chatLink(idleSid, idleSid, { title: 'Claude Ordinary Idle' })]
+    ]),
+    liveAgents: live,
+    storage: {
+      compactRulesByAgent: rules,
+      compactCooldowns: { [coolingKey]: { at: clock - 10_000, turns: 15 } }
+    }
+  })
+  try {
+    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.sessionId === coolingSid && row.currentContext === 250_000), 'cooling row loaded')
+    const guardState = await fixture.worker.request('guard.getState')
+    assertJsonResponse(guardState)
+
+    const coolingRow = guardState.onlineSessions.find((row: any) => row.sessionId === coolingSid)
+    assert.ok(coolingRow, 'guard.getState().onlineSessions must contain hard-cap cooling safe-point row')
+    assert.equal(coolingRow.running, true)
+    assert.equal(coolingRow.liveState, 'done')
+    assert.equal(coolingRow.isActivelyRunning, false)
+    assert.equal(coolingRow.hardCapReached, true)
+    assert.equal(coolingRow.needsCompact, true)
+    assert.equal(coolingRow.compactStatus, 'pending_turn_end')
+    assert.match(String(coolingRow.compactStatusDetail || ''), /硬顶冷却中/)
+    assert.equal(guardState.onlineSessions.some((row: any) => row.sessionId === idleSid), false, 'ordinary idle row must stay filtered out')
+    assert.equal(guardState.hiddenIdleCount, 1)
+
+    const dispatchState = await fixture.worker.request('dispatch.get')
+    const idleRow = dispatchState.sessions.find((row: any) => row.sessionId === idleSid)
+    assert.ok(idleRow)
+    assertJsonResponse(dispatchState)
+
+    const source = readFileSync('src/panel-ui.js', 'utf8').replace(/void boot\(\)\s*$/, '')
+    const makeStub = () => ({
+      innerHTML: '',
+      textContent: '',
+      className: '',
+      title: '',
+      disabled: false,
+      checked: false,
+      value: '',
+      hidden: false,
+      dataset: {} as Record<string, string>,
+      classList: { add() {}, remove() {}, toggle() {} },
+      setAttribute() {},
+      querySelector: () => null,
+      querySelectorAll: () => []
+    })
+    const elements = new Map<string, ReturnType<typeof makeStub>>()
+    const getEl = (selector: string) => {
+      if (!elements.has(selector)) elements.set(selector, makeStub())
+      return elements.get(selector)!
+    }
+    const api = runInNewContext(source + '\n;({ state, renderGuardTab })', {
+      document: { querySelector: getEl, querySelectorAll: () => [], activeElement: null },
+      structuredClone,
+      Date: { now: () => clock },
+      setInterval: () => 1,
+      clearInterval: () => {}
+    })
+    api.state.activeTab = 'guard'
+    api.state.guardFetchedAt = clock
+    // Include idleRow alongside coolingRow in input to verify frontend renderGuardTab filter also rejects ordinary idle rows.
+    api.state.guard = { ...guardState, onlineSessions: [...guardState.onlineSessions, idleRow] }
+    api.renderGuardTab()
+
+    const guardHtml = getEl('#online-waterline-list').innerHTML
+    assert.match(guardHtml, /Claude HardCap Cooling/)
+    assert.match(guardHtml, /硬顶冷却中/)
+    assert.equal(guardHtml.includes('硬顶 · 已自动下发 /compact'), false)
+    assert.equal(guardHtml.includes('Claude Ordinary Idle'), false)
   } finally { await fixture.worker.deactivate() }
 })

@@ -2107,7 +2107,13 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const trigger = compactTriggerReason(candidate, rule)
       if (trigger === 'hard_cap' || trigger === 'reuse_after_high_watermark') {
         if (!isSafeIdle(row) || idleAttempts.get(row.key) === idleAttemptKey(row.key, agent)) continue
-        if (compactCooldownRemaining(compactAssistAt.get(row.key), row.turns, now(), effectiveCooldown(rule))) continue
+        if (compactCooldownRemaining(compactAssistAt.get(row.key), row.turns, now(), effectiveCooldown(rule))) {
+          if (trigger === 'reuse_after_high_watermark' && highWatermarkReusePending.has(row.key)) {
+            highWatermarkReusePending.delete(row.key)
+            bridge.events.emit('guard.changed', { revision: ++guardRevision })
+          }
+          continue
+        }
         if (staggerRemaining <= 0) {
           void evaluateAutoCompactForRow(row.key, agent)
           return
@@ -3359,8 +3365,14 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       Boolean(row.terminalId || row.orcaSessionId)
     const awaitingIdleGate = (row: LedgerSession) => Boolean(row.running && row.ruleAgent && rules()[row.ruleAgent].idleGateEnabled &&
       autoCompactRow(row.key, row.ruleAgent) && (row.liveState === 'done' || row.liveState === 'waiting'))
+    const hardCapCooling = (row: LedgerSession) => {
+      if (!row.running || !row.hardCapReached || !row.needsCompact || !isSafeIdle(row)) return false
+      const sessionRow = toSessionRow(row)
+      return sessionRow.compactStatus === 'pending_turn_end' &&
+        /硬顶.*冷却中/.test(String(sessionRow.compactStatusDetail || ''))
+    }
     const onlineSessions = ledger
-      .filter(row => row.isActivelyRunning || awaitingIdleGate(row) || (config.guardShowWaiting === true && waiting(row)))
+      .filter(row => row.isActivelyRunning || awaitingIdleGate(row) || hardCapCooling(row) || (config.guardShowWaiting === true && waiting(row)))
       .sort((a, b) => b.waterlineRatio - a.waterlineRatio || b.updatedAt - a.updatedAt)
       .map(toSessionRow)
     return {
@@ -3377,7 +3389,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       },
       codexEngineSync: nativeState(),
       onlineSessions,
-      hiddenIdleCount: ledger.filter(row => !row.isActivelyRunning && !awaitingIdleGate(row) &&
+      hiddenIdleCount: ledger.filter(row => !row.isActivelyRunning && !awaitingIdleGate(row) && !hardCapCooling(row) &&
         (row.liveState === 'done' || row.liveState === 'offline' || row.liveState === null)).length,
       waitingCount: ledger.filter(waiting).length,
       compactDailyStat: normalizeCompactDailyStat(compactDailyStat, now()),

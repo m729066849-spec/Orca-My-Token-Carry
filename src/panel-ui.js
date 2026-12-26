@@ -3171,8 +3171,13 @@ function renderGuardTab() {
       : `展示运行中与等静默会话，已隐藏 ${hiddenIdleCount} 个闲置/历史会话`
   }
 
+  const isHardCapCoolingRow = row => Boolean(
+    row?.hardCapReached && row?.needsCompact && row?.compactStatus === 'pending_turn_end' &&
+    /硬顶.*冷却中/.test(String(row?.compactStatusDetail || ''))
+  )
   const allOnline = (g?.onlineSessions || []).filter(row =>
     row.isActivelyRunning || row.compactStatus === 'waiting_idle' || Boolean(row.idleBlockedReason) ||
+    isHardCapCoolingRow(row) ||
     (showWaiting && (row.liveState === 'waiting' || row.liveState === 'blocked'))
   )
   const selectedAgent = getSelectedGuardAgent()

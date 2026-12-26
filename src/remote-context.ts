@@ -541,7 +541,7 @@ export async function collectRemoteContexts(
           if (!context) continue
           for (const hostId of group.hosts) contexts.set(hostSessionKey(sid, hostId), context)
         }
-        if (request.discover && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (request.discover && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(record(parsed).rows)) {
           discovered = true
           const metadata = parseRemoteMetadataOutput(stdout)
           for (const hostId of group.hosts) contexts.metadata!.set(hostId, { ...metadata })

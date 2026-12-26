@@ -11,7 +11,6 @@ import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
 import { mock } from 'node:test'
-import { BotShareStore } from './bot-share-store'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -470,7 +469,6 @@ async function createFixture(options?: {
         readSessionLinks: async () => options?.links ?? new Map(),
         now: options?.now ?? (() => 10_000),
         analysisHome,
-        botShareDataDir: analysisHome,
         orcaBotsDir,
         codexConfigPath,
         floating: options?.floating ?? (options?.windowRuntime ? undefined : fakeFloatingController().controller),
@@ -571,19 +569,16 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   ].map(kind => ({ kind })))
   assert.deepEqual(manifest.contributes.settings.map((setting: { key: string }) => setting.key), [
     'enablePromptInjection', 'autoCompactEnabled', 'maxContextTokens', 'guardShowWaiting', 'maxTurnsInterval',
-    'compactCommand', 'extraOrchestrationNotes', 'agentRoutesIngestMode', 'syncCodexAutoCompactLimit',
-    'botShareEnabled', 'botShareBotId', 'botSharePort', 'botShareLanEnabled', 'botSharePublicOrigin'
+    'compactCommand', 'extraOrchestrationNotes', 'agentRoutesIngestMode', 'syncCodexAutoCompactLimit'
   ])
 })
 
-test('floating commands and first-screen reads do not wait for Bot sharing or a blocked host refresh', async () => {
+test('floating commands and first-screen reads do not wait for a blocked host refresh', async () => {
   const floating = fakeFloatingController(), board = fakeBoardWindowController()
-  let releaseShare!: () => void, releaseHost!: () => void, releaseToggle!: () => void
-  const sharing = new Promise<void>(resolve => { releaseShare = resolve })
+  let releaseHost!: () => void, releaseToggle!: () => void
   const hostRefresh = new Promise<void>(resolve => { releaseHost = resolve })
   const toggle = new Promise<void>(resolve => { releaseToggle = resolve })
-  let shareStarted = false, hostStarted = false, toggleStarted = false
-  const read = mock.method(BotShareStore.prototype, 'readDevice', async () => { shareStarted = true; await sharing; return null })
+  let hostStarted = false, toggleStarted = false
   let command!: () => unknown
   floating.controller.toggle = async () => { toggleStarted = true; await toggle; return floating.controller.show() }
   const { worker, runtime, bridge } = await createFixture({ floating: floating.controller, boardWindow: board.controller,
@@ -595,13 +590,13 @@ test('floating commands and first-screen reads do not wait for Bot sharing or a 
       } } }
     },
     results: { 'agent.listSessions': async () => { hostStarted = true; await hostRefresh; return { sessions: [], truncated: false } } }
-  }).catch(error => { releaseShare(); releaseHost(); read.mock.restore(); throw error })
+  }).catch(error => { releaseHost(); releaseToggle(); throw error })
   const request = (name: string) => within(bridge.rpc.invoke(name, undefined, new AbortController().signal), 1000,
-    () => { throw new Error(name + ' blocked on ' + (hostStarted ? 'host refresh' : 'Bot sharing')) }) as Promise<any>
+    () => { throw new Error(name + ' blocked on host refresh') }) as Promise<any>
   const firstScreen = () => Promise.all(['dispatch.get', 'guard.getState', 'settings.get', 'dispatch.config.get', 'board.getState'].map(request))
   try {
-    await waitForFixture(() => shareStarted, 'Bot sharing hydration did not start')
-    assert.equal(runtime.floatingHttp.listening, true)
+    await waitForFixture(() => runtime.floatingHttp.listening, 'floating HTTP did not start')
+    await waitForFixture(() => hostStarted, 'host refresh did not start')
     const [ledger, guard, settings, config] = await firstScreen()
     assert.equal(ledger.pageSize, 20)
     assert.ok(guard.compactRulesByAgent)
@@ -609,15 +604,15 @@ test('floating commands and first-screen reads do not wait for Bot sharing or a 
     assert.equal(config.maxContextTokens, 123456)
     assert.equal(command(), '已提交 omtc 悬浮窗切换')
     await waitForFixture(() => toggleStarted, 'toggle blocked on hydration')
-    await worker.command('dispatch.toggleBoard')
+    const boardCommand = worker.command('dispatch.toggleBoard')
     await waitForFixture(() => board.calls.open === 1, 'board blocked by pending floating toggle')
-    releaseShare()
-    await waitForFixture(() => hostStarted, 'host refresh did not start')
-    await firstScreen()
     releaseToggle()
     assert.equal((await request('window.getState')).visible, true)
+    releaseHost()
+    await boardCommand
+    await firstScreen()
   } finally {
-    releaseToggle(); releaseShare(); releaseHost(); read.mock.restore()
+    releaseToggle(); releaseHost()
     await runtime.ready
     await worker.deactivate()
   }
@@ -886,8 +881,8 @@ test('board presentation survives frozen hide, replays on SSE reconnect and publ
     assert.equal(replay.boardPresentation.visible, true)
     assert.deepEqual(replay.oceanSettings, initial.oceanSettings)
     await stream.next('window.state.changed')
-    // A delayed Bot share status can arrive between the replay and the tuck.
-    bridge.events.emit('botShare.changed', { bots: [] })
+    // A delayed unrelated event can arrive between the replay and the tuck.
+    bridge.events.emit('memory.changed', {})
     await worker.request('board.tuckWindow')
     const hidden = await readPresentation()
     assert.equal(hidden.boardPresentation.visible, false)
@@ -5349,12 +5344,7 @@ test('v0.6.1 normalizeGlobalSettings clamps bounds and monotonic TPS gaps; setti
     mcpHubEnabled: true,
     mcpHubAutoTakeover: true,
     mcpHubPort: 18971,
-    mcpHubIdleMinutes: 15,
-    botShareEnabled: false,
-    botShareBotId: '',
-    botSharePort: 0,
-    botShareLanEnabled: false,
-    botSharePublicOrigin: ''
+    mcpHubIdleMinutes: 15
   })
 
   const monotonic = normalizeGlobalSettings({
@@ -10604,20 +10594,16 @@ test('board bot container has no nested buttons and hover linkage keeps session 
   assert.match(readFileSync('src/orchestration.mjs', 'utf8'), /高水位复用铁律/)
 
   const baselineManifestSource = spawnSync('git', ['show', 'b40b31c:orca-plugin.json'], { encoding: 'utf8' })
-  const manifestSource = spawnSync('git', ['show', 'HEAD:orca-plugin.json'], { encoding: 'utf8' })
   assert.equal(baselineManifestSource.status, 0, baselineManifestSource.stderr)
-  assert.equal(manifestSource.status, 0, manifestSource.stderr)
 
   const baselineManifest = JSON.parse(baselineManifestSource.stdout)
-  const manifest = JSON.parse(manifestSource.stdout)
+  const manifest = JSON.parse(readFileSync('orca-plugin.json', 'utf8'))
   delete manifest.contributes.mcpServers
   delete baselineManifest.contributes.mcpServers
   assert.equal(manifest.capabilities.length, 8)
   assert.equal(manifest.version, '0.9.11')
-  const addedSettings = manifest.contributes.settings.splice(baselineManifest.contributes.settings.length)
-  assert.deepEqual(addedSettings.map((setting: { key: string }) => setting.key), [
-    'botShareEnabled', 'botShareBotId', 'botSharePort', 'botShareLanEnabled', 'botSharePublicOrigin'
-  ])
+  assert.deepEqual(manifest.contributes.settings.map((setting: { key: string }) => setting.key),
+    baselineManifest.contributes.settings.map((setting: { key: string }) => setting.key))
   baselineManifest.version = '0.9.11'
   assert.deepEqual(manifest, baselineManifest)
 })

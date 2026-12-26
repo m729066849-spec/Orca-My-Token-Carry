@@ -281,12 +281,7 @@ const DEFAULT_GLOBAL_SETTINGS = {
   mcpHubEnabled: true,
   mcpHubAutoTakeover: true,
   mcpHubPort: 18971,
-  mcpHubIdleMinutes: 15,
-  botShareEnabled: false,
-  botShareBotId: "",
-  botSharePort: 0,
-  botShareLanEnabled: false,
-  botSharePublicOrigin: ""
+  mcpHubIdleMinutes: 15
 }
 
 const TPS_PRESETS = {
@@ -323,8 +318,7 @@ const SETTINGS_NUMERIC_RANGES = {
   memoryAutoT1ThresholdPct: [70, 96],
   memoryScanIntervalSec: [45, 300],
   mcpHubPort: [10240, 65500],
-  mcpHubIdleMinutes: [1, 240],
-  botSharePort: [0, 65535]
+  mcpHubIdleMinutes: [1, 240]
 }
 
 const TPS_THRESHOLD_FIELDS = ['tpsYellowMin', 'tpsGreenMin', 'tpsBlueMin', 'tpsRainbowMin', 'tpsGaugeMax']
@@ -388,12 +382,7 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
     mcpHubEnabled: pickBool('mcpHubEnabled'),
     mcpHubAutoTakeover: pickBool('mcpHubAutoTakeover'),
     mcpHubPort: clampGlobalInt(source.mcpHubPort, baseInt('mcpHubPort'), 10240, 65500),
-    mcpHubIdleMinutes: clampGlobalInt(source.mcpHubIdleMinutes, baseInt('mcpHubIdleMinutes'), 1, 240),
-    botShareEnabled: pickBool('botShareEnabled'),
-    botShareBotId: typeof source.botShareBotId === 'string' ? source.botShareBotId.trim().slice(0, 128) : (typeof fb.botShareBotId === 'string' ? fb.botShareBotId : ''),
-    botSharePort: clampGlobalInt(source.botSharePort, baseInt('botSharePort'), 0, 65535),
-    botShareLanEnabled: pickBool('botShareLanEnabled'),
-    botSharePublicOrigin: typeof source.botSharePublicOrigin === 'string' ? source.botSharePublicOrigin.trim().slice(0, 500) : (typeof fb.botSharePublicOrigin === 'string' ? fb.botSharePublicOrigin : '')
+    mcpHubIdleMinutes: clampGlobalInt(source.mcpHubIdleMinutes, baseInt('mcpHubIdleMinutes'), 1, 240)
   }
 }
 
@@ -462,10 +451,8 @@ const state = {
   mcpHubSummary: null,
   mcpHubFilter: 'all',
   mcpHubExpandedDiffIds: new Set(),
-  mcpHubBusyAction: '',
-  botShare: { status: null, link: null, busy: '', label: '' }
+  mcpHubBusyAction: ''
 }
-let botShareStatusSeq = 0
 
 let toastTimer = null
 let searchTimer = null
@@ -3881,154 +3868,7 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
         ${numField('mcpHubIdleMinutes', '空闲自动休眠', '分钟', 1, 240)}
       </div>
     </div>
-
-    <div class="card settings-card" data-settings-card="botShare">
-      <div class="settings-card-head">
-        <span class="card-title inline-icon-text">${iconSvg('shield')}<span>Bot 外部共享</span></span>
-      </div>
-      <div class="settings-toggle-list">
-        ${toggle('botShareEnabled', '启用 Bot 外部共享', '默认关闭；默认仅监听 127.0.0.1，外部网页凭访客链接访问选定 Bot')}
-        ${toggle('botShareLanEnabled', '允许局域网访问 (0.0.0.0)', '需固定非 0 端口，Origin 白名单可选，勿直接暴露公网')}
-      </div>
-      <div class="settings-num-grid">${numField('botSharePort', '回环监听端口', 'TCP', 0, 65535)}</div>
-      <label class="bot-share-field">
-        <strong>目标 Bot</strong>
-        <select class="input" data-settings-field="botShareBotId">${renderBotShareOptions(cfg.botShareBotId)}</select>
-        <small class="muted-text">共享任意现有 Bot 时访客消息将以本机 owner 权限执行，请谨慎选择并配合强 Token</small>
-      </label>
-      <label class="bot-share-field">
-        <strong>Origin 白名单</strong>
-        <input type="text" class="input" data-settings-field="botSharePublicOrigin" maxlength="500" placeholder="https://example.com,http://192.168.1.10:18972" value="${esc(cfg.botSharePublicOrigin)}" />
-        <small class="muted-text">逗号分隔的规范 Origin，仅用于 Host/Origin 白名单</small>
-      </label>
-      <div class="bot-share-actions">
-        ${botShareButton('refresh', 'refresh', '刷新')}
-        ${botShareButton('pair', 'plug', '自动配对')}
-        ${botShareButton('revoke', 'x', '撤销设备', { disabled: !state.botShare.status?.paired })}
-      </div>
-      <div class="bot-share-actions">
-        <input type="text" class="input" data-bot-share-label="1" maxlength="128" aria-label="访客名称" placeholder="访客名称（可选）" value="${esc(state.botShare.label)}" />
-        ${botShareButton('addVisitor', 'plus', '生成访客链接', { disabled: !state.botShare.status?.running })}
-      </div>
-      <div class="bot-share-status" data-bot-share-status="1">${renderBotShareStatusHtml()}</div>
-    </div>
   `
-}
-
-function renderBotShareOptions(selected) {
-  const bots = Array.isArray(state.botShare.status?.bots) ? state.botShare.status.bots : []
-  const choices = new Map()
-  for (const bot of bots) {
-    if (typeof bot?.id !== 'string' || !bot.id) continue
-    choices.set(bot.id, [bot.name || bot.id, bot.agent, bot.paused ? '已暂停' : ''].filter(Boolean).join(' · '))
-  }
-  if (selected && !choices.has(selected)) choices.set(selected, selected)
-  return '<option value="">未选择 Bot</option>' + Array.from(choices, ([id, label]) =>
-    `<option value="${esc(id)}" ${id === selected ? 'selected' : ''}>${esc(label)}</option>`).join('')
-}
-
-function botShareButton(action, icon, label, { disabled = false, id } = {}) {
-  return `<button type="button" class="btn btn-secondary btn-xs inline-icon-text" data-bot-share-action="${esc(action)}" ${id ? `data-bot-share-id="${esc(id)}"` : ''} ${disabled || state.botShare.busy ? 'disabled' : ''}>
-    ${iconSvg(icon)}<span>${esc(label)}</span></button>`
-}
-
-function renderBotShareStatusHtml() {
-  const { status, link, busy } = state.botShare
-  const visitors = Array.isArray(status?.visitors) ? status.visitors : []
-  const binding = status?.bind && Number.isInteger(status.port) ? `${status.bind}:${status.port}` : '—'
-  return `
-    <p role="status">${busy === 'pair' ? '正在配对，可能需要几秒…' : status ? (status.running ? '运行中' : '已停止') : '尚未获取运行状态'}</p>
-    ${status ? `<dl>
-      <dt>访问地址</dt><dd>${esc(status.address || '—')}</dd>
-      <dt>绑定地址</dt><dd>${esc(binding)}</dd>
-      <dt>本机设备</dt><dd>${status.paired ? '已配对' : '未配对'}</dd>
-      <dt>WS 连接</dt><dd>${status.connected ? '已连接' : '未连接'}</dd>
-    </dl>` : ''}
-    ${status?.error ? `<p class="bot-share-error" role="alert">${esc(status.error)}</p>` : ''}
-    ${link ? `<div class="bot-share-link">
-      <label class="bot-share-field"><strong>访客链接（仅本次显示）</strong><input type="text" class="input mono" readonly value="${esc(link.url)}" /></label>
-      ${botShareButton('copy', 'copy', '复制链接')}
-    </div>` : ''}
-    ${status ? (visitors.length ? `
-      <table class="bot-share-visitors">
-        <thead><tr><th scope="col">访客</th><th scope="col">创建时间</th><th scope="col">会话数</th><th scope="col">操作</th></tr></thead>
-        <tbody>${visitors.map(visitor => `<tr>
-          <td>${esc(visitor.label)}</td>
-          <td>${esc(Number.isFinite(visitor.createdAt) ? new Date(visitor.createdAt).toLocaleString('zh-CN') : '—')}</td>
-          <td>${esc(visitor.sessionCount ?? 0)}</td>
-          <td>${visitor.revokedAt != null ? '已撤销' : botShareButton('revokeVisitor', 'x', '撤销', { id: visitor.id })}</td>
-        </tr>`).join('')}</tbody>
-      </table>` : '<p class="muted-text">暂无访客</p>') : ''}`
-}
-
-function renderBotShareStatusInto(view = $('[data-settings-view]')) {
-  const status = view?.querySelector('[data-bot-share-status]')
-  if (!status) return
-  status.innerHTML = renderBotShareStatusHtml()
-  const selected = state.settingsDraft.botShareBotId
-  const select = view.querySelector('[data-settings-field="botShareBotId"]')
-  const options = renderBotShareOptions(selected)
-  if (select && select.getAttribute('data-bot-share-options') !== options) {
-    select.innerHTML = options
-    select.value = selected
-    select.setAttribute('data-bot-share-options', options)
-  }
-  for (const action of ['refresh', 'pair', 'revoke', 'addVisitor']) {
-    const button = view.querySelector(`[data-bot-share-action="${action}"]`)
-    if (button) button.disabled = Boolean(state.botShare.busy || (action === 'revoke' && !state.botShare.status?.paired) ||
-      (action === 'addVisitor' && !state.botShare.status?.running))
-  }
-}
-
-async function fetchBotShareStatus() {
-  if (typeof orca === 'undefined' || !orca?.plugin?.request) return
-  const seq = ++botShareStatusSeq
-  try {
-    const status = await orca.plugin.request('botShare.status')
-    if (seq === botShareStatusSeq && status && typeof status === 'object') {
-      state.botShare.status = status
-      renderBotShareStatusInto()
-    }
-  } catch {
-    if (seq === botShareStatusSeq && state.settingsOpen) showToast('无法读取 Bot 共享状态', 'err')
-  }
-}
-
-async function runBotShareAction(view, action, id) {
-  const share = state.botShare
-  if (share.busy || typeof orca === 'undefined' || !orca?.plugin?.request) return
-  const methods = { pair: 'botShare.pairStart', revoke: 'botShare.revokeDevice', addVisitor: 'botShare.visitor.create', revokeVisitor: 'botShare.visitor.revoke' }
-  if (!Object.hasOwn(methods, action) && action !== 'copy' && action !== 'refresh') return
-  const link = share.link
-  share.busy = action
-  if (['refresh', 'revoke', 'addVisitor'].includes(action) || (action === 'revokeVisitor' && link?.id === id)) share.link = null
-  renderBotShareStatusInto(view)
-  try {
-    if (action === 'copy') {
-      if (!link?.url) return
-      const copied = await copyTextToClipboard(link.url)
-      showToast(copied.ok ? '访客链接已复制' : '复制失败，可手动复制链接', copied.ok ? 'ok' : 'err')
-      return
-    }
-    if (action === 'refresh') return await fetchBotShareStatus()
-    const input = action === 'addVisitor' ? { label: share.label.trim() || '访客' } : action === 'revokeVisitor' ? { id } : undefined
-    const result = await orca.plugin.request(methods[action], input)
-    if (action === 'addVisitor') {
-      if (typeof result?.url !== 'string' || !result.url) throw new Error('Missing visitor URL')
-      if (state.settingsOpen) share.link = { url: result.url, id: result.visitor?.id }
-    } else if (action === 'revokeVisitor' && result !== true) throw new Error('Visitor was not revoked')
-    if (action === 'pair' && result?.error) showToast(`已配对，但服务未启动：${result.error}`, 'err')
-    else showToast({ pair: '本机设备已配对', revoke: '共享设备已撤销', addVisitor: '访客链接已生成', revokeVisitor: '访客链接已撤销' }[action])
-    await fetchBotShareStatus()
-  } catch (cause) {
-    const msg = cause?.message || String(cause)
-    const label = { pair: '自动配对失败', revoke: '设备撤销失败', addVisitor: '访客链接生成失败', revokeVisitor: '访客撤销失败', copy: '复制访客链接失败' }[action] || '共享操作失败'
-    showToast(`${label}：${msg}`, 'err')
-    await fetchBotShareStatus()
-  } finally {
-    share.busy = ''
-    renderBotShareStatusInto(view)
-  }
 }
 
 const MEMORY_KIND_META = {
@@ -5615,8 +5455,6 @@ function setSettingsOpen(open, options = {}) {
   const syncHost = options.syncHost !== false
   const wasOpen = state.settingsOpen
   if (wasOpen && !next) {
-    state.botShare.link = null
-    renderBotShareStatusInto()
     void flushGlobalSettings()
   }
   if (next && state.activeTab && state.activeTab !== 'settings') {
@@ -5680,7 +5518,6 @@ function setSettingsOpen(open, options = {}) {
       mcpView.classList?.add?.('hidden')
     }
     renderSettingsView()
-    if (!wasOpen) void fetchBotShareStatus()
     const mainScroll = $('.main-scroll')
     if (mainScroll) mainScroll.scrollTop = 0
   } else {
@@ -5766,11 +5603,6 @@ function bindSettingsView(view) {
   view.addEventListener('focusout', event => { if (event.target === recorder) stopRecording() })
 
   view.addEventListener('click', (e) => {
-    const botShareAction = e.target.closest?.('[data-bot-share-action]')
-    if (botShareAction) {
-      void runBotShareAction(view, botShareAction.getAttribute('data-bot-share-action'), botShareAction.getAttribute('data-bot-share-id'))
-      return
-    }
     const action = e.target.closest?.('[data-board-shortcut]')
     if (action) {
       const recording = recorder === action
@@ -5817,11 +5649,6 @@ function bindSettingsView(view) {
   })
 
   const onFieldChange = (e, immediate) => {
-    const visitorLabel = e.target.closest?.('[data-bot-share-label]')
-    if (visitorLabel) {
-      state.botShare.label = String(visitorLabel.value).slice(0, 128)
-      return
-    }
     const slider = e.target.closest?.('[data-settings-preview-slider]')
     if (slider) {
       state.settingsPreviewTps = Math.max(0, Math.min(600, Math.round(Number(slider.value) || 0)))
@@ -5832,10 +5659,6 @@ function bindSettingsView(view) {
     if (!input) return
     const field = input.dataset.settingsField
     if (!field) return
-    if (field === 'botSharePublicOrigin') {
-      if (immediate) queueGlobalSettingsPatch({ [field]: String(input.value).trim().slice(0, 500) }, true)
-      return
-    }
     if (input.type === 'select-one') {
       if (e.type === 'change') queueGlobalSettingsPatch({ [field]: field === 'boardOceanFps' ? +input.value : input.value }, true)
       return
@@ -6512,13 +6335,6 @@ function subscribeWorker() {
     if (nextState.summary) state.mcpHubSummary = nextState.summary
     renderTabBadges()
     if (state.activeTab === 'mcp' && !state.settingsOpen) renderMcpHubTab()
-  })
-  orca.plugin.on('botShare.changed', (nextState) => {
-    if (!nextState || typeof nextState !== 'object') return
-    botShareStatusSeq++
-    state.botShare.status = nextState
-    if (state.botShare.link && nextState.visitors?.some(visitor => visitor.id === state.botShare.link.id && visitor.revokedAt != null)) state.botShare.link = null
-    if (state.settingsOpen) renderBotShareStatusInto()
   })
   orca.plugin.on('settings.changed', (payload) => {
     if (payload?.globalSettings) {

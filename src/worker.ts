@@ -77,7 +77,6 @@ import {
 } from './protocol'
 import { createMemoryManager, type MemoryCollectorAdapter, type MemoryExecutionAdapter, type MemoryManager } from './memory-manager'
 import { createMcpHubManager, type McpHubManager, type McpHubManagerDeps } from './mcp-hub-manager'
-import { createBotShareController, botShareSettingKeys, botShareSettingOverrides } from './bot-share-controller.ts'
 
 export { RULE_MARKER }
 export type { FloatingBounds, FloatingLayoutResetMode, FloatingWindowController, FloatingWindowPrefs, FloatingWindowSnapshot } from './floating-window'
@@ -169,7 +168,6 @@ export type WorkerDeps = {
   mcpHubManager?: McpHubManager
   mcpHubDeps?: McpHubManagerDeps
   enableBackgroundMcpHub?: boolean
-  botShareDataDir?: string
 }
 
 function normalizeRules(raw: unknown): RoutingRule[] {
@@ -609,11 +607,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const controller = new AbortController()
   const signal = controller.signal
   const bridge = deps.panelBridge ?? createPanelBridge(orca)
-  const botShareController = createBotShareController({
-    dataDir: deps.botShareDataDir,
-    settings: () => globalSettings,
-    onChanged: status => bridge.events.emit('botShare.changed', status)
-  })
   let windowState = initialFloatingState()
   let floatingTogglesPending = 0
   let pendingPublication: boolean | undefined
@@ -1391,14 +1384,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     }
     await orca.storage.set(STORAGE_GLOBAL_SETTINGS, next as unknown as JsonValue)
     globalSettings = next
-    if (botShareSettingKeys.some(key => previous[key] !== next[key])) {
-      const manifestSettings = await orca.settings.get().catch(() => undefined)
-      for (const key of botShareSettingKeys) {
-        if (previous[key] !== next[key] && manifestSettings?.[key] !== next[key]) await orca.settings.set(key, next[key]).catch(error => {
-          if (!signal.aborted) logError('Bot 共享设置同步', error)
-        })
-      }
-    }
     globalSettingsRevision++
     pushPresentation()
     if (previous.boardShortcut !== next.boardShortcut) await configureBoardHotkey().catch(error => logError('看板快捷键', error))
@@ -1484,7 +1469,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       mcpHubSummary: mcpHubManager.getSummary()
     }
     bridge.events.emit('settings.changed', settingsResult)
-    await botShareController.onSettingsChanged(next)
     return settingsResult
   }
 
@@ -2960,10 +2944,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       void queueSettings(async () => {
         const current = await orca.settings.get().catch(() => undefined)
         if (current && !signal.aborted) {
-          const nextBotShare = botShareSettingOverrides(current)
-          if (botShareSettingKeys.some(key => nextBotShare[key] !== undefined && nextBotShare[key] !== globalSettings[key])) {
-            await applyGlobalSettings({ ...globalSettings, ...nextBotShare })
-          }
           if (current.autoCompactEnabled !== lastSettingsGuard && typeof current.autoCompactEnabled === 'boolean') {
             const enabled = current.autoCompactEnabled
             await applySettingsConfig({ ...config, autoCompactEnabled: enabled }, false, async () => {
@@ -3050,7 +3030,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     globalSettings = storedGlobalSettings != null
       ? normalizeGlobalSettings(storedGlobalSettings)
       : normalizeGlobalSettings(undefined, { guardShowWaiting: storedSettings.guardShowWaiting === true })
-    globalSettings = normalizeGlobalSettings({ ...globalSettings, ...botShareSettingOverrides(storedSettings) }, globalSettings)
     mcpHubManager.hydrate(storedMcpHub)
     const hydrated = normalizeConfig({
       ...storedSettings,
@@ -3081,7 +3060,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       await orca.storage.set(STORAGE_RULES_MIGRATION, COMPACT_RULES_MIGRATION_VERSION)
     }
     await orca.storage.set(STORAGE_GLOBAL_SETTINGS, globalSettings as unknown as JsonValue)
-    await botShareController.hydrate()
     if (signal.aborted) return
     if (storedGlobalSettings != null && globalSettings.guardShowWaiting !== (storedSettings.guardShowWaiting === true)) {
       await orca.settings.set('guardShowWaiting', globalSettings.guardShowWaiting).catch(error => logError('guardShowWaiting 初始化同步', error))
@@ -3631,12 +3609,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     return memoryManager.openItem(input.id.trim(), input.mode === 'diff' ? 'diff' : 'default', { signal: reqSignal })
   })
 
-  bridge.rpc.register('botShare.status', () => botShareController.getStatus())
-  bridge.rpc.register('botShare.pairStart', () => botShareController.pair())
-  bridge.rpc.register('botShare.revokeDevice', () => botShareController.revokeDevice())
-  bridge.rpc.register('botShare.visitor.create', input => botShareController.createVisitor(String(input.label || '')))
-  bridge.rpc.register('botShare.visitor.revoke', input => botShareController.revokeVisitor(String(input.id || '')))
-  bridge.rpc.register('botShare.visitor.list', () => botShareController.listVisitors())
   bridge.rpc.register('mcpHub.getState', () => {
     return mcpHubManager.getState()
   })
@@ -3828,7 +3800,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             floatingHttp.close(),
             within(boardWindow.dispose(), 1500, () => {}),
             botSync.close(),
-            within(botShareController.dispose(), 1200, () => {}),
             within(mcpHubManager.handleWorkerDispose({ restoreImmediately: !globalSettings.mcpHubEnabled }), 1200, () => {})
           ])
         } finally {

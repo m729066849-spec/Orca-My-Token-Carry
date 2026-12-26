@@ -1,5 +1,5 @@
 import { createHook } from 'node:async_hooks'
-import { readdirSync, readFileSync, utimesSync, watch, writeFileSync } from 'node:fs'
+import { existsSync as existsSyncSafe, readdirSync, readFileSync, utimesSync, watch, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { link, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
@@ -49,27 +49,23 @@ import {
   DEFAULT_COMPACT_RULES_BY_AGENT,
   DEFAULT_GLOBAL_SETTINGS,
   canonicalModelStem,
-  compileOrchestrationPrompt,
   configDefaults,
-  defaultPrompts,
-  defaultStageFenceConfig,
+  defaultBotInjection,
   defaultRoutingRules,
-  defaultWorkerFencePromptText,
   limits,
   matchImportedRouteTarget,
   migrateRoutingRule,
+  normalizeBotInjection,
   normalizeGlobalSettings,
   normalizeBoardShortcut,
   normalizeMcpHubStorage,
   normalizeMemoryGovernanceStorage,
-  normalizePrompts,
   occupancyCategories,
   RULE_MARKER,
   LIVE_KERNEL_CATALOG_VERSION,
   suggestLiveRouteTarget,
   validateRouteTargetAgainstCatalog,
   stripModelRouteGroupPrefix,
-  type CallerIdentityKind,
   type BoardWindowState,
   type GlobalSettings,
   type KernelCatalog,
@@ -113,7 +109,7 @@ import { readSessionLinks, type SessionLink } from './session-links'
 import * as main from './worker'
 import { assembleLedger, effectiveCompactThresholds, evaluateCompactNeed, workspaceLookup } from './audit'
 import { createFileAudit, discoverAgy } from './audit-files'
-import { compileRoutingMatrix, normalizeInjections } from './orchestration.mjs'
+import { compileRoutingMatrix } from './orchestration.mjs'
 import { compactAgent, COMPACT_RULES_MIGRATION_VERSION, DEFAULT_COMPACT_RULES_BY_AGENT as DEFAULT_RULES, migrateCompactRules, normalizeCompactRules, validateCompactPatch, waterlineTone, type CompactAgent } from './compact-rules'
 import { inspectLocalExternalConfig } from './external-compact-config'
 import { buildBoardTopology } from './board-topology'
@@ -132,6 +128,13 @@ function transportTestRules(syncNativeConfig = true) {
   return rules
 }
 
+
+function stripHarnessCard(html: string): string {
+  const start = html.indexOf('          <div class="card injection-card">\n            <div class="injection-head">\n              <h2 class="card-title">Harness')
+  if (start < 0) return html
+  const end = html.indexOf('        </section>', start)
+  return start < 0 || end < 0 ? html : html.slice(0, start) + html.slice(end)
+}
 
 const workspaces: Workspace[] = [
   { id: 'local', hostId: 'local', path: 'F:/project', kind: 'folder', branch: null, name: 'local-app' },
@@ -225,8 +228,6 @@ function createMockKernel(options?: {
   onChatSend?: KernelBridge['sendChatMessage']
   botChats?: Map<string, BotChatInfo>
   botChatsOpen?: KernelBridge['botChatsOpen']
-  readInjectionScopeIndex?: KernelBridge['readInjectionScopeIndex']
-  lookupTerminalIdentitySync?: KernelBridge['lookupTerminalIdentitySync']
 }): KernelBridge & { sentChats: { id: string; text: string }[]; openedChats: { id: string; botName: string }[] } {
   const sentChats: { id: string; text: string }[] = []
   const openedChats: { id: string; botName: string }[] = []
@@ -247,8 +248,8 @@ function createMockKernel(options?: {
     async listBotChats() {
       return options?.botChats ?? new Map()
     },
-    readInjectionScopeIndex: options?.readInjectionScopeIndex ?? (() => ({ byTerminal: new Map(), botSessionIds: new Set() })),
-    lookupTerminalIdentitySync: options?.lookupTerminalIdentitySync ?? (() => ({ kind: 'unknown' })),
+    readInjectionScopeIndex: () => ({ byTerminal: new Map(), botSessionIds: new Set() }),
+    lookupTerminalIdentitySync: () => ({ kind: 'unknown' }),
     async botChatsOpen(id, botName) {
       openedChats.push({ id, botName })
       return options?.botChatsOpen ? options.botChatsOpen(id, botName) : { ok: true, detail: '已聚焦' }
@@ -357,8 +358,6 @@ async function createFixture(options?: {
   links?: Map<string, SessionLink>
   botChats?: Map<string, BotChatInfo>
   botChatsOpen?: KernelBridge['botChatsOpen']
-  readInjectionScopeIndex?: KernelBridge['readInjectionScopeIndex']
-  lookupTerminalIdentitySync?: KernelBridge['lookupTerminalIdentitySync']
   onChatSend?: KernelBridge['sendChatMessage']
   catalog?: KernelCatalog
   fetchCatalog?: KernelBridge['fetchCatalog']
@@ -411,7 +410,6 @@ async function createFixture(options?: {
       ...options?.results
     },
     settings: {
-      enablePromptInjection: configDefaults.enablePromptInjection,
       autoCompactEnabled: configDefaults.autoCompactEnabled,
       syncCodexAutoCompactLimit: configDefaults.syncCodexAutoCompactLimit,
       maxContextTokens: configDefaults.maxContextTokens,
@@ -506,6 +504,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   const root = process.cwd()
   const filesToCheck = [
     'orca-plugin.json',
+    'src/orchestration.mjs',
     'src/protocol.ts',
     'src/board-topology.ts', 'src/board.html', 'src/board-ui.js', 'src/board.css', 'test/guard-ui-server.mjs',
     'src/audit.ts',
@@ -563,10 +562,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   nodeAssert.doesNotMatch(JSON.stringify(items), /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u)
   assert.equal(manifest.capabilities.length, 8)
   assert.deepEqual(manifest.contributes.commands.map((command: { id: string }) => command.id), ['dispatch.refresh', 'dispatch.toggleFloating', 'dispatch.toggleBoard'])
-  const [mcp] = manifest.contributes.mcpServers
-  assert.equal(mcp.name, 'omtc-orchestration')
-  assert.equal(mcp.command, 'node')
-  assert.deepEqual(Object.keys(mcp).sort(), ['args', 'command', 'name'])
+  assert.equal(manifest.contributes.mcpServers, undefined)
   assert.deepEqual(manifest.capabilities, [
     'history:read', 'workspace:read', 'workspace:write', 'agent:read',
     'terminal:send', 'storage:own', 'settings:own', 'notifications:show'
@@ -1448,7 +1444,7 @@ test('classifies all 10 task categories and 6 depth tiers accurately', () => {
   assert.equal(classifyDepthTier(10, 180_000, 180_000, true), 'burst_heavy')
 })
 
-test('parses kernel CLI payloads and injects only Harness into child Worker prompts', async () => {
+test('parses kernel CLI payloads and passes prompt hook events through without Harness injection', async () => {
   const installed = parseInstalledAgents({
     ok: true,
     result: { agents: [{ id: 'claude', name: 'Claude', default: true }, { id: 'codex', name: 'Codex', default: false }] }
@@ -1488,142 +1484,20 @@ test('parses kernel CLI payloads and injects only Harness into child Worker prom
   assert.equal(live[0].kind, 'chat')
 
   const { worker } = await createFixture({
-    readInjectionScopeIndex: () => ({
-      byTerminal: new Map([['t-main', { kind: 'bot_worker' }]]),
-      botSessionIds: new Set()
-    })
+    storage: { botInjection: { enabled: false, includeRouting: false, text: '仅 Bot 托管块文本' } }
   })
   try {
-    const t0 = performance.now()
-    const orch = await worker.hooks.fire('agent.prompt.before', {
-      agent: 'antigravity',
-      terminalId: 't-main',
-      inputKind: 'orchestration',
-      prompt: '请拆分本需求并分派子任务'
-    })
-    const elapsed = performance.now() - t0
-    assert.ok(elapsed < 50, `Hook took ${elapsed}ms`)
-    assert.equal(orch.kind, 'continue')
-    if (orch.kind !== 'continue') throw new Error('expected continue')
-    assert.equal(orch.event.prompt, defaultWorkerFencePromptText + '\n\n请拆分本需求并分派子任务')
-    nodeAssert.doesNotMatch(orch.event.prompt, /编排模型路由矩阵|Bot 编排流程/)
-
-    // Idempotent if already marked
-    const second = await worker.hooks.fire('agent.prompt.before', {
-      agent: 'antigravity',
-      terminalId: 't-main',
-      inputKind: 'orchestration',
-      prompt: orch.event.prompt
-    })
-    assert.deepEqual(second, orch)
-
-    const promptEvent = { agent: 'codex', terminalId: 't-main', prompt: '继续执行测试' }
-    const driving = await worker.hooks.fire('agent.prompt.before', { ...promptEvent, inputKind: 'driving' })
-    assert.equal(driving.kind === 'continue' && driving.event.prompt, promptEvent.prompt)
-    const launch = await worker.hooks.fire('agent.prompt.before', { ...promptEvent, inputKind: 'launch' })
-    assert.ok(launch.kind === 'continue' && launch.event.prompt.includes('Harness 编排职责'))
-    assert.ok(launch.kind === 'continue' && launch.event.prompt.includes('git diff --check'))
-
-    await worker.request('dispatch.injections.patch', { harnessInjection: { enabled: false } })
-    assert.deepEqual(await worker.hooks.fire('agent.prompt.before', { ...promptEvent, inputKind: 'launch' }),
-      { kind: 'continue', event: { ...promptEvent, inputKind: 'launch' } })
-    const fenceOff = { ...defaultStageFenceConfig, playbookEnabled: false, workerFenceEnabled: false }
-
-    const catalog = await worker.request('kernel.refreshModels')
-    assert.ok(catalog.agents.length >= 3)
-    assert.equal(compileOrchestrationPrompt([], fenceOff), '')
-    assert.deepEqual(worker.refusals, [])
-  } finally {
-    await worker.deactivate()
-  }
-})
-
-test('PTY injects Harness for orchestration and launch but skips primary Bot and driving input', async () => {
-  const kinds: CallerIdentityKind[] = ['bot', 'bot_worker', 'harness_worker', 'harness_tui', 'unknown']
-  const { worker } = await createFixture({
-    readInjectionScopeIndex: () => ({ byTerminal: new Map(kinds.map(kind => [kind, { kind }])), botSessionIds: new Set() }),
-    lookupTerminalIdentitySync: () => { throw new Error('Warm hook should skip SQLite lookup') }
-  })
-  try {
-    const prompt = '运行任务'
-    for (const kind of kinds) {
-      for (const inputKind of ['launch', 'orchestration', 'driving'] as const) {
-        const result = await worker.hooks.fire('agent.prompt.before', { agent: 'codex', terminalId: kind, inputKind, prompt })
-        assert.equal(result.kind === 'continue' && result.event.prompt,
-          inputKind !== 'driving' && kind !== 'bot' ? defaultWorkerFencePromptText + '\n\n' + prompt : prompt, kind)
-      }
-    }
-    assert.deepEqual(worker.refusals, [])
-  } finally { await worker.deactivate() }
-})
-
-test('cold PTY hook caches identities and refreshes the index in the background', async () => {
-  const lookedUp: string[] = []
-  let indexReads = 0
-  let refreshed = false
-  const { worker } = await createFixture({
-    readInjectionScopeIndex: () => {
-      indexReads++
-      return {
-        byTerminal: refreshed ? new Map([['t-unknown', { kind: 'bot_worker' }]]) : new Map(),
-        botSessionIds: new Set()
-      }
-    },
-    lookupTerminalIdentitySync: terminalId => {
-      lookedUp.push(terminalId)
-      return { kind: terminalId === 't-confirmed' ? 'bot' : 'unknown' }
-    }
-  })
-  const prompt = '冷启动时运行任务'
-  const fire = (terminalId: string) => worker.hooks.fire('agent.prompt.before', {
-    agent: 'codex', terminalId, inputKind: 'launch', prompt
-  })
-  try {
-    const initialReads = indexReads
-    const start = performance.now()
-    const cold = await fire('t-unknown')
-    assert.ok(performance.now() - start < 50)
-    assert.ok(cold.kind === 'continue' && cold.event.prompt.startsWith(defaultWorkerFencePromptText))
-    assert.deepEqual(await fire('t-unknown'), cold)
-    const confirmed = await fire('t-confirmed')
-    assert.equal(confirmed.kind === 'continue' && confirmed.event.prompt, prompt)
-    assert.deepEqual(lookedUp, ['t-unknown', 't-confirmed'])
-    assert.equal(indexReads, initialReads)
-    refreshed = true
-    const deadline = Date.now() + 2_000
-    while (indexReads === initialReads && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
-    assert.ok(indexReads > initialReads, 'The cold lookup should schedule a background index refresh')
-    const warm = await fire('t-unknown')
-    assert.ok(warm.kind === 'continue' && warm.event.prompt.startsWith(defaultWorkerFencePromptText))
-    assert.deepEqual(lookedUp, ['t-unknown', 't-confirmed'])
-    assert.deepEqual(worker.refusals, [])
-  } finally {
-    await worker.deactivate()
-  }
-})
-
-test('PTY scope cross-checks bound Bot sessions and worker creators against Bot chats', async () => {
-  const bot = { botName: '测试 Bot', title: 'Bot 会话', closed: false, home: true }
-  const { worker } = await createFixture({
-    extraHistory: [history('native-bot')],
-    links: new Map([['native-bot', chatLink('bot-session', 'native-bot')]]),
-    botChats: new Map([['bot-session', bot]]),
-    readInjectionScopeIndex: () => ({
-      byTerminal: new Map<string, TerminalIdentity>([
-        ['t-native-bot', { kind: 'unknown' }],
-        ['t-bot-worker', { kind: 'harness_worker', creatorSessionId: 'bot-session' }]
-      ]),
-      botSessionIds: new Set()
-    })
-  })
-  try {
-    for (const terminalId of ['t-native-bot', 't-bot-worker']) {
-      const result = await worker.hooks.fire('agent.prompt.before', {
-        agent: 'codex', terminalId, inputKind: 'orchestration', prompt: 'Bot 分派任务'
+    const config = await worker.request('dispatch.config.get')
+    assert.deepEqual(config.botInjection, { enabled: false, includeRouting: false, text: '仅 Bot 托管块文本' })
+    for (const inputKind of ['orchestration', 'launch', 'driving'] as const) {
+      const prompt = '请拆分本需求'
+      const fired = await worker.hooks.fire('agent.prompt.before', {
+        agent: 'antigravity', terminalId: 't-main', inputKind, prompt
       })
-      assert.equal(result.kind === 'continue' && result.event.prompt, terminalId === 't-native-bot'
-        ? 'Bot 分派任务' : defaultWorkerFencePromptText + '\n\nBot 分派任务')
+      assert.equal(fired.kind, 'continue')
+      assert.equal(fired.kind === 'continue' && fired.event.prompt, prompt)
     }
+    assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
   }
@@ -1690,15 +1564,14 @@ test('reads main PTY identities from read-only orchestration SQLite with consist
   }
 })
 
-test('legacy injection scope is read-only and does not affect Harness or route exports', async () => {
-  const { worker, host } = await createFixture({ storage: { injectionScope: 'all', routingRules: [] } })
+test('legacy injection scope storage is untouched and omitted from config and route exports', async () => {
+  const legacyScope = 'all'
+  const { worker, host } = await createFixture({ storage: { injectionScope: legacyScope, routingRules: [] } })
   try {
-    const config = await worker.request('dispatch.config.get')
-    assert.equal(config.injectionScope, 'all')
-    await worker.request('dispatch.config.save', { config: { ...config, injectionScope: 'bot_only' } })
-    assert.equal(host.data().storage.injectionScope, 'all')
-    assert.equal((await worker.request('routes.export')).injectionScope, undefined)
-    assert.equal((await worker.request('dispatch.config.get')).harnessInjection.enabled, true)
+    const config = await worker.request('dispatch.config.get') as unknown as Record<string, unknown>
+    assert.equal('injection' + 'Scope' in config, false)
+    assert.deepEqual(await worker.request('routes.export'), { format: 'omcz-routes.v1', rules: [] })
+    assert.equal(host.data().storage.injectionScope, legacyScope)
   } finally { await worker.deactivate() }
 })
 
@@ -1929,8 +1802,8 @@ test('matches the three model tiers, isolates clients and version families, and 
   assert.equal(match('codex', '').unmatchedModel, '(空)')
 })
 
-test('exports portable models and imports all targets without changing Harness prompts', async () => {
-  const { worker, host } = await createFixture({ storage: { injectionScope: 'all' } })
+test('exports portable models and imports all targets without changing Bot prompts', async () => {
+  const { worker, host } = await createFixture()
   try {
     const exported = await worker.request('routes.export')
     assert.equal(exported.format, 'omcz-routes.v1')
@@ -1952,11 +1825,8 @@ test('exports portable models and imports all targets without changing Harness p
     assert.deepEqual(saved, { ...preview, saved: true })
     assert.deepEqual(host.data().storage.routingRules, saved.rules)
     assert.deepEqual(worker.posts.find(post => post.event === 'dispatch.routes.updated')?.payload, saved)
-    const fired = await worker.hooks.fire('agent.prompt.before', {
-      agent: 'codex', terminalId: 't1', inputKind: 'orchestration', prompt: '分派任务'
-    })
-    assert.equal(fired.kind === 'continue' && fired.event.prompt, defaultWorkerFencePromptText + '\n\n分派任务')
-    assert.ok(fired.kind === 'continue' && !fired.event.prompt.includes('gpt-6.1-sol'))
+    const next = await worker.request('dispatch.config.get')
+    assert.deepEqual(next.botInjection, configDefaults.botInjection)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -3042,15 +2912,13 @@ test('Orca CLI failures retain their structured message from stdout or stderr', 
 
 test('Bot migration preserves text and persona bytes, then syncs routing and new directories immediately', async () => {
   const legacy = {
-    relayPrompt: { enabled: true, text: '  Bot 提示\r\n末尾留白  ' },
-    workerFencePrompt: { enabled: false, text: ' Harness 提示 \r\n' }
+    relayPrompt: { enabled: true, text: '  Bot 提示\r\n末尾留白  ' }
   }
   const first = await createFixture({ storage: { promptBoxes: legacy } })
   try {
     const { worker, host, orcaBotsDir } = first
     const config = await worker.request('dispatch.config.get')
     assert.deepEqual(config.botInjection, { ...legacy.relayPrompt, includeRouting: true })
-    assert.deepEqual(config.harnessInjection, legacy.workerFencePrompt)
     const active = join(orcaBotsDir, 'active')
     const ignored = join(orcaBotsDir, 'ignored')
     await Promise.all([mkdir(active), mkdir(ignored)])
@@ -3058,12 +2926,10 @@ test('Bot migration preserves text and persona bytes, then syncs routing and new
     const persona = Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from('人设\r\n保留尾注\r\n'), 0xff])
     await Promise.all([writeFile(join(active, 'bot.json'), '{}'), writeFile(soul, persona)])
     const bot = await worker.request('dispatch.injections.patch', { botInjection: { text: legacy.relayPrompt.text + '\n新正文' } })
-    assert.equal(bot.harnessInjection.text, legacy.workerFencePrompt.text)
     const managed = await readFile(soul)
     assert.deepEqual(managed.subarray(0, persona.length), persona)
     assert.match(managed.subarray(persona.length).toString(), /<!-- omtc:bot-orchestration:begin -->/)
     assert.ok(managed.includes(RULE_MARKER))
-    assert.ok(!managed.includes(legacy.workerFencePrompt.text))
     assert.equal((await worker.request('dispatch.botSync.get')).syncedBots, 1)
     await nodeAssert.rejects(readFile(join(ignored, 'SOUL.md')), { code: 'ENOENT' })
 
@@ -3072,9 +2938,6 @@ test('Bot migration preserves text and persona bytes, then syncs routing and new
     assert.match(await readFile(soul, 'utf8'), /新任务路由/)
     await worker.request('dispatch.injections.patch', { botInjection: { includeRouting: false } })
     assert.ok(!(await readFile(soul)).includes(RULE_MARKER))
-    const once = await stat(soul)
-    await worker.request('dispatch.injections.patch', { harnessInjection: { enabled: true } })
-    assert.equal((await stat(soul)).mtimeMs, once.mtimeMs)
 
     const newcomer = join(orcaBotsDir, 'newcomer')
     await mkdir(newcomer)
@@ -3095,53 +2958,45 @@ test('Bot migration preserves text and persona bytes, then syncs routing and new
   } finally { await first.worker.deactivate() }
 })
 
-test('migration honors the legacy master switch once and restores independently edited policies', async () => {
+test('migration honors the legacy master switch once for Bot and restores independently edited Bot policies', async () => {
   const first = await createFixture({
     settings: { enablePromptInjection: false },
-    storage: { promptBoxes: { relayPrompt: { enabled: true, text: ' Bot  ' }, workerFencePrompt: { enabled: true, text: '执行' } } }
+    storage: { promptBoxes: { relayPrompt: { enabled: true, text: ' Bot  ' } } }
   })
   let stored: Record<string, JsonValue>
   try {
     const config = await first.worker.request('dispatch.config.get')
     assert.deepEqual(config.botInjection, { enabled: false, includeRouting: true, text: ' Bot  ' })
-    assert.deepEqual(config.harnessInjection, { enabled: false, text: '执行' })
-    await first.worker.request('dispatch.injections.patch', { harnessInjection: { enabled: true, text: ' 独立 Harness ' } })
+    await first.worker.request('dispatch.injections.patch', { botInjection: { enabled: true, text: ' 独立 Bot ' } })
     stored = first.host.data().storage as unknown as Record<string, JsonValue>
   } finally { await first.worker.deactivate() }
   const restarted = await createFixture({ storage: stored, settings: { enablePromptInjection: false } })
   try {
     const config = await restarted.worker.request('dispatch.config.get')
-    assert.deepEqual(config.botInjection, { enabled: false, includeRouting: true, text: ' Bot  ' })
-    assert.deepEqual(config.harnessInjection, { enabled: true, text: ' 独立 Harness ' })
+    assert.deepEqual(config.botInjection, { enabled: true, includeRouting: true, text: ' 独立 Bot ' })
     assert.equal((await restarted.worker.request('routes.export')).prompts, undefined)
   } finally { await restarted.worker.deactivate() }
 })
 
-test('normalizes partial prompt boxes without consulting legacy fields', () => {
+test('normalizes Bot prompt box independently without reading legacy fence fields', () => {
   const text = '自'.repeat(limits.promptBoxMax)
-  const fenceOff = { ...defaultStageFenceConfig, playbookEnabled: false, workerFenceEnabled: false }
-  assert.deepEqual(normalizePrompts({ relayPrompt: { enabled: false, text: `  ${text}截断  ` } }, fenceOff, '旧备注'), {
-    relayPrompt: { enabled: false, text },
-    workerFencePrompt: defaultPrompts.workerFencePrompt
+  assert.deepEqual(normalizeBotInjection({ enabled: false, text: `  ${text}截断  `, includeRouting: false }, defaultBotInjection), {
+    enabled: false, includeRouting: false, text: `  ${text}截断  `.slice(0, limits.promptBoxMax)
   })
-  assert.deepEqual(normalizePrompts({ workerFencePrompt: { text: '  ' } }, fenceOff, '旧备注'), {
-    relayPrompt: defaultPrompts.relayPrompt,
-    workerFencePrompt: { enabled: true, text: '' }
+  assert.deepEqual(normalizeBotInjection({ text: '  ' }, defaultBotInjection), {
+    ...defaultBotInjection, text: '  '
   })
 })
 
-test('previews legacy route package fields without overwriting independent injection settings', async () => {
+test('previews legacy route package fields without persisting or overwriting independent injection settings', async () => {
   const { worker } = await createFixture({ storage: { routingRules: [] } })
   try {
     const config = await worker.request('dispatch.config.get')
-    const prompts = {
-      relayPrompt: { enabled: true, text: '旧 Bot 配置' }, workerFencePrompt: { enabled: false, text: '旧 Worker 配置' }
-    }
+    const prompts = { relayPrompt: { enabled: true, text: '旧 Bot 配置' } }
     const result = await worker.request('routes.import', { json: { format: 'omcz-routes.v1', rules: [], prompts } })
-    assert.deepEqual(result.prompts, prompts)
+    assert.equal('prompts' in result, false)
     const next = await worker.request('dispatch.config.get')
     assert.deepEqual(next.botInjection, config.botInjection)
-    assert.deepEqual(next.harnessInjection, config.harnessInjection)
   } finally { await worker.deactivate() }
 })
 
@@ -3220,9 +3075,10 @@ test('panel has four tabs, separate injections, one scrolling region and no simu
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
   assert.equal(new Set(ids).size, ids.length)
   assert.deepEqual([...html.matchAll(/data-tab="([^"]+)"/g)].map(match => match[1]), ['anatomy', 'guard', 'routing', 'orchestration'])
+  assert.equal(ids.length, 96)
   for (const id of ['btn-guard-toggle', 'bot-sync-badge', 'cfg-bot-enabled', 'cfg-bot-routing', 'cfg-bot-text',
-    'cfg-harness-enabled', 'cfg-harness-text', 'btn-save-bot', 'btn-save-harness', 'codex-sync-status-row']) assert.ok(ids.includes(id), id)
-  for (const id of ['scan-dot', 'btn-refresh', 'float-window-controls', 'injection-scope-row', 'cfg-enable-injection', 'btn-save-prompts']) assert.ok(!ids.includes(id), id)
+    'btn-save-bot', 'codex-sync-status-row']) assert.ok(ids.includes(id), id)
+  for (const id of ['cfg-harness-enabled', 'cfg-harness-text', 'harness-save-status', 'btn-save-harness', 'scan-dot', 'btn-refresh', 'float-window-controls', 'injection-scope-row', 'cfg-enable-injection', 'btn-save-prompts']) assert.ok(!ids.includes(id), id)
   for (const token of ['window.move', 'window.state.changed', 'setPointerCapture', 'normalizeInjectionScope']) assert.ok(!js.includes(token), token)
   assert.match(js, /dispatch\.injections\.patch/)
   assert.match(js, /dispatch\.botSync\.changed/)
@@ -4262,18 +4118,17 @@ test('v0.5.3 compression tab preserves DOM IDs and renders presets, countdown, a
   const html = readFileSync('src/panel.html', 'utf8')
   const legacyIds = new Set(ids(baseline.stdout))
   assert.equal(legacyIds.size, 96)
-  assert.deepEqual(ids(html).filter(id => legacyIds.has(id)), [...legacyIds])
+  assert.equal(ids(html).length, 96)
+  const removedIds = new Set(['cfg-harness-enabled', 'cfg-harness-text', 'harness-save-status', 'btn-save-harness'])
+  assert.deepEqual(ids(html).filter(id => legacyIds.has(id)), [...legacyIds].filter(id => !removedIds.has(id)))
   for (const id of ['guard-idle-card', 'guard-rule-idle-enabled', 'guard-rule-idle-minutes-range', 'guard-rule-idle-minutes']) assert.ok(ids(html).includes(id))
-  const previous = spawnSync('git', ['show', '2a32356:src/panel.html'], { encoding: 'utf8' })
-  assert.equal(previous.status, 0)
-  assert.equal(ids(previous.stdout).length, 100)
-  assert.deepEqual(ids(html), ids(previous.stdout))
+  assert.deepEqual(ids(html).filter(id => !legacyIds.has(id)), ['guard-idle-card', 'guard-rule-idle-enabled', 'guard-rule-idle-minutes-range', 'guard-rule-idle-minutes'])
   assert.match(html, /id="nav-guard"[^>]+>压缩</)
   assert.deepEqual(Array.from(html.matchAll(/data-idle-preset="(\d+)"/g), (match: RegExpMatchArray) => match[1]), ['2', '3', '5', '10'])
   const tracked = spawnSync('git', ['ls-files', '-z'], { encoding: 'utf8' })
   assert.equal(tracked.status, 0)
   const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
-  const frozenPaths = new Set(['orca-plugin.json', 'src/orchestration.mjs'])
+  const frozenPaths = new Set(['orca-plugin.json'])
   const scanPaths = tracked.stdout.split('\0').map((path: string) => path.replaceAll('\\', '/')).filter(path =>
     !frozenPaths.has(path) && /\.(?:ts|mts|js|mjs|html|css|json|md|ps1)$/.test(path))
   for (const path of scanPaths) {
@@ -4664,13 +4519,14 @@ test('v0.5.4 scans running work or unsafe sessions quickly and keeps ended sessi
   assert.equal(main.scanIntervalMs([{ ...safe, running: false, liveState: 'done', safePoint: false }], false), 30_000)
 })
 
-test('v0.5.4 panels render TPS precision and update only elapsed text while preserving all 100 DOM IDs', () => {
+test('v0.5.4 panels render TPS precision and update only elapsed text while preserving all non-Harness DOM IDs', () => {
   const baseline = spawnSync('git', ['show', '77425c90f1629565b6a9891f5bb0ed2a42100294:src/panel.html'], { encoding: 'utf8' })
   assert.equal(baseline.status, 0)
   const ids = (html: string) => Array.from(html.matchAll(/\bid="([^"]+)"/g), match => match[1])
   const html = readFileSync('src/panel.html', 'utf8')
-  assert.equal(ids(html).length, 100)
-  assert.deepEqual(ids(html), ids(baseline.stdout))
+  const removedIds = new Set(['cfg-harness-enabled', 'cfg-harness-text', 'harness-save-status', 'btn-save-harness'])
+  assert.equal(ids(html).length, 96)
+  assert.deepEqual(ids(html), ids(baseline.stdout).filter(id => !removedIds.has(id)))
   assert.match(html, /<button type="button" data-session-sort="effective_tps" aria-pressed="false">有效 TPS<\/button>/)
   const css = readFileSync('src/panel.css', 'utf8')
   assert.match(css, /\.session-sort-bar\s*\{[^}]*repeat\(4, minmax\(0, 1fr\)\)/)
@@ -5243,35 +5099,9 @@ test('v0.5.5 routing rejects managed markers and sanitizes stored inputs defensi
     const matrix = compileRoutingMatrix([rule])
     assert.match(matrix, /完整名称/)
     assert.equal(/<!-- omtc:|-->/.test(matrix), false)
-    assert.equal(compileOrchestrationPrompt([], defaultStageFenceConfig).includes(RULE_MARKER), false)
-    assert.equal(normalizeInjections({ text: 'a'.repeat(16001) }, { text: 'b'.repeat(16001) }, undefined).botInjection.text.length, 16000)
+    assert.equal(compileRoutingMatrix([]).includes(RULE_MARKER), false)
+    assert.equal(normalizeBotInjection({ text: 'a'.repeat(16001) }).text.length, 16000)
   } finally { await worker.deactivate() }
-})
-
-test('v0.5.5 MCP fails closed when the caller session database cannot be read', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'omtc-mcp-unavailable-'))
-  const storage = join(directory, 'storage.json')
-  const secret = 'Harness policy fixture'
-  try {
-    await writeFile(storage, JSON.stringify({ harnessInjection: { enabled: true, text: secret } }))
-    await writeFile(join(directory, 'orchestration.db'), 'invalid SQLite header')
-    const frames = [
-      { id: 1, method: 'initialize' }, { id: 2, method: 'tools/list' },
-      { id: 3, method: 'tools/call', params: { name: 'omtc_harness_instructions' } }
-    ].map(request => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n'
-    const mcp = spawnSync(process.execPath, [join(process.cwd(), 'mcp', 'omtc-orchestration.mjs')], {
-      cwd: directory, input: frames, encoding: 'utf8', windowsHide: true, timeout: 4000,
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ORCA_USER_DATA_PATH: directory,
-        OMCZ_STORAGE_PATH: storage, OMCZ_CALLER_CWD: directory, OMCZ_CALLER_PPID: '0',
-        ORCA_AGENT_SESSION_ID: 'unverified-session', ORCA_TERMINAL_HANDLE: 'structworker_unverified', ORCA_BOT_TOOLS_TOKEN: '' }
-    })
-    assert.equal(mcp.status, 0, mcp.stderr)
-    assert.equal(mcp.stdout.includes(secret), false)
-    const [init, list, call] = mcp.stdout.trim().split('\n').map(line => JSON.parse(line))
-    assert.equal(init.result.instructions, '')
-    assert.deepEqual(list.result.tools, [])
-    assert.equal(call.error.code, -32602)
-  } finally { await rm(directory, { recursive: true, force: true }) }
 })
 
 test('v0.5.5 floating HTTP ignores an aborted RPC body and clears every SSE heartbeat', async () => {
@@ -6110,7 +5940,7 @@ test('v0.6.1 OmtcHostWindow 5th Settings button, vm sandbox dynamic gauges & set
   const panelHtml = readFileSync('src/panel.html', 'utf8')
   const panelJs = readFileSync('src/panel-ui.js', 'utf8')
   const staticIds = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
-  assert.equal(staticIds.length, 100)
+  assert.equal(staticIds.length, 96)
   assert.ok(panelHtml.includes('<html lang="zh-CN" class="dark">'))
   assert.equal(panelJs.includes('window.' + 'state.changed'), false)
 
@@ -7012,7 +6842,7 @@ test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memo
   const panelHtml = readFileSync('src/panel.html', 'utf8')
   const panelJs = readFileSync('src/panel-ui.js', 'utf8')
   const staticIds = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
-  assert.equal(staticIds.length, 100)
+  assert.equal(staticIds.length, 96)
   const staticTabs = [...panelHtml.matchAll(/\bdata-tab="([^"]+)"/g)].map(match => match[1])
   assert.deepEqual(staticTabs, ['anatomy', 'guard', 'routing', 'orchestration'])
   assert.equal(panelJs.includes('window.' + 'state.changed'), false)
@@ -8433,7 +8263,6 @@ rl.on('line', line => {
 
 test('v0.8.0 mcp-hub-manager 3-client scan/patch, smart exemptions, WAL surgical rollback preserving new client fields & env redaction', async () => {
   // Smart exemptions & redaction checks
-  assert.equal(classifyMcpServer('omtc-orchestration', { transport: 'stdio', command: 'node', args: ['mcp/omtc-orchestration.mjs'] }).classification, 'exempt')
   assert.equal(classifyMcpServer('orca-bridge', { transport: 'stdio', command: 'orca', args: ['mcp', 'stdio-bridge'] }).classification, 'exempt')
   assert.equal(classifyMcpServer('node_repl', { transport: 'stdio', command: 'node', args: ['repl.js'], env: { CODEX_HOME: 'C:/home' } }).classification, 'exempt')
   assert.equal(classifyMcpServer('rel-tool', { transport: 'stdio', command: 'node', args: ['./scripts/local.js'] }).classification, 'exempt')
@@ -8461,9 +8290,9 @@ test('v0.8.0 mcp-hub-manager 3-client scan/patch, smart exemptions, WAL surgical
           args: ['-y', '@pkg/ssh-mcp', '--token', 'claude-super-secret'],
           env: { API_SECRET: 'env-super-secret-claude' }
         },
-        'omtc-orchestration': {
+        'omtc-local-pool': {
           command: 'node',
-          args: ['C:/dev/omtc/mcp/omtc-orchestration.mjs']
+          args: ['C:/dev/omtc/mcp/local-pool.mjs']
         }
       },
       projects: {
@@ -8594,7 +8423,7 @@ test('v0.8.0 mcp-hub-manager 3-client scan/patch, smart exemptions, WAL surgical
       // Verify poolable entries were patched and exempt entries stayed untouched
       const patchedClaude = JSON.parse(await readFile(claudePath, 'utf8')) as typeof originalClaude & { lastOpenedAt?: number }
       assert.match(String((patchedClaude.mcpServers['shared-ssh'] as unknown as { url?: string }).url), /^http:\/\/127\.0\.0\.1:18971\/mcp\//)
-      assert.deepEqual(patchedClaude.mcpServers['omtc-orchestration'], originalClaude.mcpServers['omtc-orchestration'])
+      assert.match(String((patchedClaude.mcpServers['omtc-local-pool'] as unknown as { url?: string }).url), /^http:\/\/127\.0\.0\.1:18971\/mcp\//)
       assert.match(String((patchedClaude.projects['F:/demo'].mcpServers['proj-ctx'] as unknown as { url?: string }).url), /^http:\/\/127\.0\.0\.1:18971\/mcp\//)
 
       const patchedCodexRaw = await readFile(codexPath, 'utf8')
@@ -8804,8 +8633,8 @@ test('v0.8.0 UI vm sandbox: single-row 7 tabs, guard toggle inside #tab-guard, M
 
   // Panel HTML immutable static DOM ID & 4 data-tab contract
   const staticIds = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(m => m[1])
-  assert.equal(staticIds.length, 100)
-  assert.equal(new Set(staticIds).size, 100)
+  assert.equal(staticIds.length, 96)
+  assert.equal(new Set(staticIds).size, 96)
   assert.deepEqual([...panelHtml.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]), ['anatomy', 'guard', 'routing', 'orchestration'])
 
   // Orca pure neutral black-gray palette (R === G === B), single-row 7-tab grid, narrow viewport breakpoint
@@ -9088,15 +8917,15 @@ test('v0.8.0 UI vm sandbox: single-row 7 tabs, guard toggle inside #tab-guard, M
         sharedPid: null
       },
       {
-        id: 'omtc-orchestration',
-        displayName: 'omtc-orchestration',
+        id: 'orca-stdio-bridge',
+        displayName: 'orca-stdio-bridge',
         classification: 'exempt',
-        exemptReason: 'omtc-orchestration 依赖调用方工作目录与 PID 身份隔离',
+        exemptReason: '关联 Orca CLI 或 stdio-bridge，依赖当前运行上下文',
         enabled: true,
         runtimeState: 'exempt_isolated',
-        clients: ['claude', 'codex', 'agy'],
-        sources: [{ client: 'claude', configPath: 'C:/u/.claude.json', scope: 'plugin', currentlyPatched: false }],
-        commandPreview: 'node C:/dev/omtc/mcp/omtc-orchestration.mjs',
+        clients: ['codex'],
+        sources: [{ client: 'codex', configPath: 'C:/u/.codex/config.toml', scope: 'global', currentlyPatched: false }],
+        commandPreview: 'orca mcp stdio-bridge',
         sharedEndpointPreview: null,
         rawProcessCount: 1,
         rawMemoryBytes: 40 * 1024 * 1024,
@@ -9179,7 +9008,7 @@ test('v0.8.0 UI vm sandbox: single-row 7 tabs, guard toggle inside #tab-guard, M
   assert.equal(mcpView.classList.contains('hidden'), false)
   assert.match(mcpView.innerHTML, /data-mcp-server-id="ssh-mcp"/)
   assert.match(mcpView.innerHTML, /data-mcp-server-id="ctx7"/)
-  assert.match(mcpView.innerHTML, /data-mcp-server-id="omtc-orchestration"/)
+  assert.match(mcpView.innerHTML, /data-mcp-server-id="orca-stdio-bridge"/)
   assert.match(mcpView.innerHTML, /data-mcp-sentinel="1"/)
 
   // Expand Diff panel and confirm mcpHub.changed SSE preserves expansion state
@@ -9198,12 +9027,12 @@ test('v0.8.0 UI vm sandbox: single-row 7 tabs, guard toggle inside #tab-guard, M
   }
   clickFilter('shared')
   assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="ssh-mcp"'), true)
-  assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="omtc-orchestration"'), false)
+  assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="orca-stdio-bridge"'), false)
   clickFilter('standby')
   assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="ctx7"'), true)
   assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="ssh-mcp"'), false)
   clickFilter('exempt')
-  assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="omtc-orchestration"'), true)
+  assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="orca-stdio-bridge"'), true)
   assert.equal(mcpView.innerHTML.includes('data-mcp-server-id="ssh-mcp"'), false)
   clickFilter('all')
 
@@ -10053,7 +9882,7 @@ test('ocean is a passive grayscale layer below the four-level board', () => {
   }
   const panelBaseline = spawnSync('git', ['show', 'ae11b3a:src/panel.html'], { encoding: 'utf8' })
   assert.equal(panelBaseline.status, 0)
-  assert.equal(readFileSync('src/panel.html', 'utf8'), panelBaseline.stdout)
+  assert.equal(readFileSync('src/panel.html', 'utf8'), stripHarnessCard(panelBaseline.stdout))
   assert.match(readFileSync('src/orchestration.mjs', 'utf8'), /HIGH_WATERMARK_REUSE_RULE/)
   assert.match(compileRoutingMatrix([defaultRoutingRules[0]]), /高水位复用铁律/)
 })
@@ -10682,8 +10511,8 @@ test('v0.8.1 board markup, neutral palette, LOD threshold, viewport retention, p
   assert.match(panelUi, /class="overview-board-btn" data-action="open-board"/)
   assert.match(panelUi, /board\.openWindow/)
   const ids = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
-  assert.equal(ids.length, 100)
-  assert.equal(new Set(ids).size, 100)
+  assert.equal(ids.length, 96)
+  assert.equal(new Set(ids).size, 96)
   for (const token of ['OmtcBoardWindow', 'HTLEFT', 'WM_SETFOCUS', 'WM_ACTIVATE', 'WM_PARENTNOTIFY', 'WM_MOUSEACTIVATE', 'Chrome_RenderWidgetHostHWND', 'boardMode']) {
     assert.ok(CONTROLLER_SCRIPT.includes(token), `Missing board contract token: ${token}`)
   }
@@ -10957,9 +10786,8 @@ test('board bot container has no nested buttons and hover linkage keeps session 
     assert.equal(new Set(rgb).size, 1, hex)
   }
   const baseline = spawnSync('git', ['show', 'ae11b3a:src/panel.html'], { encoding: 'utf8' })
-  assert.equal(readFileSync('src/panel.html', 'utf8'), baseline.stdout)
-  const frozenFiles = spawnSync('git', ['diff', '--exit-code', 'b40b31c', '--', 'src/panel.html'], { encoding: 'utf8' })
-  assert.equal(frozenFiles.status, 0, frozenFiles.stdout || frozenFiles.stderr)
+  assert.equal(readFileSync('src/panel.html', 'utf8'), stripHarnessCard(baseline.stdout))
+  assert.ok(!readFileSync('src/panel.html', 'utf8').includes('cfg-harness-'))
   assert.match(readFileSync('src/orchestration.mjs', 'utf8'), /高水位复用铁律/)
 
   const baselineManifestSource = spawnSync('git', ['show', 'b40b31c:orca-plugin.json'], { encoding: 'utf8' })
@@ -10969,6 +10797,8 @@ test('board bot container has no nested buttons and hover linkage keeps session 
 
   const baselineManifest = JSON.parse(baselineManifestSource.stdout)
   const manifest = JSON.parse(manifestSource.stdout)
+  delete manifest.contributes.mcpServers
+  delete baselineManifest.contributes.mcpServers
   assert.equal(manifest.capabilities.length, 8)
   assert.equal(manifest.version, '0.9.11')
   const addedSettings = manifest.contributes.settings.splice(baselineManifest.contributes.settings.length)
@@ -12016,8 +11846,12 @@ test('P0-B dispatch storage sanitizes dirty records and bounds persistence to th
 })
 
 test('P0 frozen surfaces have zero diff against 374848a', () => {
-  const frozen = ['orca-plugin.json', 'src/panel.html', 'src/board.html', 'src/board.css', 'src/board-ui.js',
-    'src/board-topology.ts', 'mcp/omtc-mcp-hub.mjs', 'mcp/omtc-orchestration.mjs', 'src/floating-window.ts']
+  const frozen = ['src/board.html', 'src/board.css', 'src/board-ui.js',
+    'src/board-topology.ts', 'mcp/omtc-mcp-hub.mjs', 'src/floating-window.ts']
+  assert.deepEqual(readdirSync('mcp'), ['omtc-mcp-hub.mjs'])
+  assert.equal(existsSyncSafe('test/mcp-server.test.ts'), false)
+  assert.equal(existsSyncSafe('orca-plugin.json'), true)
+  assert.equal(JSON.parse(readFileSync('orca-plugin.json', 'utf8')).contributes.mcpServers, undefined)
   const result = spawnSync('git', ['diff', '--exit-code', '374848a', '--', ...frozen], { encoding: 'utf8', windowsHide: true })
   assert.equal(result.status, 0, result.stderr + result.stdout)
 })

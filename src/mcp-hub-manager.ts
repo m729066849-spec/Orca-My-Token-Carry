@@ -372,13 +372,6 @@ export function classifyMcpServer(
   const args = def.args ?? []
   const cmdBase = basename(cmd).toLowerCase()
 
-  if (cleanKey === 'omtc-orchestration' || args.some(a => a.includes('omtc-orchestration'))) {
-    return {
-      classification: 'exempt',
-      exemptReason: 'omtc-orchestration 依赖调用方工作目录与 PID 身份隔离'
-    }
-  }
-
   if (
     cmdBase === 'orca' ||
     cmdBase === 'orca.exe' ||

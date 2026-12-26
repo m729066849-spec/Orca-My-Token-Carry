@@ -423,7 +423,7 @@ const state = {
   expandedRouteIds: new Set(),
   knownRouteIds: new Set(),
   botSync: null,
-  injectionEdits: { bot: { draft: null, pending: null, feedback: '', composing: false }, harness: { draft: null, pending: null, feedback: '', composing: false } },
+  injectionEdits: { bot: { draft: null, pending: null, feedback: '', composing: false } },
   catalog: null,
   guard: null,
   guardFetchedAt: 0,
@@ -643,8 +643,7 @@ function createDefaultConfig() {
     compactCommand: '/compact',
     agentRoutesIngestMode: 'auto',
     routingRules: structuredClone(DEFAULT_RULES),
-    botInjection: { enabled: true, includeRouting: true, text: '' },
-    harnessInjection: { enabled: true, text: '' }
+    botInjection: { enabled: true, includeRouting: true, text: '' }
   }
 }
 
@@ -655,8 +654,7 @@ function normalizeConfigForClient(raw) {
     ...base,
     ...cfg,
     routingRules: Array.isArray(cfg.routingRules) ? cfg.routingRules : base.routingRules,
-    botInjection: { ...base.botInjection, ...(cfg.botInjection && typeof cfg.botInjection === 'object' ? cfg.botInjection : {}) },
-    harnessInjection: { ...base.harnessInjection, ...(cfg.harnessInjection && typeof cfg.harnessInjection === 'object' ? cfg.harnessInjection : {}) }
+    botInjection: { ...base.botInjection, ...(cfg.botInjection && typeof cfg.botInjection === 'object' ? cfg.botInjection : {}) }
   }
 }
 
@@ -2291,8 +2289,7 @@ function renderDrawers() {
 }
 
 const injectionCards = [
-  { name: 'bot', key: 'botInjection' },
-  { name: 'harness', key: 'harnessInjection' }
+  { name: 'bot', key: 'botInjection' }
 ]
 
 function renderInjections() {
@@ -3423,7 +3420,6 @@ async function saveConfig(partial, successMsg, options = {}) {
   if (!base) return null
   const next = { ...structuredClone(base), ...partial }
   delete next.botInjection
-  delete next.harnessInjection
   try {
     const saved = await orca.plugin.request('dispatch.config.save', { config: next })
     state.config = saved

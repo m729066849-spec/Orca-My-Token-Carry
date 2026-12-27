@@ -2573,6 +2573,7 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
     let daemonStatus = await probeDaemon()
 
     const shouldApplyTakeover = Boolean(
+      !disposed &&
       options.applyTakeover &&
       cur.mcpHubEnabled &&
       groups.some(g => g.classification === 'poolable' && g.enabled)
@@ -2722,6 +2723,7 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
     },
     restoreNative(signal?: AbortSignal) {
       return enqueue(async (): Promise<McpHubActionResult> => {
+        const beforeLedger = readLedger()
         const daemon = await probeDaemon()
         let ok = true
         let message = '已按备份账本恢复三端原生 stdio 配置'
@@ -2734,16 +2736,22 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
             3000
           ).catch(() => null)
           if (!resp || resp.status !== 200) {
-            if (allowHostFiles) {
-              const localRes = restoreMcpHubLedgerSync(ledgerPath)
-              ok = localRes.ok
-              if (!ok) message = localRes.errors.join('；')
-            }
+            message = '中枢管理接口未确认，已改用本地账本还原原生 stdio'
           }
-        } else if (allowHostFiles) {
+        }
+        if (allowHostFiles) {
+          // Always run local WAL rollback as well so restoration never depends on daemon reachability.
           const localRes = restoreMcpHubLedgerSync(ledgerPath)
-          ok = localRes.ok
-          if (!ok) message = localRes.errors.join('；')
+          if (!localRes.ok) {
+            ok = false
+            message = localRes.errors.join('；')
+          }
+          for (const entry of beforeLedger.entries) {
+            const norm = normalizePathCompare(entry.configPath)
+            try {
+              if (existsSync(entry.configPath)) selfWrittenHashes.set(norm, sha256Hex(readFileSync(entry.configPath)))
+            } catch {}
+          }
         }
         const next = await performScan({ applyTakeover: false, signal, note: message })
         return { ok, message, state: next }
@@ -2767,6 +2775,16 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
     },
     async handleSettingsChanged(previous: GlobalSettings, next: GlobalSettings, signal?: AbortSignal) {
       if (previous.mcpHubEnabled && !next.mcpHubEnabled) {
+        await this.restoreNative(signal)
+        state = {
+          ...state,
+          summary: { ...state.summary, enabled: false, autoTakeover: next.mcpHubAutoTakeover }
+        }
+        return
+      }
+      if (previous.mcpHubAutoTakeover && !next.mcpHubAutoTakeover) {
+        // Turning off automatic takeover also restores external MCP configs from the WAL ledger
+        // so disabling takeover never leaves hub URLs behind in third-party config files.
         await this.restoreNative(signal)
         return
       }
@@ -2792,30 +2810,39 @@ export function createMcpHubManager(deps: McpHubManagerDeps = {}): McpHubManager
         }
       }
     },
-    async handleWorkerDispose(options = {}) {
-      if (options.restoreImmediately) {
-        if (enableBackground || hasInjectedSources) {
-          restoreMcpHubLedgerSync(ledgerPath)
-        }
-        if (currentDaemon.online && currentDaemon.adminToken) {
-          await daemonRequest(
-            'POST',
-            `http://127.0.0.1:${currentDaemon.port}/internal/shutdown`,
-            { 'x-omtc-admin-token': currentDaemon.adminToken },
-            { restoreNative: true },
-            800
-          ).catch(() => {})
-        }
-        return
+    async handleWorkerDispose(_options: { restoreImmediately?: boolean } = {}) {
+      // Always restore external MCP configs on worker teardown (disable/uninstall/hot-update),
+      // never gated on mcpHubEnabled. Run the synchronous ledger rollback first so it completes
+      // even if the hub daemon is unresponsive, then ask the daemon to shut down and restore.
+      if (allowHostFiles) {
+        restoreMcpHubLedgerSync(ledgerPath)
       }
-      if (currentDaemon.online && currentDaemon.adminToken) {
+      let daemon = currentDaemon.online ? currentDaemon : null
+      if (!daemon && (allowHostFiles || deps.daemonRequest)) {
+        daemon = await probeDaemon().catch(() => null)
+      }
+      if (daemon?.online && currentDaemon.adminToken) {
+        const resp = await daemonRequest(
+          'POST',
+          `http://127.0.0.1:${daemon.port}/internal/shutdown`,
+          { 'x-omtc-admin-token': currentDaemon.adminToken },
+          { restoreNative: true },
+          1500
+        ).catch(() => null)
+        if (resp?.status === 200) {
+          currentDaemon.online = false
+          return
+        }
         await daemonRequest(
           'POST',
-          `http://127.0.0.1:${currentDaemon.port}/internal/worker-detached`,
+          `http://127.0.0.1:${daemon.port}/internal/worker-detached`,
           { 'x-omtc-admin-token': currentDaemon.adminToken },
           {},
           800
         ).catch(() => {})
+      }
+      if (allowHostFiles) {
+        restoreMcpHubLedgerSync(ledgerPath)
       }
     },
     dispose() {

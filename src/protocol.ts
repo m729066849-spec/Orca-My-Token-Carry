@@ -252,7 +252,8 @@ export type AgentRoutesIngestMode = 'auto' | 'confirm'
 
 export type CallerIdentityKind = 'bot' | 'bot_worker' | 'harness_worker' | 'harness' | 'harness_tui' | 'unknown'
 export type BotInjection = { enabled: boolean; text: string; includeRouting: boolean }
-export type BotSyncStatus = { syncedBots: number; totalBots: number; watching: boolean; lastError: string | null; syncing?: boolean }
+export type BotSyncStatus = { syncedBots: number; totalBots: number; watching: boolean; lastError: string | null; syncing?: boolean; cleanedBots?: number; lastCleanedAt?: number | null }
+export type BotSoulCleanupResult = { ok: boolean; scannedBots: number; cleanedBots: number; removedBlocks: number; lastError: string | null }
 export type AgentKind = CompactAgent
 
 export type GlobalSettings = {
@@ -341,12 +342,12 @@ export const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   boardEdgeAutoOpen: true,
   boardShortcut: 'Alt+B',
   agyAutoRetryOnZeroSecFail: true,
-  memoryAutoT0Enabled: true,
-  memoryAutoT1Enabled: true,
+  memoryAutoT0Enabled: false,
+  memoryAutoT1Enabled: false,
   memoryAutoT1ThresholdPct: 85,
   memoryScanIntervalSec: 90,
-  mcpHubEnabled: true,
-  mcpHubAutoTakeover: true,
+  mcpHubEnabled: false,
+  mcpHubAutoTakeover: false,
   mcpHubPort: 18971,
   mcpHubIdleMinutes: 15
 }
@@ -675,9 +676,9 @@ export type DispatchConfig = {
 }
 
 export const configDefaults: DispatchConfig = {
-  enablePromptInjection: true,
+  enablePromptInjection: false,
   autoCompactEnabled: true,
-  syncCodexAutoCompactLimit: true,
+  syncCodexAutoCompactLimit: false,
   guardShowWaiting: false,
   maxContextTokens: 150_000,
   maxTurnsInterval: 40,
@@ -685,7 +686,7 @@ export const configDefaults: DispatchConfig = {
   extraOrchestrationNotes: '大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。',
   agentRoutesIngestMode: 'auto',
   routingRules: defaultRoutingRules,
-  botInjection: defaultBotInjection
+  botInjection: { ...defaultBotInjection, enabled: false }
 }
 
 export const limits = {
@@ -1177,6 +1178,7 @@ declare module 'orca' {
     }
     'dispatch.injections.patch': { input: { botInjection?: Partial<BotInjection> }; output: DispatchConfig }
     'dispatch.botSync.get': { output: BotSyncStatus }
+    'dispatch.botSoul.cleanup': { input?: Record<string, never>; output: BotSoulCleanupResult }
     'dispatch.openSession': { input: { key: string; mode?: DeepLinkHistoryMode }; output: OpenSessionResult }
     'routes.export': { output: OmczRoutesExportPayload }
     'routes.import': { input: { json: unknown; persist?: boolean }; output: RoutesImportResult }

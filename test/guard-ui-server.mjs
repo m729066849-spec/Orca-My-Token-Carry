@@ -34,12 +34,12 @@ const DEFAULT_GLOBAL_SETTINGS = {
   guardShowWaiting: false,
   boardShortcut: 'Alt+B',
   agyAutoRetryOnZeroSecFail: true,
-  memoryAutoT0Enabled: true,
-  memoryAutoT1Enabled: true,
+  memoryAutoT0Enabled: false,
+  memoryAutoT1Enabled: false,
   memoryAutoT1ThresholdPct: 85,
   memoryScanIntervalSec: 90,
-  mcpHubEnabled: true,
-  mcpHubAutoTakeover: true,
+  mcpHubEnabled: false,
+  mcpHubAutoTakeover: false,
   mcpHubPort: 18971,
   mcpHubIdleMinutes: 15
 }
@@ -100,7 +100,7 @@ function normalizeGlobalSettings(raw, fallback = DEFAULT_GLOBAL_SETTINGS) {
 }
 
 const config = {
-  autoCompactEnabled: true, guardShowWaiting: false, syncCodexAutoCompactLimit: true,
+  autoCompactEnabled: true, guardShowWaiting: false, syncCodexAutoCompactLimit: false,
   maxContextTokens: 800000, maxTurnsInterval: 200, compactCommand: '/compact',
   agentRoutesIngestMode: 'auto', routingRules: defaultRoutingRules,
   botInjection: { ...defaultBotInjection, enabled: false },
@@ -1279,6 +1279,12 @@ function request(name, input) {
   }
   if (name === 'kernel.getModels' || name === 'kernel.refreshModels') return liveCatalog
   if (name === 'dispatch.botSync.get') return botSyncStatus()
+  if (name === 'dispatch.botSoul.cleanup') {
+    config.botInjection = { ...config.botInjection, enabled: false }
+    emit('dispatch.config.changed', config)
+    emit('dispatch.botSync.changed', botSyncStatus())
+    return { ok: true, scannedBots: 0, cleanedBots: 0, removedBlocks: 0, lastError: null }
+  }
   if (name === 'dispatch.injections.patch') {
     if (input?.botInjection) Object.assign(config.botInjection, input.botInjection)
     emit('dispatch.config.changed', config)

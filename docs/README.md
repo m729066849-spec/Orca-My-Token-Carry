@@ -1,4 +1,10 @@
-# omtc v0.9.12
+# omtc v0.9.13
+
+## v0.9.13
+
+- **高权限功能全部改为默认关闭（显式开启）**：`mcpHubEnabled` / `mcpHubAutoTakeover`、SOUL.md 注入（`enablePromptInjection` / `defaultBotInjection.enabled`）、自动内存清理（`memoryAutoT0Enabled` / `memoryAutoT1Enabled`）以及 Codex 原生阈值同步（`syncCodexAutoCompactLimit` / `syncNativeConfig`）默认值统一改为 `false`；仅修改出厂默认值，保留已存用户配置不强制回写。
+- **停用与关闭时完整还原外部修改**：Worker dispose / 插件停用卸载时总是执行 `handleWorkerDispose` 账本还原（不再因 `mcpHubEnabled=true` 跳过）并关闭 Hub 守护进程；关闭 `mcpHubAutoTakeover` 或点击「一键还原原生 stdio」同样按 `mcp-hub-backup-ledger.json` 还原原生 stdio（还原按钮同时关闭自动接管防止立即重接管）。关闭 Bot 注入、点击新增「清除 SOUL.md 注入」按钮（`dispatch.botSoul.cleanup` RPC）或 dispose 时，从 `~/.orca/bots/*/SOUL.md` 精确剥离 omtc 托管块。dispose 时清理仍由 omtc 托管的 Codex `model_auto_compact_token_limit`。
+- **面板说明与根 README 隐私披露**：在 MCP 中枢、自动内存清理、SOUL.md 注入与 Codex 阈值同步开关附近补充外部文件路径、还原机制与默认关闭提示；根 `README.md` 新增完整 `Permissions & Privacy` 章节，披露 Orca 私有 SQLite / `bot-look-around.json` 只读访问、外部配置与 `SOUL.md` 写入及还原方式、Windows 进程枚举与 `Stop-Process` 终止条件、本机 Electron 壳窗口与 127.0.0.1 回环 HTTP/SSE 服务、以及纯官方 `orca` CLI 远程发现（不读 `~/.ssh/config`、不发起 SSH）。
 
 ## v0.9.12
 

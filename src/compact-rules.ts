@@ -19,7 +19,7 @@ export const DEFAULT_HARD_CAP_TOKENS = 240_000
 export const COMPACT_RULES_MIGRATION_VERSION = 2
 export const DEFAULT_COMPACT_RULES_BY_AGENT: CompactRulesByAgent = {
   antigravity: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 35, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 },
-  codex: { enabled: true, idleGateEnabled: true, idleGateMinutes: 5, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 50, syncNativeConfig: true, cooldownMs: 180000, cooldownTurns: 8 },
+  codex: { enabled: true, idleGateEnabled: true, idleGateMinutes: 5, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 50, syncNativeConfig: false, cooldownMs: 180000, cooldownTurns: 8 },
   claude: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 50, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 }
 }
 export function compactAgent(raw: string): CompactAgent | null {
@@ -51,11 +51,11 @@ function boundRule(agent: CompactAgent, rule: CompactRule): CompactRule {
   rule.hardCapTokens = Math.max(minimum, Math.min(ceiling, rule.hardCapTokens))
   return rule
 }
-export function normalizeCompactRules(raw: unknown, legacySync: unknown = true): CompactRulesByAgent {
+export function normalizeCompactRules(raw: unknown, legacySync: unknown = false): CompactRulesByAgent {
   const rules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
   // Only an absent map is a migration; existing partial maps never consult legacy settings.
   if (raw == null) {
-    rules.codex.syncNativeConfig = typeof legacySync === 'boolean' ? legacySync : true
+    rules.codex.syncNativeConfig = typeof legacySync === 'boolean' ? legacySync : false
     return rules
   }
   const source = record(raw)
@@ -68,7 +68,7 @@ export function normalizeCompactRules(raw: unknown, legacySync: unknown = true):
   return rules
 }
 // One-time v2 migration: old persisted 800k/500-turn rules bypassed OMTC thresholds entirely.
-export function migrateCompactRules(raw: unknown, storedVersion: unknown, legacySync: unknown = true): CompactRulesByAgent {
+export function migrateCompactRules(raw: unknown, storedVersion: unknown, legacySync: unknown = false): CompactRulesByAgent {
   const rules = normalizeCompactRules(raw, legacySync)
   const version = typeof storedVersion === 'number' && Number.isFinite(storedVersion) ? storedVersion : 0
   if (version >= COMPACT_RULES_MIGRATION_VERSION) return rules

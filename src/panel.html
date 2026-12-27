@@ -240,7 +240,7 @@
             <div id="guard-codex-controls" class="hidden">
               <label class="guard-waiting-toggle"><input type="checkbox" id="cfg-sync-codex" data-rule-field="syncNativeConfig" /> 同步 Codex 原生阈值</label>
               <div id="codex-sync-status-row"><span class="pill pill-muted" id="codex-sync-badge">读取中</span><span class="sync-status" id="codex-sync-label"></span><span class="sync-sub muted-text" id="codex-sync-meta"></span></div>
-              <div id="codex-sync-hint" class="field-hint">关闭时撤销 omtc 写入的阈值，回退 Codex 原生约 90% 窗口保底线；已有会话需重开生效。轮数仅作 omtc 监测提醒。</div>
+              <div id="codex-sync-hint" class="field-hint">默认关闭，不会写入 ~/.codex/config.toml。开启后将修改 model_auto_compact_token_limit；关闭开关、停用插件或执行停用时会撤销 omtc 写入的阈值，回退 Codex 原生约 90% 窗口保底线；已有会话需重开生效。轮数仅作 omtc 监测提醒。</div>
             </div>
             <details class="guard-advanced"><summary>冷却与全局高级设置</summary>
               <div class="form-grid">
@@ -282,8 +282,10 @@
               </label>
             </div>
             <textarea id="cfg-bot-text" class="textarea mono" aria-label="Bot 编排提示词" rows="7" maxlength="16000" spellcheck="false" disabled></textarea>
+            <p class="muted-text" id="bot-soul-privacy-note">默认关闭。开启后将写入 ~/.orca/bots/*/SOUL.md 的 omtc 托管块；关闭开关、点击右侧清除按钮或停用插件时会从所有 Bot 的 SOUL.md 精确剥离该块并保留原有人设。</p>
             <div class="injection-footer">
               <span class="muted-text" id="bot-save-status" role="status"></span>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-clean-bot-soul" title="立即从 ~/.orca/bots/*/SOUL.md 移除全部 omtc 注入块并关闭 Bot 注入">清除 SOUL.md 注入</button>
               <button type="button" class="btn btn-primary btn-xs" id="btn-save-bot" disabled>保存提示词</button>
             </div>
           </div>

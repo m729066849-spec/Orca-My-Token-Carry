@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "token-dispatch-console",
   "name": "omtc",
-  "version": "0.9.12",
+  "version": "0.9.13",
   "license": "MIT",
   "repository": "https://github.com/m729066849-spec/Orca-My-Token-Carry",
   "author": { "name": "m729066849-spec" },
@@ -57,7 +57,7 @@
       {
         "key": "enablePromptInjection",
         "type": "boolean",
-        "default": true,
+        "default": false,
         "title": "启用编排模型路由运行时注入"
       },
       {
@@ -114,7 +114,7 @@
       {
         "key": "syncCodexAutoCompactLimit",
         "type": "boolean",
-        "default": true,
+        "default": false,
         "title": "同步阈值至 Codex 引擎 (config.toml)"
       }
     ]

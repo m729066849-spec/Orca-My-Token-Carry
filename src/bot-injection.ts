@@ -37,18 +37,67 @@ function missing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
 }
 
-async function updateSoul(path: string, text: string | null): Promise<void> {
-  const metadata = await lstat(path).catch(error => { if (!missing(error)) throw error })
-  if (metadata && !metadata.isFile()) throw new Error('SOUL.md 不是普通文件')
-  const original = metadata ? await readFile(path) : Buffer.alloc(0)
-  const next = reconcileSoul(original, text)
+export function cleanSoul(source: Buffer): { next: Buffer; removedBlocks: number } {
+  let next = source
+  let removedBlocks = 0
+  while (true) {
+    const start = next.indexOf(beginMarker)
+    if (start < 0) break
+    const end = next.indexOf(endMarker, start + beginMarker.length)
+    if (end < 0) {
+      next = Buffer.concat([next.subarray(0, start), next.subarray(start + beginMarker.length)])
+      break
+    }
+    next = Buffer.concat([next.subarray(0, start), next.subarray(end + endMarker.length)])
+    removedBlocks++
+  }
+  const orphanEnd = next.indexOf(endMarker)
+  if (orphanEnd >= 0) next = Buffer.concat([next.subarray(0, orphanEnd), next.subarray(orphanEnd + endMarker.length)])
+  return { next, removedBlocks }
+}
+
+export async function cleanAllSoulBlocks(root: string): Promise<{ scannedBots: number; cleanedBots: number; removedBlocks: number; lastError: string | null }> {
+  let scannedBots = 0
+  let cleanedBots = 0
+  let removedBlocks = 0
+  let lastError: string | null = null
+  let dirs: Array<{ name: string; isDirectory(): boolean }>
+  try {
+    dirs = await readdir(root, { withFileTypes: true })
+  } catch (error) {
+    if (missing(error)) return { scannedBots: 0, cleanedBots: 0, removedBlocks: 0, lastError: null }
+    return { scannedBots: 0, cleanedBots: 0, removedBlocks: 0, lastError: error instanceof Error ? error.message : String(error) }
+  }
+  for (const dir of dirs) {
+    if (!dir.isDirectory()) continue
+    scannedBots++
+    try {
+      const path = join(root, dir.name, 'SOUL.md')
+      const metadata = await lstat(path).catch(error => { if (!missing(error)) throw error })
+      if (!metadata) continue
+      if (!metadata.isFile()) throw new Error('SOUL.md 不是普通文件')
+      const original = await readFile(path)
+      const { next, removedBlocks: count } = cleanSoul(original)
+      if (!next.equals(original)) {
+        await writeSoulBytes(path, original, next, metadata.mode)
+        cleanedBots++
+        removedBlocks += count
+      }
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error)
+    }
+  }
+  return { scannedBots, cleanedBots, removedBlocks, lastError }
+}
+
+async function writeSoulBytes(path: string, original: Buffer, next: Buffer, mode = 0o600, exists = true): Promise<void> {
   if (next.equals(original)) return
   const temporary = join(dirname(path), '.omtc-soul-' + randomUUID() + '.tmp')
   try {
-    await writeFile(temporary, next, { flag: 'wx', mode: metadata?.mode ?? 0o600 })
+    await writeFile(temporary, next, { flag: 'wx', mode })
     for (let attempt = 0; ; attempt++) {
       const current = await readFile(path).catch(error => { if (!missing(error)) throw error })
-      if (metadata ? !current?.equals(original) : current !== undefined) throw new Error('SOUL.md 在同步时发生变更')
+      if (exists ? !current?.equals(original) : current !== undefined) throw new Error('SOUL.md 在同步时发生变更')
       try {
         await rename(temporary, path)
         return
@@ -61,6 +110,15 @@ async function updateSoul(path: string, text: string | null): Promise<void> {
   } finally {
     await unlink(temporary).catch(error => { if (!missing(error)) throw error })
   }
+}
+
+async function updateSoul(path: string, text: string | null): Promise<void> {
+  const metadata = await lstat(path).catch(error => { if (!missing(error)) throw error })
+  if (metadata && !metadata.isFile()) throw new Error('SOUL.md 不是普通文件')
+  if (!metadata && text === null) return
+  const original = metadata ? await readFile(path) : Buffer.alloc(0)
+  const next = reconcileSoul(original, text)
+  await writeSoulBytes(path, original, next, metadata?.mode ?? 0o600, Boolean(metadata))
 }
 
 export function createBotSync(root: string, getText: () => string | null, publish: (status: BotSyncStatus) => void) {
@@ -160,12 +218,26 @@ export function createBotSync(root: string, getText: () => string | null, publis
 
   return {
     sync,
-    async close() {
+    async clean() {
+      const run = queue.then(async () => {
+        clearTimeout(timer)
+        const result = await cleanAllSoulBlocks(root)
+        publish({ syncedBots: 0, totalBots: result.scannedBots, watching: watchers.has(root) && !stopped, lastError: result.lastError })
+        return result
+      })
+      queue = run.then(() => undefined, () => undefined)
+      return run
+    },
+    async close(options: { cleanSoul?: boolean } = {}) {
       stopped = true
       clearTimeout(timer)
       for (const watcher of watchers.values()) watcher.close()
       watchers.clear()
       await queue
+      if (options.cleanSoul !== false) {
+        const result = await cleanAllSoulBlocks(root)
+        if (result.lastError) throw new Error(result.lastError)
+      }
     }
   }
 }

@@ -94,7 +94,7 @@ import {
   type MemoryManager,
   type ProcessSnapshotRow
 } from './memory-manager'
-import { createBotSync } from './bot-injection'
+import { cleanAllSoulBlocks, cleanSoul, createBotSync } from './bot-injection'
 import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { planCompact } from './compact-channel'
 import { discoverRemoteFleet, resolveRemoteHostTargets, resolveEnvironmentForHost, type RemoteFleetSnapshot } from './remote-fleet'
@@ -132,6 +132,13 @@ function stripHarnessCard(html: string): string {
   if (start < 0) return html
   const end = html.indexOf('        </section>', start)
   return start < 0 || end < 0 ? html : html.slice(0, start) + html.slice(end)
+}
+
+function stripSoulPrivacyHtml(html: string): string {
+  return html
+    .replace('            <p class="muted-text" id="bot-soul-privacy-note">默认关闭。开启后将写入 ~/.orca/bots/*/SOUL.md 的 omtc 托管块；关闭开关、点击右侧清除按钮或停用插件时会从所有 Bot 的 SOUL.md 精确剥离该块并保留原有人设。</p>\n', '')
+    .replace('              <button type="button" class="btn btn-ghost btn-xs" id="btn-clean-bot-soul" title="立即从 ~/.orca/bots/*/SOUL.md 移除全部 omtc 注入块并关闭 Bot 注入">清除 SOUL.md 注入</button>\n', '')
+    .replace('默认关闭，不会写入 ~/.codex/config.toml。开启后将修改 model_auto_compact_token_limit；关闭开关、停用插件或执行停用时会撤销 omtc 写入的阈值，回退 Codex 原生约 90% 窗口保底线；已有会话需重开生效。', '关闭时撤销 omtc 写入的阈值，回退 Codex 原生约 90% 窗口保底线；已有会话需重开生效。')
 }
 
 const workspaces: Workspace[] = [
@@ -415,6 +422,9 @@ async function createFixture(options?: {
   memoryExecution?: MemoryExecutionAdapter
   memoryManager?: MemoryManager
   enableBackgroundMemoryScan?: boolean
+  mcpHubDeps?: main.WorkerDeps['mcpHubDeps']
+  mcpHubManager?: main.WorkerDeps['mcpHubManager']
+  enableBackgroundMcpHub?: boolean
 }) {
   const rawList = options?.raw ?? []
   const historyRows = [...rawList.map(row => history(row.id, { agent: row.agent, title: row.title ?? row.id })), ...(options?.extraHistory ?? [])]
@@ -518,7 +528,10 @@ async function createFixture(options?: {
         memoryAdapter,
         memoryExecution: options?.memoryExecution,
         memoryManager: options?.memoryManager,
-        enableBackgroundMemoryScan: options?.enableBackgroundMemoryScan
+        enableBackgroundMemoryScan: options?.enableBackgroundMemoryScan,
+        mcpHubDeps: options?.mcpHubDeps,
+        mcpHubManager: options?.mcpHubManager,
+        enableBackgroundMcpHub: options?.enableBackgroundMcpHub
       })
     },
     deactivate: cleanup
@@ -581,7 +594,7 @@ test('contains zero deprecated billing, pool, legacy proxy, handoff, or launch-o
   }
   const manifest = JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8'))
   assert.equal(manifest.id, 'token-dispatch-console')
-  assert.equal(manifest.version, '0.9.12')
+  assert.equal(manifest.version, '0.9.13')
   assert.equal(manifest.name, 'omtc')
   assert.equal(manifest.engines.orca, '>=1.4.300')
   assert.deepEqual(manifest.contributes.hooks, [{ event: 'agent.prompt.before', onError: 'pass' }])
@@ -2777,7 +2790,13 @@ test('Bot migration preserves text and persona bytes, then syncs routing and new
   const legacy = {
     relayPrompt: { enabled: true, text: '  Bot 提示\r\n末尾留白  ' }
   }
-  const first = await createFixture({ storage: { promptBoxes: legacy } })
+  // Legacy promptBoxes text is preserved, but SOUL.md injection is opt-in by default (requires explicit enablePromptInjection: true).
+  const optOutDefault = await createFixture({ storage: { promptBoxes: legacy } })
+  try {
+    assert.equal((await optOutDefault.worker.request('dispatch.config.get')).botInjection.enabled, false)
+  } finally { await optOutDefault.worker.deactivate() }
+
+  const first = await createFixture({ storage: { promptBoxes: legacy }, settings: { enablePromptInjection: true } })
   try {
     const { worker, host, orcaBotsDir } = first
     const config = await worker.request('dispatch.config.get')
@@ -2938,9 +2957,9 @@ test('panel has four tabs, separate injections, one scrolling region and no simu
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
   assert.equal(new Set(ids).size, ids.length)
   assert.deepEqual([...html.matchAll(/data-tab="([^"]+)"/g)].map(match => match[1]), ['anatomy', 'guard', 'routing', 'orchestration'])
-  assert.equal(ids.length, 96)
+  assert.equal(ids.length, 98)
   for (const id of ['btn-guard-toggle', 'bot-sync-badge', 'cfg-bot-enabled', 'cfg-bot-routing', 'cfg-bot-text',
-    'btn-save-bot', 'codex-sync-status-row']) assert.ok(ids.includes(id), id)
+    'btn-save-bot', 'codex-sync-status-row', 'btn-clean-bot-soul', 'bot-soul-privacy-note']) assert.ok(ids.includes(id), id)
   for (const id of ['cfg-harness-enabled', 'cfg-harness-text', 'harness-save-status', 'btn-save-harness', 'scan-dot', 'btn-refresh', 'float-window-controls', 'injection-scope-row', 'cfg-enable-injection', 'btn-save-prompts']) assert.ok(!ids.includes(id), id)
   for (const token of ['window.move', 'window.state.changed', 'setPointerCapture', 'normalizeInjectionScope']) assert.ok(!js.includes(token), token)
   assert.match(js, /dispatch\.injections\.patch/)
@@ -3736,14 +3755,22 @@ test('v0.5.1 indexed activity resets silence and a verification scan rechecks ru
   } finally { release?.(); await worker.deactivate() }
 })
 
-test('v0.5.1 Codex yields by default, retracts owned limits, and preserves external changes', async () => {
+test('v0.5.1 Codex sync is opt-in by default, yields when enabled, retracts owned limits, and preserves external changes', async () => {
   const { worker, host, codexConfigPath } = await createFixture()
   try {
     const initial = (await worker.request('guard.getState')).codexEngineSync
-    assert.equal(initial.yielded, true)
+    assert.equal(initial.requested, false)
     assert.equal(initial.enabled, false)
     assert.equal(await readCodexAutoCompactLimit(codexConfigPath), null)
     const patch = (idleGateEnabled: boolean) => worker.request('guard.rules.patch', { agent: 'codex', patch: { idleGateEnabled } })
+    // Without explicit opt-in, toggling idleGate never writes config.toml
+    const optedOut = await patch(false)
+    assert.equal(optedOut.codexEngineSync.enabled, false)
+    assert.equal(await readCodexAutoCompactLimit(codexConfigPath), null)
+    await patch(true)
+    const optedIn = await worker.request('guard.rules.patch', { agent: 'codex', patch: { syncNativeConfig: true } })
+    assert.equal(optedIn.codexEngineSync.yielded, true)
+    assert.equal(optedIn.codexEngineSync.enabled, false)
     const native = await patch(false)
     assert.equal(native.codexEngineSync.enabled, true)
     assert.equal('yielded' in native.codexEngineSync, false)
@@ -3940,11 +3967,11 @@ test('v0.5.3 compression tab preserves DOM IDs and renders presets, countdown, a
   const html = readFileSync('src/panel.html', 'utf8')
   const legacyIds = new Set(ids(baseline.stdout))
   assert.equal(legacyIds.size, 96)
-  assert.equal(ids(html).length, 96)
+  assert.equal(ids(html).length, 98)
   const removedIds = new Set(['cfg-harness-enabled', 'cfg-harness-text', 'harness-save-status', 'btn-save-harness'])
   assert.deepEqual(ids(html).filter(id => legacyIds.has(id)), [...legacyIds].filter(id => !removedIds.has(id)))
   for (const id of ['guard-idle-card', 'guard-rule-idle-enabled', 'guard-rule-idle-minutes-range', 'guard-rule-idle-minutes']) assert.ok(ids(html).includes(id))
-  assert.deepEqual(ids(html).filter(id => !legacyIds.has(id)), ['guard-idle-card', 'guard-rule-idle-enabled', 'guard-rule-idle-minutes-range', 'guard-rule-idle-minutes'])
+  assert.deepEqual(ids(html).filter(id => !legacyIds.has(id)), ['guard-idle-card', 'guard-rule-idle-enabled', 'guard-rule-idle-minutes-range', 'guard-rule-idle-minutes', 'bot-soul-privacy-note', 'btn-clean-bot-soul'])
   assert.match(html, /id="nav-guard"[^>]+>压缩</)
   assert.deepEqual(Array.from(html.matchAll(/data-idle-preset="(\d+)"/g), (match: RegExpMatchArray) => match[1]), ['2', '3', '5', '10'])
   const tracked = spawnSync('git', ['ls-files', '-z'], { encoding: 'utf8' })
@@ -4347,8 +4374,8 @@ test('v0.5.4 panels render TPS precision and update only elapsed text while pres
   const ids = (html: string) => Array.from(html.matchAll(/\bid="([^"]+)"/g), match => match[1])
   const html = readFileSync('src/panel.html', 'utf8')
   const removedIds = new Set(['cfg-harness-enabled', 'cfg-harness-text', 'harness-save-status', 'btn-save-harness'])
-  assert.equal(ids(html).length, 96)
-  assert.deepEqual(ids(html), ids(baseline.stdout).filter(id => !removedIds.has(id)))
+  assert.equal(ids(html).length, 98)
+  assert.deepEqual(ids(html).slice().sort(), [...ids(baseline.stdout).filter(id => !removedIds.has(id)), 'bot-soul-privacy-note', 'btn-clean-bot-soul'].sort())
   assert.match(html, /<button type="button" data-session-sort="effective_tps" aria-pressed="false">有效 TPS<\/button>/)
   const css = readFileSync('src/panel.css', 'utf8')
   assert.match(css, /\.session-sort-bar\s*\{[^}]*repeat\(4, minmax\(0, 1fr\)\)/)
@@ -5345,7 +5372,11 @@ test('v0.6.1 normalizeGlobalSettings clamps bounds and monotonic TPS gaps; setti
     minTurnsContextFloorK: 5,
     bootDormantSkipHours: 100,
     guardShowWaiting: true,
-    agyAutoRetryOnZeroSecFail: false
+    agyAutoRetryOnZeroSecFail: false,
+    memoryAutoT0Enabled: true,
+    memoryAutoT1Enabled: true,
+    mcpHubEnabled: true,
+    mcpHubAutoTakeover: true
   })
   assert.deepEqual(clamped, {
     tpsYellowMin: 5,
@@ -5744,7 +5775,7 @@ test('settings button, vm sandbox dynamic gauges and settings view, 96 panel.htm
   const panelHtml = readFileSync('src/panel.html', 'utf8')
   const panelJs = readFileSync('src/panel-ui.js', 'utf8')
   const staticIds = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
-  assert.equal(staticIds.length, 96)
+  assert.equal(staticIds.length, 98)
   assert.ok(panelHtml.includes('<html lang="zh-CN" class="dark">'))
   assert.equal(panelJs.includes('window.' + 'state.changed'), false)
 
@@ -5893,8 +5924,10 @@ test('settings button, vm sandbox dynamic gauges and settings view, 96 panel.htm
 })
 
 test('v0.7.0 GlobalSettings memory fields defaults/bounds clamping and memoryGovernance storage reload', async () => {
-  assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryAutoT0Enabled, true)
-  assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryAutoT1Enabled, true)
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryAutoT0Enabled, false)
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryAutoT1Enabled, false)
+  assert.equal(normalizeGlobalSettings({ memoryAutoT0Enabled: true, memoryAutoT1Enabled: true }).memoryAutoT0Enabled, true)
+  assert.equal(normalizeGlobalSettings({ memoryAutoT0Enabled: true, memoryAutoT1Enabled: true }).memoryAutoT1Enabled, true)
   assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryAutoT1ThresholdPct, 85)
   assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryScanIntervalSec, 90)
 
@@ -6646,7 +6679,7 @@ test('v0.7.0 UI vm sandbox: 5th memory tab, overview capsule jump, settings/memo
   const panelHtml = readFileSync('src/panel.html', 'utf8')
   const panelJs = readFileSync('src/panel-ui.js', 'utf8')
   const staticIds = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
-  assert.equal(staticIds.length, 96)
+  assert.equal(staticIds.length, 98)
   const staticTabs = [...panelHtml.matchAll(/\bdata-tab="([^"]+)"/g)].map(match => match[1])
   assert.deepEqual(staticTabs, ['anatomy', 'guard', 'routing', 'orchestration'])
   assert.equal(panelJs.includes('window.' + 'state.changed'), false)
@@ -8437,8 +8470,8 @@ test('v0.8.0 UI vm sandbox: single-row 7 tabs, guard toggle inside #tab-guard, M
 
   // Panel HTML immutable static DOM ID & 4 data-tab contract
   const staticIds = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(m => m[1])
-  assert.equal(staticIds.length, 96)
-  assert.equal(new Set(staticIds).size, 96)
+  assert.equal(staticIds.length, 98)
+  assert.equal(new Set(staticIds).size, 98)
   assert.deepEqual([...panelHtml.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]), ['anatomy', 'guard', 'routing', 'orchestration'])
 
   // Orca pure neutral black-gray palette (R === G === B), single-row 7-tab grid, narrow viewport breakpoint
@@ -9668,7 +9701,7 @@ test('ocean is a passive grayscale layer below the four-level board', () => {
   }
   const panelBaseline = spawnSync('git', ['show', 'ae11b3a:src/panel.html'], { encoding: 'utf8' })
   assert.equal(panelBaseline.status, 0)
-  assert.equal(readFileSync('src/panel.html', 'utf8'), stripHarnessCard(panelBaseline.stdout))
+  assert.equal(stripSoulPrivacyHtml(readFileSync('src/panel.html', 'utf8')), stripHarnessCard(panelBaseline.stdout))
   assert.match(readFileSync('src/orchestration.mjs', 'utf8'), /HIGH_WATERMARK_REUSE_RULE/)
   assert.match(compileRoutingMatrix([defaultRoutingRules[0]]), /高水位复用铁律/)
 })
@@ -10360,8 +10393,8 @@ test('v0.8.1 board markup, neutral palette, LOD threshold, viewport retention, p
   assert.match(panelUi, /class="overview-board-btn" data-action="open-board"/)
   assert.match(panelUi, /board\.openWindow/)
   const ids = [...panelHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
-  assert.equal(ids.length, 96)
-  assert.equal(new Set(ids).size, 96)
+  assert.equal(ids.length, 98)
+  assert.equal(new Set(ids).size, 98)
 })
 
 test('board pages recent idle per worktree while retaining blocked and waiting sessions', () => {
@@ -10626,7 +10659,7 @@ test('board bot container has no nested buttons and hover linkage keeps session 
     assert.equal(new Set(rgb).size, 1, hex)
   }
   const baseline = spawnSync('git', ['show', 'ae11b3a:src/panel.html'], { encoding: 'utf8' })
-  assert.equal(readFileSync('src/panel.html', 'utf8'), stripHarnessCard(baseline.stdout))
+  assert.equal(stripSoulPrivacyHtml(readFileSync('src/panel.html', 'utf8')), stripHarnessCard(baseline.stdout))
   assert.ok(!readFileSync('src/panel.html', 'utf8').includes('cfg-harness-'))
   assert.match(readFileSync('src/orchestration.mjs', 'utf8'), /高水位复用铁律/)
 
@@ -10638,10 +10671,13 @@ test('board bot container has no nested buttons and hover linkage keeps session 
   delete manifest.contributes.mcpServers
   delete baselineManifest.contributes.mcpServers
   assert.equal(manifest.capabilities.length, 8)
-  assert.equal(manifest.version, '0.9.12')
+  assert.equal(manifest.version, '0.9.13')
   assert.deepEqual(manifest.contributes.settings.map((setting: { key: string }) => setting.key),
     baselineManifest.contributes.settings.map((setting: { key: string }) => setting.key))
-  baselineManifest.version = '0.9.12'
+  baselineManifest.version = '0.9.13'
+  for (const item of baselineManifest.contributes.settings as Array<{ key: string; default?: boolean }>) {
+    if (item.key === 'enablePromptInjection' || item.key === 'syncCodexAutoCompactLimit') item.default = false
+  }
   assert.deepEqual(manifest, baselineManifest)
 })
 
@@ -11670,4 +11706,486 @@ test('P0 frozen surfaces have zero diff against 374848a', () => {
   assert.equal(JSON.parse(readFileSync('orca-plugin.json', 'utf8')).contributes.mcpServers, undefined)
   const result = spawnSync('git', ['diff', '--exit-code', '374848a', '--', ...frozen], { encoding: 'utf8', windowsHide: true })
   assert.equal(result.status, 0, result.stderr + result.stdout)
+})
+
+test('v0.9.13 review item 1 & 3: MCP hub takeover and memory auto-reclaim are opt-in (default false)', async () => {
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.mcpHubEnabled, false)
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.mcpHubAutoTakeover, false)
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryAutoT0Enabled, false)
+  assert.equal(DEFAULT_GLOBAL_SETTINGS.memoryAutoT1Enabled, false)
+  assert.equal(normalizeGlobalSettings({}).mcpHubEnabled, false)
+  assert.equal(normalizeGlobalSettings({}).mcpHubAutoTakeover, false)
+  assert.equal(normalizeGlobalSettings(undefined).memoryAutoT0Enabled, false)
+  assert.equal(normalizeGlobalSettings({}).memoryAutoT1Enabled, false)
+
+  // Explicit opt-in still works when the user sets them to true, and stored values are never overwritten with factory defaults.
+  const normalized = normalizeGlobalSettings({ mcpHubEnabled: true, mcpHubAutoTakeover: true, memoryAutoT0Enabled: true, memoryAutoT1Enabled: true })
+  assert.equal(normalized.mcpHubEnabled, true)
+  assert.equal(normalized.mcpHubAutoTakeover, true)
+  assert.equal(normalized.memoryAutoT0Enabled, true)
+  assert.equal(normalized.memoryAutoT1Enabled, true)
+
+  const fixture = await createFixture({
+    storage: { globalSettings: { mcpHubEnabled: true, mcpHubAutoTakeover: true, memoryAutoT0Enabled: true, memoryAutoT1Enabled: false } }
+  })
+  try {
+    const result = await fixture.worker.request('settings.get')
+    assert.equal(result.globalSettings.mcpHubEnabled, true, 'stored mcpHubEnabled=true must survive hydration')
+    assert.equal(result.globalSettings.mcpHubAutoTakeover, true)
+    assert.equal(result.globalSettings.memoryAutoT0Enabled, true)
+    assert.equal(result.globalSettings.memoryAutoT1Enabled, false)
+    assert.deepEqual((fixture.host.data().storage.globalSettings as Record<string, unknown>).mcpHubEnabled, true)
+
+    // Automatic memory timer with memoryAutoT1Enabled=false never calls reclaimSmart in the background.
+    const { worker: memoryWorker } = await createFixture({
+      enableBackgroundMemoryScan: true,
+      memoryAdapter: {
+        hostMemory: () => ({ totalBytes: 32_000_000_000, usedBytes: 29_000_000_000, usagePct: 91 }),
+        async collect() { return {} }
+      }
+    })
+    try {
+      await memoryWorker.request('memory.getState')
+      assert.equal((await memoryWorker.request('settings.get')).globalSettings.memoryAutoT0Enabled, false)
+      assert.equal((await memoryWorker.request('settings.get')).globalSettings.memoryAutoT1Enabled, false)
+      assert.deepEqual(memoryWorker.refusals, [])
+    } finally {
+      await memoryWorker.deactivate()
+    }
+  } finally {
+    await fixture.worker.deactivate()
+  }
+
+  // Settings panel renders explicit opt-in & external file disclosure near MCP hub and memory auto toggles.
+  const panelJs = readFileSync('src/panel-ui.js', 'utf8')
+  for (const target of ['~/.claude.json', '.mcp.json', '~/.codex/config.toml', 'mcp_config.json']) {
+    assert.ok(panelJs.includes(target), `panel disclosure missing ${target}`)
+  }
+  assert.match(panelJs, /memoryAutoT0Enabled', 'T0 自动无损清理', '默认关闭/)
+  assert.match(panelJs, /memoryAutoT1Enabled', 'T1 高压自动弹性休眠', '默认关闭/)
+  assert.match(panelJs, /mcpHubEnabled', '启用三端 MCP 共享中枢', '默认关闭/)
+  assert.match(panelJs, /mcpHubAutoTakeover', '新装全局 stdio 自动智能接管', '默认关闭/)
+})
+
+test('v0.9.13 review item 1: MCP Hub restores external configs on settings off and always on worker dispose', async () => {
+  const hubModuleUrl = pathToFileURL(join(process.cwd(), 'mcp', 'omtc-mcp-hub.mjs')).href
+  const { createMcpHubServer } = await import(hubModuleUrl) as {
+    createMcpHubServer(options: Record<string, unknown>): { start(): Promise<{ port: number; token: string; adminToken: string }>; close(): Promise<void>; getSnapshot(): { servers: unknown[] } }
+  }
+  const root = await mkdtemp(join(tmpdir(), 'omtc-v0913-hub-restore-'))
+  const claudePath = join(root, '.claude.json')
+  const codexPath = join(root, '.codex', 'config.toml')
+  const agyPath = join(root, 'antigravity', 'mcp_config.json')
+  const mcpJsonPath = join(root, '.mcp.json')
+  const dataDir = join(root, 'data')
+  const native = { command: 'npx', args: ['-y', '@fixture/poolable-mcp'] }
+  await mkdir(dirname(codexPath), { recursive: true })
+  await mkdir(dirname(agyPath), { recursive: true })
+  const originalClaude = JSON.stringify({ mcpServers: { poolable: native, keepMe: { command: 'node', args: ['keep.js'] } }, projects: { [root]: { mcpServers: { projMcp: native } } } }, null, 2) + '\n'
+  const originalCodex = 'model = "gpt-test"\n\n[mcp_servers.poolable]\ncommand = "npx"\nargs = ["-y", "@fixture/poolable-mcp"]\n'
+  const originalAgy = JSON.stringify({ mcpServers: { poolable: native } }, null, 2) + '\n'
+  const originalMcpJson = JSON.stringify({ mcpServers: { poolable: native } }, null, 2) + '\n'
+  await writeFile(claudePath, originalClaude)
+  await writeFile(codexPath, originalCodex)
+  await writeFile(agyPath, originalAgy)
+  await writeFile(mcpJsonPath, originalMcpJson)
+
+  let currentSettings = { ...DEFAULT_GLOBAL_SETTINGS, mcpHubEnabled: true, mcpHubAutoTakeover: true, mcpHubPort: 0 }
+  const daemonRequests: string[] = []
+  let online = false
+  const allHubs: Array<{ close(): Promise<void>; port: number }> = []
+  let sharedHub: { start(): Promise<{ port: number; token: string; adminToken: string }>; close(): Promise<void>; getSnapshot(): { servers: unknown[] }; port: number } | null = null
+  const allMgrs: Array<{ dispose(): void }> = []
+  const createHubMgr = () => {
+    const m = createMcpHubManager({
+    settings: () => currentSettings,
+    dataDir,
+    claudeConfigPath: claudePath,
+    codexConfigPath: codexPath,
+    codexAccountsDir: null,
+    agyConfigPath: agyPath,
+    agyPluginsDir: null,
+    workspaceRoots: () => [root],
+    processSnapshot: async () => [],
+    resolveOrcaPid: async () => process.pid,
+    spawnDaemon: async spec => {
+      sharedHub = createMcpHubServer({
+        port: 0,
+        token: spec.env.OMTC_HUB_TOKEN,
+        adminToken: spec.env.OMTC_HUB_ADMIN_TOKEN,
+        idleCheckIntervalMs: 600000,
+        sentinelIntervalMs: 600000
+      }) as NonNullable<typeof sharedHub>
+      const started = await sharedHub.start()
+      allHubs.push(sharedHub!)
+      online = true
+      currentSettings = { ...currentSettings, mcpHubPort: started.port }
+      return { pid: process.pid, ...started, orcaPid: process.pid, online: true }
+    },
+    daemonRequest: async (method, url, headers, body, timeoutMs) => {
+      daemonRequests.push(`${method} ${url.split('/').slice(3).join('/')}`)
+      if (!online || !sharedHub) return { status: 0, body: null }
+      const parsed = new URL(url)
+      const req = httpRequest({
+        hostname: '127.0.0.1', port: parsed.port, path: parsed.pathname, method,
+        headers: { ...headers, 'Content-Type': 'application/json' }, timeout: timeoutMs
+      })
+      return new Promise<{ status: number; body: unknown }>((resolveReq, rejectReq) => {
+        req.on('response', res => {
+          const chunks: Buffer[] = []
+          res.on('data', c => chunks.push(c as Buffer))
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8')
+            resolveReq({ status: res.statusCode ?? 0, body: text ? JSON.parse(text) : {} })
+          })
+        })
+        req.on('error', rejectReq)
+        req.on('timeout', () => req.destroy(new Error('timeout')))
+        if (body !== undefined) req.end(JSON.stringify(body))
+        else req.end()
+      }).catch(() => ({ status: 0, body: null }))
+      }
+    })
+    allMgrs.push(m)
+    return m
+  }
+
+  try {
+    // A. Disable via mcpHubEnabled=false restores all external config files from ledger.
+    let mgr = createHubMgr()
+    const initialState = await mgr.rescan({ applyTakeover: true })
+    assert.equal(initialState.ledgerState, 'applied')
+    assert.match(await readFile(claudePath, 'utf8'), /127\.0\.0\.1/)
+    assert.match(await readFile(codexPath, 'utf8'), /127\.0\.0\.1/)
+    assert.match(await readFile(agyPath, 'utf8'), /127\.0\.0\.1/)
+    assert.match(await readFile(mcpJsonPath, 'utf8'), /127\.0\.0\.1/)
+
+    const prev = { ...currentSettings }
+    currentSettings = { ...currentSettings, mcpHubEnabled: false }
+    await mgr.handleSettingsChanged(prev, currentSettings)
+    assert.equal(await readFile(claudePath, 'utf8'), originalClaude)
+    assert.equal(await readFile(codexPath, 'utf8'), originalCodex)
+    assert.equal(await readFile(agyPath, 'utf8'), originalAgy)
+    assert.equal(await readFile(mcpJsonPath, 'utf8'), originalMcpJson)
+
+    // B. Turning off mcpHubAutoTakeover also restores external MCP configs cleanly.
+    currentSettings = { ...currentSettings, mcpHubEnabled: true, mcpHubAutoTakeover: true }
+    await mgr.rescan({ applyTakeover: true })
+    assert.match(await readFile(claudePath, 'utf8'), /127\.0\.0\.1/)
+    currentSettings = { ...currentSettings, mcpHubAutoTakeover: false }
+    await mgr.handleSettingsChanged(prev, currentSettings)
+    assert.equal(await readFile(claudePath, 'utf8'), originalClaude)
+    assert.equal(await readFile(codexPath, 'utf8'), originalCodex)
+    mgr.dispose()
+
+    // C. Dispose while mcpHubEnabled=true and restoreImmediately=false still restores external configs (never skipped).
+    currentSettings = { ...currentSettings, mcpHubEnabled: true, mcpHubAutoTakeover: true }
+    mgr = createHubMgr()
+    await mgr.rescan({ applyTakeover: true })
+    assert.match(await readFile(claudePath, 'utf8'), /127\.0\.0\.1/)
+    assert.equal(JSON.parse(await readFile(join(dataDir, 'mcp-hub-backup-ledger.json'), 'utf8')).state, 'applied')
+    mgr.dispose()
+    await mgr.handleWorkerDispose({ restoreImmediately: false })
+    assert.equal(await readFile(claudePath, 'utf8'), originalClaude)
+    assert.equal(await readFile(codexPath, 'utf8'), originalCodex)
+    assert.equal(await readFile(agyPath, 'utf8'), originalAgy)
+    assert.equal(await readFile(mcpJsonPath, 'utf8'), originalMcpJson)
+    assert.equal(JSON.parse(await readFile(join(dataDir, 'mcp-hub-backup-ledger.json'), 'utf8')).state, 'native')
+    assert.ok(daemonRequests.some(entry => entry.includes('shutdown')), 'dispose should ask hub daemon to shut down')
+
+    for (const h of allHubs.splice(0)) await h.close().catch(() => {})
+    sharedHub = null
+    online = false
+
+    // D. Full worker deactivate path restores external MCP configs even when mcpHubEnabled=true in settings.
+    const workerDisposeCalls: Array<{ restoreImmediately?: boolean }> = []
+    const spyMcpManager = {
+      hydrate() {},
+      snapshotStorage() { return { serverOverrides: {}, updatedAt: 0 } },
+      getState() { return { summary: this.getSummary(), ledgerState: 'native', servers: [], daemonPid: null, orcaPid: null, watchedConfigCount: 0, lastScanAt: null, lastEventNote: null } },
+      getSummary() { return { enabled: true, autoTakeover: true, daemonOnline: false, port: 18971, managedCount: 0, poolableCount: 0, exemptCount: 0, activeChildCount: 0, hibernatedChildCount: 0, savedMemoryBytes: 0, ledgerBackedUpCount: 0, sentinelHealthy: false } },
+      async rescan() { return this.getState() },
+      async handleSettingsChanged() {},
+      async handleWorkerDispose(opts?: { restoreImmediately?: boolean }) { workerDisposeCalls.push(opts ?? {}) },
+      dispose() {}
+    }
+    const wfix = await createFixture({
+      mcpHubManager: spyMcpManager,
+      storage: { globalSettings: { mcpHubEnabled: true, mcpHubAutoTakeover: true, mcpHubPort: 18971 } }
+    })
+    await wfix.worker.request('settings.get')
+    await wfix.worker.deactivate()
+    assert.equal(workerDisposeCalls.length, 1)
+    assert.deepEqual(workerDisposeCalls[0], { restoreImmediately: true })
+
+    // E. Hot-update reactivation with stored mcpHubEnabled=true re-applies takeover cleanly (idempotent, no oscillation).
+    currentSettings = { ...currentSettings, mcpHubEnabled: true, mcpHubAutoTakeover: true }
+    mgr = createHubMgr()
+    await mgr.rescan({ applyTakeover: true })
+    const firstBytes = await Promise.all([claudePath, codexPath, agyPath, mcpJsonPath].map(p => readFile(p, 'utf8')))
+    for (let i = 0; i < 3; i++) await mgr.rescan({ applyTakeover: true })
+    const afterBytes = await Promise.all([claudePath, codexPath, agyPath, mcpJsonPath].map(p => readFile(p, 'utf8')))
+    assert.deepEqual(afterBytes, firstBytes)
+    mgr.dispose()
+    await mgr.handleWorkerDispose({ restoreImmediately: true })
+    assert.equal(await readFile(claudePath, 'utf8'), originalClaude)
+  } finally {
+    for (const m of allMgrs) m.dispose()
+    for (const h of allHubs) await h.close().catch(() => {})
+    if (sharedHub) await sharedHub.close().catch(() => {})
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('v0.9.13 review item 2: SOUL.md injection defaults false, cleans on switch off, explicit RPC, host setting off, and dispose', async () => {
+  const manifest = JSON.parse(readFileSync('orca-plugin.json', 'utf8'))
+  const promptSetting = manifest.contributes.settings.find((item: { key: string }) => item.key === 'enablePromptInjection')
+  assert.equal(promptSetting.default, false)
+  assert.equal(configDefaults.enablePromptInjection, false)
+  assert.equal(configDefaults.botInjection.enabled, false)
+  assert.equal(defaultBotInjection.enabled, false)
+  assert.equal(normalizeBotInjection({}).enabled, false)
+
+  // Fresh fixture with no settings/storage must never inject into SOUL.md.
+  const cleanBotsFixture = await createFixture({
+    bots: [{ id: 'fresh-bot', name: 'fresh-bot' }],
+    storage: { promptBoxes: { relayPrompt: { enabled: true, text: 'LEGACY_RELAY_MUST_NOT_AUTO_INJECT' } } }
+  })
+  try {
+    await mkdir(join(cleanBotsFixture.orcaBotsDir, 'fresh-bot'), { recursive: true }).catch(() => {})
+    await writeFile(join(cleanBotsFixture.orcaBotsDir, 'fresh-bot', 'SOUL.md'), 'MY_PERSONA\n')
+    await delay(150)
+    assert.equal(await readFile(join(cleanBotsFixture.orcaBotsDir, 'fresh-bot', 'SOUL.md'), 'utf8'), 'MY_PERSONA\n')
+    assert.equal((await cleanBotsFixture.worker.request('dispatch.config.get')).botInjection.enabled, false)
+  } finally {
+    await cleanBotsFixture.worker.deactivate()
+  }
+
+  // Turn on injection explicitly -> writes managed block; turn off via switch -> strips managed block immediately.
+  let soulDirForDispose = ''
+  const afterDisposeReads: Record<string, string> = {}
+  const baseFloating = fakeFloatingController().controller
+  const observingFloating: FloatingWindowController = {
+    ...baseFloating,
+    async dispose() {
+      for (const id of ['bot-a', 'bot-b']) {
+        try { afterDisposeReads[id] = await readFile(join(soulDirForDispose, id, 'SOUL.md'), 'utf8') }
+        catch (e) { afterDisposeReads[id] = String(e) }
+      }
+      return baseFloating.dispose()
+    }
+  }
+  const fixture = await createFixture({ bots: [{ id: 'bot-a', name: 'bot-a' }, { id: 'bot-b', name: 'bot-b' }], floating: observingFloating })
+  soulDirForDispose = fixture.orcaBotsDir
+  try {
+    for (const id of ['bot-a', 'bot-b']) {
+      await writeFile(join(fixture.orcaBotsDir, id, 'SOUL.md'), `Persona for ${id} \u00ff\r\n`)
+    }
+    const enabled = await fixture.worker.request('dispatch.injections.patch', { botInjection: { enabled: true, text: 'ORCH_RULES_V1' } })
+    assert.equal(enabled.botInjection.enabled, true)
+    assert.equal(enabled.enablePromptInjection, true)
+    for (const id of ['bot-a', 'bot-b']) {
+      const content = await readFile(join(fixture.orcaBotsDir, id, 'SOUL.md'), 'utf8')
+      assert.ok(content.includes(`Persona for ${id} ÿ\r\n`))
+      assert.ok(content.includes('<!-- omtc:bot-orchestration:begin -->'))
+      assert.ok(content.includes('ORCH_RULES_V1'))
+      assert.ok(content.includes('<!-- omtc:bot-orchestration:end -->'))
+    }
+
+    // Switch off -> removes blocks from all bots and persists enablePromptInjection=false
+    await fixture.worker.request('dispatch.injections.patch', { botInjection: { enabled: false } })
+    assert.equal(fixture.host.data().settings.enablePromptInjection, false)
+    for (const id of ['bot-a', 'bot-b']) {
+      assert.equal(await readFile(join(fixture.orcaBotsDir, id, 'SOUL.md'), 'utf8'), `Persona for ${id} ÿ\r\n`)
+    }
+
+    // Turn back on, then use explicit clean RPC
+    await fixture.worker.request('dispatch.injections.patch', { botInjection: { enabled: true, text: 'ORCH_RULES_V2' } })
+    assert.match(await readFile(join(fixture.orcaBotsDir, 'bot-a', 'SOUL.md'), 'utf8'), /ORCH_RULES_V2/)
+    const cleaned = await fixture.worker.request('dispatch.botSoul.cleanup')
+    assert.equal(cleaned.ok, true)
+    assert.equal(cleaned.cleanedBots, 2)
+    assert.ok(cleaned.removedBlocks >= 2)
+    assert.equal((await fixture.worker.request('dispatch.config.get')).botInjection.enabled, false)
+    for (const id of ['bot-a', 'bot-b']) {
+      assert.equal(await readFile(join(fixture.orcaBotsDir, id, 'SOUL.md'), 'utf8'), `Persona for ${id} ÿ\r\n`)
+    }
+
+    // Turn back on, then verify real worker dispose() strips blocks via botSync.close({ cleanSoul: true }).
+    // floating.dispose() runs in worker dispose()'s finally block right after botSync.close completes, before fixture temp dir cleanup.
+    await fixture.worker.request('dispatch.injections.patch', { botInjection: { enabled: true, text: 'ORCH_RULES_V3' } })
+    assert.equal((await fixture.worker.request('dispatch.config.get')).botInjection.enabled, true)
+    for (const id of ['bot-a', 'bot-b']) {
+      assert.match(await readFile(join(fixture.orcaBotsDir, id, 'SOUL.md'), 'utf8'), /ORCH_RULES_V3/)
+    }
+  } finally {
+    await fixture.worker.deactivate()
+  }
+  for (const id of ['bot-a', 'bot-b']) {
+    assert.equal(afterDisposeReads[id], `Persona for ${id} \u00ff\r\n`, 'worker dispose must strip SOUL.md managed blocks before exiting')
+  }
+
+  // Also verify settings.onDidChange host toggle (enablePromptInjection=true -> false) removes blocks.
+  let settingsListener: (() => void) | undefined
+  const hostToggle = await createFixture({
+    bots: [{ id: 'h-bot', name: 'h-bot' }],
+    settings: { enablePromptInjection: true },
+    storage: { botInjection: { enabled: true, includeRouting: true, text: 'HOST_TOGGLE_BLOCK' } },
+    wrapWorker: (orca: OrcaWorkerApi) => ({
+      ...orca,
+      settings: {
+        ...orca.settings,
+        onDidChange(fn: () => void) { settingsListener = fn; return { dispose() {} } }
+      }
+    } as OrcaWorkerApi)
+  })
+  try {
+    await hostToggle.worker.request('dispatch.config.get')
+    await delay(150)
+    const soulPath = join(hostToggle.orcaBotsDir, 'h-bot', 'SOUL.md')
+    await writeFile(soulPath, 'HOST_PERSONA\n')
+    await hostToggle.worker.request('dispatch.injections.patch', { botInjection: { text: 'HOST_TOGGLE_BLOCK_2' } })
+    assert.match(await readFile(soulPath, 'utf8'), /HOST_TOGGLE_BLOCK_2/)
+
+    hostToggle.host.respond('settings.get', { settings: { ...hostToggle.host.data().settings, enablePromptInjection: false } })
+    assert.ok(settingsListener, 'settings.onDidChange listener registered')
+    settingsListener!()
+    await waitForFixture(async () => !(await readFile(soulPath, 'utf8')).includes('<!-- omtc:bot-orchestration:begin -->'), 'host setting disable strips SOUL.md block')
+    assert.equal((await hostToggle.worker.request('dispatch.config.get')).botInjection.enabled, false)
+    assert.equal(await readFile(soulPath, 'utf8'), 'HOST_PERSONA\n')
+  } finally {
+    await hostToggle.worker.deactivate()
+  }
+
+  // Unit check cleanSoul handles orphan end tags and multiple blocks without touching persona bytes.
+  const persona = Buffer.from('人设\r\n', 'utf8')
+  const messy = Buffer.concat([persona, Buffer.from('<!-- omtc:bot-orchestration:begin -->a<!-- omtc:bot-orchestration:end --><!-- omtc:bot-orchestration:begin -->b<!-- omtc:bot-orchestration:end --><!-- omtc:bot-orchestration:end -->', 'utf8')])
+  assert.deepEqual(cleanSoul(messy).next, persona)
+  const emptyClean = await cleanAllSoulBlocks(join(tmpdir(), 'nonexistent-omtc-bots-dir-xyz'))
+  assert.deepEqual(emptyClean, { scannedBots: 0, cleanedBots: 0, removedBlocks: 0, lastError: null })
+
+  // Panel exposes explicit cleanup button and RPC
+  const html = readFileSync('src/panel.html', 'utf8')
+  const js = readFileSync('src/panel-ui.js', 'utf8')
+  assert.match(html, /id="btn-clean-bot-soul"[^>]*>清除 SOUL\.md 注入</)
+  assert.match(js, /'dispatch\.botSoul\.cleanup'/)
+  assert.match(html, /~\/\.orca\/bots\/\*\/SOUL\.md/)
+})
+
+test('v0.9.13 review item 4: Codex native config sync defaults false, never writes without opt-in, and cleans up on disable/dispose', async () => {
+  const manifest = JSON.parse(readFileSync('orca-plugin.json', 'utf8'))
+  const codexSetting = manifest.contributes.settings.find((item: { key: string }) => item.key === 'syncCodexAutoCompactLimit')
+  assert.equal(codexSetting.default, false)
+  assert.equal(configDefaults.syncCodexAutoCompactLimit, false)
+  assert.equal(DEFAULT_COMPACT_RULES_BY_AGENT.codex.syncNativeConfig, false)
+  assert.equal(DEFAULT_RULES.codex.syncNativeConfig, false)
+  assert.equal(normalizeCompactRules(undefined).codex.syncNativeConfig, false)
+  assert.equal(normalizeCompactRules(null, undefined).codex.syncNativeConfig, false)
+  assert.equal(migrateCompactRules(undefined, 0).codex.syncNativeConfig, false)
+
+  // Default fixture: even with autoCompactEnabled=true and rule.enabled=true, config.toml is never touched when sync is not opted in.
+  const defaultFixture = await createFixture()
+  try {
+    const state = await defaultFixture.worker.request('guard.getState')
+    assert.equal(state.config.syncCodexAutoCompactLimit, false)
+    assert.equal(state.compactRulesByAgent.codex.syncNativeConfig, false)
+    assert.equal(state.codexEngineSync.enabled, false)
+    assert.equal(state.codexEngineSync.requested, false)
+    assert.equal(await readCodexAutoCompactLimit(defaultFixture.codexConfigPath), null)
+    await defaultFixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { maxContextTokens: 222_000, idleGateEnabled: false } })
+    assert.equal(await readCodexAutoCompactLimit(defaultFixture.codexConfigPath), null)
+    // User toggles legacy syncCodexAutoCompactLimit=false explicitly stays false
+    const saved = await defaultFixture.worker.request('dispatch.config.get')
+    await defaultFixture.worker.request('dispatch.config.save', { config: { ...saved, syncCodexAutoCompactLimit: false } })
+    assert.equal(await readCodexAutoCompactLimit(defaultFixture.codexConfigPath), null)
+  } finally {
+    await defaultFixture.worker.deactivate()
+  }
+  assert.equal(existsSyncSafe(defaultFixture.codexConfigPath), false, 'unopted Codex config.toml must not be created')
+
+  // Explicit opt-in via syncCodexAutoCompactLimit=true writes config.toml; turning it off clears it; leaving it on clears on dispose.
+  const optInFixture = await createFixture({ settings: { syncCodexAutoCompactLimit: true } })
+  try {
+    const state = await optInFixture.worker.request('guard.getState')
+    assert.equal(state.compactRulesByAgent.codex.syncNativeConfig, true, 'legacy explicit syncCodexAutoCompactLimit=true opts in migration')
+    assert.equal(state.config.syncCodexAutoCompactLimit, true)
+    // Idle-gate yielding defaults on, so sync is requested but yields (no config.toml write yet).
+    assert.equal(state.codexEngineSync.requested, true)
+    assert.equal(state.codexEngineSync.enabled, false)
+    assert.equal(state.codexEngineSync.yielded, true)
+    assert.equal(await readCodexAutoCompactLimit(optInFixture.codexConfigPath), null)
+
+    // Turn off idle-gate yielding with syncNativeConfig=true -> actively writes config.toml.
+    await optInFixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { idleGateEnabled: false } })
+    assert.equal((await optInFixture.worker.request('guard.getState')).codexEngineSync.enabled, true)
+    assert.equal(await readCodexAutoCompactLimit(optInFixture.codexConfigPath), DEFAULT_COMPACT_RULES_BY_AGENT.codex.maxContextTokens)
+
+    // Disable via dispatch.config.save syncCodexAutoCompactLimit=false clears it
+    await optInFixture.worker.request('dispatch.config.save', {
+      config: { ...(await optInFixture.worker.request('dispatch.config.get')), syncCodexAutoCompactLimit: false }
+    })
+    assert.equal((await optInFixture.worker.request('guard.getState')).compactRulesByAgent.codex.syncNativeConfig, false)
+    assert.equal(await readCodexAutoCompactLimit(optInFixture.codexConfigPath), null)
+
+    // Re-enable via guard.rules.patch syncNativeConfig=true, leave enabled on dispose -> dispose cleans owned limit.
+    await optInFixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { syncNativeConfig: true, idleGateEnabled: false } })
+    assert.equal(await readCodexAutoCompactLimit(optInFixture.codexConfigPath), DEFAULT_COMPACT_RULES_BY_AGENT.codex.maxContextTokens)
+    assert.ok(optInFixture.host.data().storage.compactCodexNativeManaged)
+  } finally {
+    await optInFixture.worker.deactivate()
+  }
+  assert.equal(await readCodexAutoCompactLimit(optInFixture.codexConfigPath), null)
+  assert.equal(optInFixture.host.data().storage.compactCodexNativeManaged, undefined)
+
+  // Explicitly enabled on fresh storage via rules (without legacy setting) works, and disable clears.
+  const explicitRules = structuredClone(DEFAULT_COMPACT_RULES_BY_AGENT)
+  explicitRules.codex.syncNativeConfig = true
+  explicitRules.codex.idleGateEnabled = false
+  const rulesFixture = await createFixture({ storage: { compactRulesByAgent: explicitRules } })
+  try {
+    assert.equal(await readCodexAutoCompactLimit(rulesFixture.codexConfigPath), DEFAULT_COMPACT_RULES_BY_AGENT.codex.maxContextTokens)
+    await rulesFixture.worker.request('guard.rules.patch', { agent: 'codex', patch: { syncNativeConfig: false } })
+    assert.equal(await readCodexAutoCompactLimit(rulesFixture.codexConfigPath), null)
+    assert.equal((await rulesFixture.worker.request('guard.getState')).config.syncCodexAutoCompactLimit, false)
+  } finally {
+    await rulesFixture.worker.deactivate()
+  }
+
+  // Panel surfaces default-off disclosure near Codex sync control
+  const html = readFileSync('src/panel.html', 'utf8')
+  assert.match(html, /默认关闭，不会写入 ~\/\.codex\/config\.toml/)
+})
+
+test('v0.9.13 review item 5: root README.md contains complete Permissions & Privacy disclosure', () => {
+  const rootReadme = readFileSync('README.md', 'utf8')
+  assert.ok(rootReadme.length > 3000, 'Root README.md must not be minimal placeholder content')
+  assert.match(rootReadme, /^## Permissions & Privacy$/m)
+  for (const required of [
+    'orchestration.db',
+    'agent-session-domain.db',
+    'bot-items.sqlite',
+    'bot-look-around.json',
+    'readOnly: true',
+    '~/.codex/config.toml',
+    '~/.orca/bots/*/SOUL.md',
+    '~/.claude.json',
+    '.mcp.json',
+    'mcp_config.json',
+    'model_auto_compact_token_limit',
+    '清除 SOUL.md 注入',
+    'Stop-Process',
+    'memoryAutoT0Enabled',
+    'memoryAutoT1Enabled',
+    'src/electron-runtime.ts',
+    '127.0.0.1',
+    '~/.ssh/config',
+    'orca environment list',
+    'botInjection',
+    'syncCodexAutoCompactLimit'
+  ]) {
+    assert.ok(rootReadme.includes(required), `Root README Permissions & Privacy missing: ${required}`)
+  }
+  // Must never claim SSH is used for remote discovery
+  assert.ok(rootReadme.includes('never reads `~/.ssh/config`'))
+  assert.ok(rootReadme.includes('never spawns an `ssh` process'))
 })

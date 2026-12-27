@@ -53,6 +53,7 @@ import {
   stripModelRouteGroupPrefix,
   type AgentRoutesFileResult,
   type BotSyncStatus,
+  type BotSoulCleanupResult,
   type CompactActionResult,
   type CompactDailyStat,
   type CompactLogEntry,
@@ -76,7 +77,8 @@ import {
   type StateBroadcastPayload
 } from './protocol'
 import { createMemoryManager, type MemoryCollectorAdapter, type MemoryExecutionAdapter, type MemoryManager } from './memory-manager'
-import { createMcpHubManager, type McpHubManager, type McpHubManagerDeps } from './mcp-hub-manager'
+import { createMcpHubManager, restoreMcpHubLedgerSync, type McpHubManager, type McpHubManagerDeps } from './mcp-hub-manager'
+import { resolvePluginDataPaths } from './plugin-data-paths.mjs'
 
 export { RULE_MARKER }
 export type { FloatingBounds, FloatingLayoutResetMode, FloatingWindowController, FloatingWindowPrefs, FloatingWindowSnapshot } from './floating-window'
@@ -771,8 +773,14 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (signal.aborted || !boardWindow.setHotkey || (!deps.boardWindow && (deps.panelBridge || deps.floating) && !deps.windowDataDir)) return
     await boardWindow.setHotkey(globalSettings.boardShortcut, boardWindowState.pinned, boardWindowState.dockMode ?? 'horizontal', boardWindowState.width ?? 0, boardWindowState.height ?? 0)
   }
-  let botSyncStatus: BotSyncStatus = { syncedBots: 0, totalBots: 0, watching: false, lastError: null }
+  let botSyncStatus: BotSyncStatus = { syncedBots: 0, totalBots: 0, watching: false, lastError: null, cleanedBots: 0, lastCleanedAt: null }
   let committedBotText: string | null | undefined
+  let soulCleanupChain: Promise<unknown> = Promise.resolve()
+  function enqueueSoulCleanup<T>(work: () => Promise<T>): Promise<T> {
+    const next = soulCleanupChain.then(work, work)
+    soulCleanupChain = next.catch(() => {})
+    return next
+  }
   function publishBotSync(next: BotSyncStatus) {
     if (signal.aborted || JSON.stringify(botSyncStatus) === JSON.stringify(next)) return
     botSyncStatus = next
@@ -786,10 +794,35 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       : undefined
   }
   function syncBots(next: DispatchConfig) {
-    const { enabled, includeRouting, text } = next.botInjection
-    committedBotText = enabled ? [text, includeRouting ? compileRoutingMatrix(next.routingRules, liveRoutingOptions()) : ''].filter(Boolean).join('\n\n') : null
-    publishBotSync({ ...botSyncStatus, syncing: true })
-    return botSync.sync()
+    return enqueueSoulCleanup(async () => {
+      const { enabled, includeRouting, text } = next.botInjection
+      committedBotText = enabled ? [text, includeRouting ? compileRoutingMatrix(next.routingRules, liveRoutingOptions()) : ''].filter(Boolean).join('\n\n') : null
+      publishBotSync({ ...botSyncStatus, syncing: true })
+      if (!enabled) {
+        await botSync.clean()
+        publishBotSync({ ...botSyncStatus, syncing: false, syncedBots: 0, cleanedBots: (botSyncStatus.cleanedBots ?? 0), lastCleanedAt: now() })
+        return
+      }
+      await botSync.sync()
+    })
+  }
+  async function cleanSoulBlocks(): Promise<BotSoulCleanupResult> {
+    return enqueueSoulCleanup(async () => {
+      committedBotText = null
+      const wasEnabled = config.botInjection.enabled
+      const result = await botSync.clean()
+      if (wasEnabled) {
+        const next = { ...config, botInjection: { ...config.botInjection, enabled: false } }
+        config = next
+        await orca.storage.set(STORAGE_BOT_INJECTION, next.botInjection as unknown as JsonValue).catch(error => {
+          logError('SOUL.md 关闭注入持久化', error)
+        })
+        await orca.settings.set('enablePromptInjection', false).catch(() => {})
+        bridge.events.emit('dispatch.config.changed', config)
+      }
+      publishBotSync({ syncedBots: 0, totalBots: result.scannedBots, watching: false, lastError: result.lastError, cleanedBots: result.cleanedBots, lastCleanedAt: now() })
+      return { ok: result.lastError === null, ...result }
+    })
   }
 
   let windowActions = Promise.resolve()
@@ -1481,7 +1514,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
 
   async function applySettingsConfig(next: DispatchConfig, forceSync = false, persist?: () => Promise<void>): Promise<void> {
     if (guardInitializationError) throw guardInitializationError
-    next = { ...next, compactRulesByAgent: next.compactRulesByAgent ?? rules() }
+    const nextRules = next.compactRulesByAgent ?? rules()
+    next = { ...next, compactRulesByAgent: nextRules, syncCodexAutoCompactLimit: nextRules.codex.syncNativeConfig }
     const previous = config
     const sync = forceSync || nativeSignature(next) !== nativeSignature(previous)
     const changed = JSON.stringify(previous) !== JSON.stringify(next)
@@ -1522,7 +1556,7 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     ])
     const next = normalizeConfig({ ...settings, autoCompactEnabled: savedGuardEnabled ?? settings.autoCompactEnabled },
       routing, storedBot, legacyPrompts)
-    await applySettingsConfig({ ...next, compactRulesByAgent: normalizeCompactRules(storedCompactRules) })
+    await applySettingsConfig({ ...next, compactRulesByAgent: normalizeCompactRules(storedCompactRules, settings.syncCodexAutoCompactLimit) })
   }
 
   async function storeRoutingConfig(rules: RoutingRule[]) {
@@ -3012,6 +3046,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     scheduleHost()
   })
 
+  let lastHostEnablePromptInjection = config.enablePromptInjection
+  let lastHostSyncCodexAutoCompactLimit = config.syncCodexAutoCompactLimit
   orca.settings.onDidChange(() => {
     if (signal.aborted) return
     clearTimeout(settingsChangedTimer)
@@ -3030,9 +3066,31 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
           if (typeof current.guardShowWaiting === 'boolean' && current.guardShowWaiting !== globalSettings.guardShowWaiting) {
             await syncGlobalGuardShowWaiting(current.guardShowWaiting)
           }
-          await applySettingsConfig(normalizeConfig(
-            { ...current, autoCompactEnabled: savedGuardEnabled ?? current.autoCompactEnabled }, config.routingRules, config.botInjection
-          ))
+          const hostSyncCodex = typeof current.syncCodexAutoCompactLimit === 'boolean' &&
+            current.syncCodexAutoCompactLimit !== lastHostSyncCodexAutoCompactLimit
+            ? current.syncCodexAutoCompactLimit
+            : undefined
+          if (typeof current.syncCodexAutoCompactLimit === 'boolean') lastHostSyncCodexAutoCompactLimit = current.syncCodexAutoCompactLimit
+          const hostDisableBotPrompt = current.enablePromptInjection === false && config.botInjection.enabled && lastHostEnablePromptInjection === true
+          lastHostEnablePromptInjection = typeof current.enablePromptInjection === 'boolean' ? current.enablePromptInjection : lastHostEnablePromptInjection
+          const nextRules = hostSyncCodex === undefined ? rules() : { ...rules(), codex: { ...rules().codex, syncNativeConfig: hostSyncCodex } }
+          const botInjection = hostDisableBotPrompt ? { ...config.botInjection, enabled: false } : config.botInjection
+          const normalizedNext = normalizeConfig(
+            { ...current, autoCompactEnabled: savedGuardEnabled ?? current.autoCompactEnabled, syncCodexAutoCompactLimit: nextRules.codex.syncNativeConfig },
+            config.routingRules,
+            botInjection
+          )
+          await applySettingsConfig({ ...normalizedNext, botInjection, compactRulesByAgent: nextRules }, false,
+            hostSyncCodex !== undefined || hostDisableBotPrompt
+              ? async () => {
+                  if (hostSyncCodex !== undefined) await orca.storage.set(STORAGE_COMPACT_RULES, nextRules as unknown as JsonValue)
+                  if (hostDisableBotPrompt) await orca.storage.set(STORAGE_BOT_INJECTION, botInjection as unknown as JsonValue)
+                }
+              : undefined)
+          if (hostDisableBotPrompt) {
+            lastHostEnablePromptInjection = false
+            bridge.events.emit('dispatch.config.changed', config)
+          }
         }
       }).catch(() => {})
     }, 25)
@@ -3073,6 +3131,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       orca.storage.get(STORAGE_MCP_HUB).catch(() => null)
     ])
     if (signal.aborted) return
+    if (typeof storedSettings.enablePromptInjection === 'boolean') lastHostEnablePromptInjection = storedSettings.enablePromptInjection
+    if (typeof storedSettings.syncCodexAutoCompactLimit === 'boolean') lastHostSyncCodexAutoCompactLimit = storedSettings.syncCodexAutoCompactLimit
     const restoredWindow = await floating.restore(floatingPrefs(storedWindow))
     updateWindowState(restoredWindow)
     if (storedBoard && typeof storedBoard === 'object' && !Array.isArray(storedBoard)) {
@@ -3096,6 +3156,8 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     memoryManager.hydrate(storedMemory)
     if (typeof storedMtime === 'number' && Number.isFinite(storedMtime)) lastAgentRoutesMtimeMs = storedMtime
     lastSettingsGuard = storedSettings.autoCompactEnabled
+    lastHostEnablePromptInjection = storedSettings.enablePromptInjection === true
+    lastHostSyncCodexAutoCompactLimit = config.syncCodexAutoCompactLimit
     savedGuardEnabled = typeof storedGuardEnabled === 'boolean' ? storedGuardEnabled : undefined
     const compactRulesByAgent = migrateCompactRules(storedCompactRules, storedRulesMigration, storedSettings.syncCodexAutoCompactLimit)
     const managed = object(storedManaged)
@@ -3269,11 +3331,25 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
     if (!raw || typeof raw !== 'object') throw new Error('配置载荷无效')
     return queueSettings(async () => {
       if (guardInitializationError) throw guardInitializationError
-      const next = normalizeConfig({
+      const syncCodexChanged = typeof raw.syncCodexAutoCompactLimit === 'boolean' && raw.syncCodexAutoCompactLimit !== config.syncCodexAutoCompactLimit
+      const promptInjectionChanged = typeof raw.enablePromptInjection === 'boolean' && raw.enablePromptInjection !== config.enablePromptInjection
+      const baseRules = rules()
+      const nextRules = syncCodexChanged
+        ? { ...baseRules, codex: { ...baseRules.codex, syncNativeConfig: raw.syncCodexAutoCompactLimit! } }
+        : baseRules
+      let storedBot: unknown = raw.botInjection ?? config.botInjection
+      if (raw.botInjection === undefined && promptInjectionChanged) {
+        storedBot = { ...config.botInjection, enabled: raw.enablePromptInjection }
+      }
+      const normalized = normalizeConfig({
         ...raw,
         guardShowWaiting: raw.guardShowWaiting ?? config.guardShowWaiting,
-        syncCodexAutoCompactLimit: raw.syncCodexAutoCompactLimit ?? config.syncCodexAutoCompactLimit
-      }, raw.routingRules, raw.botInjection ?? config.botInjection)
+        syncCodexAutoCompactLimit: nextRules.codex.syncNativeConfig
+      }, raw.routingRules, storedBot)
+      if (raw.botInjection === undefined && promptInjectionChanged) {
+        normalized.botInjection = { ...normalized.botInjection, enabled: raw.enablePromptInjection! }
+      }
+      const next = { ...normalized, compactRulesByAgent: nextRules }
       if (
         next.maxContextTokens !== raw.maxContextTokens ||
         next.maxTurnsInterval !== raw.maxTurnsInterval ||
@@ -3288,13 +3364,17 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
           await orca.storage.set(STORAGE_GUARD_ENABLED, next.autoCompactEnabled)
           savedGuardEnabled = next.autoCompactEnabled
           for (const key of settingKeys) {
-            if (key !== 'enablePromptInjection' && next[key] !== previous[key]) {
+            if (next[key] !== previous[key]) {
               await orca.settings.set(key, next[key] ?? false)
               if (key === 'autoCompactEnabled') lastSettingsGuard = next.autoCompactEnabled
             }
           }
           await storeRoutingConfig(next.routingRules)
           await storeInjections(next, previous)
+          if (syncCodexChanged) {
+            await orca.storage.set(STORAGE_COMPACT_RULES, nextRules as unknown as JsonValue)
+            await orca.storage.set(STORAGE_RULES_MIGRATION, COMPACT_RULES_MIGRATION_VERSION)
+          }
           if (next.guardShowWaiting !== previous.guardShowWaiting) {
             await syncGlobalGuardShowWaiting(Boolean(next.guardShowWaiting))
           }
@@ -3323,8 +3403,12 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   }
 
   bridge.rpc.register('dispatch.botSync.get', async () => {
-    await settingsQueue
+    await Promise.allSettled([settingsQueue, soulCleanupChain])
     return botSyncStatus
+  })
+
+  bridge.rpc.register('dispatch.botSoul.cleanup', async () => {
+    return queueSettings(async () => cleanSoulBlocks())
   })
 
   bridge.rpc.register('dispatch.injections.patch', input => {
@@ -3334,8 +3418,14 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       const next = { ...previous,
         botInjection: { ...previous.botInjection, ...input?.botInjection }
       }
+      next.enablePromptInjection = next.botInjection.enabled
       try {
-        await applySettingsConfig(next, false, () => storeInjections(next, previous))
+        await applySettingsConfig(next, false, async () => {
+          await storeInjections(next, previous)
+          if (next.botInjection.enabled !== previous.botInjection.enabled) {
+            await orca.settings.set('enablePromptInjection', next.botInjection.enabled)
+          }
+        })
       } catch (error) {
         await reloadConfig()
         throw error
@@ -3734,6 +3824,10 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   bridge.rpc.register('mcpHub.restoreNative', async (_input, { signal: requestSignal }) => {
     await hydrate.catch(() => {})
     const reqSignal = AbortSignal.any([signal, requestSignal])
+    // Disable auto-takeover as part of an explicit restore so config file watchers do not immediately re-takeover.
+    if (globalSettings.mcpHubAutoTakeover) {
+      await applyGlobalSettings({ ...globalSettings, mcpHubAutoTakeover: false })
+    }
     const res = await mcpHubManager.restoreNative(reqSignal)
     persistMcpHub()
     publishMcpHub()
@@ -3875,14 +3969,38 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         floatingHttp.closeAllSse()
         clearTimeout(mcpHubBootTimer)
         mcpHubBootTimer = undefined
+        committedBotText = null
+        // Stop config watchers before restoring external files so teardown never re-applies changes.
+        mcpHubManager.dispose()
+        const cleanupCodexOnDispose = async () => {
+          let managed = codexManaged
+          if (!managed || managed.path !== codexConfigPath) {
+            const stored = object(await orca.storage.get(STORAGE_CODEX_MANAGED).catch(() => null))
+            if (typeof stored.path === 'string' && typeof stored.lastWrittenLimit === 'number') {
+              managed = { path: stored.path, lastWrittenLimit: stored.lastWrittenLimit }
+            }
+          }
+          if (!managed) return
+          const result = await clearCodexAutoCompactLimit(managed.path, managed.lastWrittenLimit).catch(() => null)
+          if (result?.synced) {
+            await orca.storage.delete(STORAGE_CODEX_MANAGED).catch(() => {})
+            if (codexManaged?.path === managed.path) codexManaged = null
+          }
+        }
         try {
           await Promise.all([
             within(windowPersistence, 1200, () => {}),
             within(boardPersistence, 1200, () => {}),
             floatingHttp.close(),
             within(boardWindow.dispose(), 1500, () => {}),
-            botSync.close(),
-            within(mcpHubManager.handleWorkerDispose({ restoreImmediately: !globalSettings.mcpHubEnabled }), 1200, () => {})
+            within(botSync.close({ cleanSoul: true }), 2500, () => {}),
+            within(cleanupCodexOnDispose(), 2000, () => {}),
+            within(mcpHubManager.handleWorkerDispose({ restoreImmediately: true }), 4000, () => {
+              try {
+                const fallbackLedger = deps.mcpHubDeps?.ledgerPath ?? join(resolvePluginDataPaths().dataDir, 'mcp-hub-backup-ledger.json')
+                restoreMcpHubLedgerSync(fallbackLedger)
+              } catch {}
+            })
           ])
         } finally {
           floatingHttp.clearSessions()
@@ -3901,7 +4019,6 @@ export function createWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
             clearInterval(remoteFleetTimer)
             memoryTimer = undefined
             memoryManager.dispose?.()
-            mcpHubManager.dispose()
             for (const timer of agyRetryTimers.values()) clearTimeout(timer)
             agyRetryTimers.clear()
           }

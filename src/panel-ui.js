@@ -274,12 +274,12 @@ const DEFAULT_GLOBAL_SETTINGS = {
   guardShowWaiting: false,
   boardShortcut: 'Alt+B',
   agyAutoRetryOnZeroSecFail: true,
-  memoryAutoT0Enabled: true,
-  memoryAutoT1Enabled: true,
+  memoryAutoT0Enabled: false,
+  memoryAutoT1Enabled: false,
   memoryAutoT1ThresholdPct: 85,
   memoryScanIntervalSec: 90,
-  mcpHubEnabled: true,
-  mcpHubAutoTakeover: true,
+  mcpHubEnabled: false,
+  mcpHubAutoTakeover: false,
   mcpHubPort: 18971,
   mcpHubIdleMinutes: 15
 }
@@ -623,14 +623,14 @@ function countUnmatchedTargets(rules) {
 function createDefaultConfig() {
   return {
     autoCompactEnabled: true,
-    syncCodexAutoCompactLimit: true,
+    syncCodexAutoCompactLimit: false,
     guardShowWaiting: false,
     maxContextTokens: 150000,
     maxTurnsInterval: 40,
     compactCommand: '/compact',
     agentRoutesIngestMode: 'auto',
     routingRules: structuredClone(DEFAULT_RULES),
-    botInjection: { enabled: true, includeRouting: true, text: '' }
+    botInjection: { enabled: false, includeRouting: true, text: '' }
   }
 }
 
@@ -2308,6 +2308,8 @@ function renderInjections() {
         edit.feedback || (edit.draft !== null && edit.draft !== value?.text ? '有未保存修改' : '')
     }
   }
+  const cleanBtn = document.getElementById('btn-clean-bot-soul')
+  if (cleanBtn) cleanBtn.disabled = Boolean(state.injectionEdits.bot?.cleaning)
   const badge = $('#bot-sync-badge')
   if (!badge) return
   const status = state.botSync
@@ -2316,7 +2318,8 @@ function renderInjections() {
   badge.classList.toggle('pill-ok', synced)
   badge.classList.toggle('pill-muted', !synced)
   badge.textContent = !status ? '正在读取同步状态' : status.lastError ? '同步异常 · ' + status.lastError :
-    !enabled ? '已关闭' : status.syncing ? '正在同步 Bot' : synced ? '已实时同步全部 ' + status.syncedBots + ' 个 Bot（下一轮生效）' :
+    !enabled ? (status?.lastCleanedAt ? '已关闭 · 已清理 ' + (status.cleanedBots ?? 0) + ' 个 Bot 的注入块' : '已关闭（SOUL.md 不注入）') :
+    status.syncing ? '正在同步 Bot' : synced ? '已实时同步全部 ' + status.syncedBots + ' 个 Bot（下一轮生效）' :
     '已同步 ' + status.syncedBots + '/' + status.totalBots + ' 个 Bot · ' + (status.watching ? '监听中' : '监听未就绪')
 }
 
@@ -2361,10 +2364,44 @@ function bindInjections() {
     document.getElementById('btn-save-' + name).addEventListener('click', () => {
       void saveInjection(name, key, { text: text.value })
     })
+    const cleanBtn = document.getElementById('btn-clean-bot-soul')
+    if (name === 'bot' && cleanBtn) {
+      cleanBtn.addEventListener('click', () => {
+        void cleanBotSoulBlocks()
+      })
+    }
   }
   $('#cfg-bot-routing').addEventListener('change', event => {
     void saveInjection('bot', 'botInjection', { includeRouting: event.target.checked })
   })
+}
+
+async function cleanBotSoulBlocks() {
+  const edit = state.injectionEdits.bot
+  if (!edit || edit.cleaning) return
+  edit.cleaning = true
+  edit.feedback = ''
+  renderInjections()
+  try {
+    const res = await orca.plugin.request('dispatch.botSoul.cleanup')
+    state.config.botInjection = { ...state.config.botInjection, enabled: false }
+    state.botSync = {
+      syncedBots: 0,
+      totalBots: res?.scannedBots ?? 0,
+      watching: false,
+      lastError: res?.lastError ?? null,
+      cleanedBots: res?.cleanedBots ?? 0,
+      lastCleanedAt: Date.now()
+    }
+    edit.feedback = res?.ok ? `已清除 ${res.cleanedBots ?? 0} 个 Bot 的注入块` : `部分清理失败：${res?.lastError || '未知错误'}`
+    showToast(edit.feedback, res?.ok ? 'ok' : 'warn')
+  } catch (error) {
+    edit.feedback = '清除失败 · ' + (error?.message || error)
+    showToast(edit.feedback, 'err')
+  } finally {
+    edit.cleaning = false
+    renderInjections()
+  }
 }
 
 function captureRoutingFocus(list) {
@@ -2589,7 +2626,7 @@ const GUARD_AGENTS = ['antigravity', 'codex', 'claude']
 const GUARD_LABELS = { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude' }
 const GUARD_DEFAULTS = {
   antigravity: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 35, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 },
-  codex: { enabled: true, idleGateEnabled: true, idleGateMinutes: 5, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 50, syncNativeConfig: true, cooldownMs: 180000, cooldownTurns: 8 },
+  codex: { enabled: true, idleGateEnabled: true, idleGateMinutes: 5, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 50, syncNativeConfig: false, cooldownMs: 180000, cooldownTurns: 8 },
   claude: { enabled: true, idleGateEnabled: true, idleGateMinutes: 3, maxContextTokens: 150000, hardCapEnabled: true, hardCapTokens: 240000, maxTurnsInterval: 50, action: 'auto', cooldownMs: 180000, cooldownTurns: 8 }
 }
 const GUARD_RANGES = { maxContextTokens: [20000, 1000000], hardCapTokens: [40000, 1000000], maxTurnsInterval: [5, 500], cooldownMs: [0, 3600000], cooldownTurns: [0, 500], idleGateMinutes: [1, 60] }
@@ -3829,8 +3866,8 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
         <span class="card-title inline-icon-text">${iconSvg('memory')}<span>内存管家与弹性休眠</span></span>
       </div>
       <div class="settings-toggle-list">
-        ${toggle('memoryAutoT0Enabled', 'T0 自动无损清理', '定时回收已退出死终端、旧预览页、已结算 Worker 与已完结巡检残影')}
-        ${toggle('memoryAutoT1Enabled', 'T1 高压自动弹性休眠', '内存达到阈值时，仅自动休眠已显式完结且静默 ≥5 分钟的支线会话，单轮最多 1 个。活跃、待响应、所属工作区有活跃 Worker 或状态未知的会话永不自动回收。')}
+        ${toggle('memoryAutoT0Enabled', 'T0 自动无损清理', '默认关闭。开启后后台定时枚举 Windows 进程并通过 PowerShell Stop-Process 回收已退出死终端、旧预览页、已结算 Worker 与已完结巡检残影；也可在内存页手动点击回收。')}
+        ${toggle('memoryAutoT1Enabled', 'T1 高压自动弹性休眠', '默认关闭。开启后将通过 PowerShell Stop-Process 自动终止匹配进程。内存达到阈值时，仅自动休眠已显式完结且静默 ≥5 分钟的支线会话，单轮最多 1 个。活跃、待响应、所属工作区有活跃 Worker 或状态未知的会话永不自动回收。')}
       </div>
       <div class="settings-range-list">
         <div class="settings-range-field">
@@ -3867,8 +3904,8 @@ function renderSettingsViewHtml(draft = state.settingsDraft) {
         <span class="card-title inline-icon-text">${iconSvg('plug')}<span>MCP 共享中枢与防死锁哨兵</span></span>
       </div>
       <div class="settings-toggle-list">
-        ${toggle('mcpHubEnabled', '启用三端 MCP 共享中枢', '跨 Claude / Codex / AGY 复用本地 stdio MCP 子进程；关闭时立即按 WAL 账本还原原生配置')}
-        ${toggle('mcpHubAutoTakeover', '新装全局 stdio 自动智能接管', '扫描到新增可复用全局 stdio MCP 时自动接管共享，自动跳过豁免隔离服务')}
+        ${toggle('mcpHubEnabled', '启用三端 MCP 共享中枢', '默认关闭（需显式开启）。开启后改写外部 MCP 配置：~/.claude.json（含项目 projects 下 mcpServers）、工作区 .mcp.json、~/.codex/config.toml（含 %APPDATA%/orca/codex-accounts/*/home/config.toml）及 Antigravity ~/.gemini/config/mcp_config.json 与 ~/.gemini/config/plugins/*/mcp_config.json，将池化服务指向 127.0.0.1 共享中枢。关闭开关、点击「一键还原原生 stdio」或停用插件时会按 WAL 账本（mcp-hub-backup-ledger.json）还原全部原生 stdio 配置。')}
+        ${toggle('mcpHubAutoTakeover', '新装全局 stdio 自动智能接管', '默认关闭。开启后扫描到新增可复用全局 stdio MCP 时自动改写上述 Claude / Codex / Antigravity 外部 MCP 配置文件（跳过豁免隔离服务）。关闭此开关会立即按 WAL 账本还原原生配置；也可随时点击「一键还原原生 stdio」手动恢复。')}
       </div>
       <div class="settings-num-grid">
         ${numField('mcpHubPort', '回环监听端口', 'TCP', 10240, 65500)}
@@ -4826,8 +4863,8 @@ function renderMcpHubViewHtml() {
   const hubState = state.mcpHubState
   const gs = state.globalSettings || DEFAULT_GLOBAL_SETTINGS
   const summary = getEffectiveMcpHubSummary() || {
-    enabled: gs.mcpHubEnabled !== false,
-    autoTakeover: gs.mcpHubAutoTakeover !== false,
+    enabled: gs.mcpHubEnabled === true,
+    autoTakeover: gs.mcpHubAutoTakeover === true,
     daemonOnline: false,
     port: gs.mcpHubPort || 18971,
     managedCount: 0,
@@ -4892,8 +4929,8 @@ function renderMcpHubViewHtml() {
       </div>
       <div class="mcp-hero-switch">
         <div class="mcp-hero-switch-text">
-          <strong>新装全局 stdio 自动智能接管</strong>
-          <small>自动识别 Claude / Codex / AGY 新增可复用服务并共享，豁免隔离项永不改写</small>
+          <strong>新装全局 stdio 自动智能接管（默认关闭）</strong>
+          <small>开启后将改写 ~/.claude.json、工作区 .mcp.json、~/.codex/config.toml 与 Antigravity mcp_config.json（含插件目录）为共享中枢 URL；关闭总开关或本开关、点击「一键还原原生 stdio」或停用插件时均按 WAL 账本还原原生配置。</small>
         </div>
         <label class="toggle sm">
           <input type="checkbox" data-mcp-auto-takeover="1" ${autoTakeoverChecked ? 'checked' : ''} aria-label="新装全局 stdio 自动智能接管" />

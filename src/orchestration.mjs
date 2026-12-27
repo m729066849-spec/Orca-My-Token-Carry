@@ -57,7 +57,7 @@ export function compileRoutingMatrix(rules, options) {
 export const PROMPT_BOX_MAX = 16000
 export const defaultBotPromptText = '大体积日志、抓包与 JSON 输出（≥32KB）优先过滤摘要后再回传主上下文，避免重复全量读取大文件。'
 export const defaultBotInjection = {
-  enabled: true,
+  enabled: false,
   includeRouting: true,
   text: defaultBotPromptText
 }

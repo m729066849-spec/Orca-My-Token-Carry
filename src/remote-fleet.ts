@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process'
-import { env } from 'node:process'
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { env, execPath, platform } from 'node:process'
 import type { LiveAgentInfo, Workspace } from './audit'
 import { extractOrcaSessionIdFromPaneKey } from './audit'
 
@@ -111,9 +113,29 @@ function cliErrorMessage(payload: Record<string, unknown>): string | undefined {
   return firstString(nested.message, typeof payload.error === 'string' ? payload.error : undefined)
 }
 
+function resolveRemoteFleetCli(): string {
+  // Inside the plugin host, process.execPath is the Electron Orca.exe binary and ORCA_CLI_COMMAND may also
+  // point at the Electron app; without ELECTRON_RUN_AS_NODE that launches the GUI and fails single-instance.
+  const binName = platform === 'win32' ? 'orca.exe' : 'orca'
+  const nearExec = join(dirname(execPath), 'resources', 'bin', binName)
+  if (existsSync(nearExec)) return nearExec
+  const fromEnv = env.ORCA_CLI_COMMAND?.trim()
+  if (fromEnv && !/[/\\]Orca\.exe$/i.test(fromEnv)) return fromEnv
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || join(homedirSafe(), 'AppData', 'Local')
+    const installed = join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
+    if (existsSync(installed)) return installed
+  }
+  return 'orca'
+}
+
+function homedirSafe(): string {
+  return env.USERPROFILE || env.HOME || ''
+}
+
 export const defaultRemoteCliExecutor: RemoteCliExecutor = (args, timeoutMs, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) { reject(new Error('Orca CLI request aborted')); return }
-  const cli = env.ORCA_CLI_COMMAND?.trim() || 'orca'
+  const cli = resolveRemoteFleetCli()
   const cliEnv = { ...env }
   delete cliEnv.ELECTRON_RUN_AS_NODE
   delete cliEnv.NODE_OPTIONS

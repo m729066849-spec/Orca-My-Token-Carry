@@ -17,7 +17,7 @@
   bar.className = 'omtc-title'
   bar.textContent = board ? 'omtc 全局看板' : 'omtc'
   const badge = document.createElement('small')
-  badge.textContent = 'v0.9.11'
+  badge.textContent = 'v0.9.12'
   bar.append(badge)
   function button(label, path, action) {
     const btn = document.createElement('button')

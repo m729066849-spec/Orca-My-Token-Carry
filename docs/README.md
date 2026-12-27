@@ -1,4 +1,11 @@
-# omtc v0.9.11
+# omtc v0.9.12
+
+## v0.9.12
+
+- **移除闲置 omtc-orchestration MCP 与 harness 围栏注入**：删除 `mcp/omtc-orchestration.mjs`、manifest 中的 `mcpServers` 声明与 harness 卡片/注入逻辑，插件不再向宿主声明 MCP 服务（保留独立的 MCP 共享中枢 `mcp/omtc-mcp-hub.mjs` 功能）。
+- **按需复用 Electron 内核壳**：跨平台宿主窗口壳按需启动，并严格校验 Linux 与 macOS 运行时环境，未运行 Orca/Electron 时安全回退。
+- **移除 Bot 外部共享（botShare）**：完整下线外部共享 HTTP/WS 服务、命名管道自配对与设置项（`botShareEnabled`、`botShareBotId`、`botSharePort`、`botShareLanEnabled`、`botSharePublicOrigin`），不再监听 7611 共享端口或写入宿主配对设备。
+- **远程发现与压缩改纯 Orca CLI**：删除 `src/remote-context.ts` 改为 `src/remote-fleet.ts`，通过 `orca environment list` / `host list` / `worktree ps` / `agent list --environment` 发现与路由，不再读取 `~/.ssh/config` 或派生 `ssh` 子进程；远程上下文水位与 TPS 未知时显示「— / 水位未知」（`context_unknown`），且远程会话一律不做按水位自动 `/compact`，手动 `/compact` 经 Orca CLI 定向投递。
 
 ## v0.9.11
 

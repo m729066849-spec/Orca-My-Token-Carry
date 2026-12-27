@@ -795,6 +795,10 @@ export type SessionRow = {
   toolSteps: number
   estimatedTurns: boolean
   currentContext: number | null
+  /** True when context tokens cannot be read (pure-CLI remote sessions). Never render as 0% waterline. */
+  contextUnknown?: boolean
+  /** Paired Orca environment id for `--environment` delivery/routing (runtime: or managed ssh: hosts). */
+  environment?: string
   peakContext: number | null
   totalInputTokens: number
   totalTokens: number
@@ -830,7 +834,7 @@ export type SessionRow = {
   highWatermarkReusePending?: boolean
   compactCapability: 'auto_supported' | 'engine_native_auto' | 'manual_slash_only'
   compactStatus: 'waterline_ok' | 'pending_turn_end' | 'dispatched' | 'manual_required' | 'waiting_idle' |
-    'awaiting_progress' | 'suppressed_no_progress' | 'suppressed_terminal'
+    'awaiting_progress' | 'suppressed_no_progress' | 'suppressed_terminal' | 'context_unknown'
   compactStatusDetail?: string
   idleMs?: number
   idleRequiredMs?: number
@@ -896,7 +900,7 @@ export type CompactLogEntry = CompactAssist & {
   workspace: string
   agent: string
   trigger: 'auto' | 'manual'
-  channel: 'terminal' | 'chat'
+  channel: 'terminal' | 'chat' | 'remote_terminal'
   reason?: 'normal' | 'hard_cap' | 'reuse_after_high_watermark'
   command: string
   turns: number

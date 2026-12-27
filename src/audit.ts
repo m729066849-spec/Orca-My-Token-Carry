@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto'
 import type { HostResult } from 'orca/host'
 import type { BotChatInfo } from './kernel'
 import type { SessionLink } from './session-links'
-import type { RemoteContext } from './remote-context'
 import { compactAgent, getRuleForAgent, waterlineTone, type CompactRulesByAgent } from './compact-rules'
 import {
   depthTiers,
@@ -1557,7 +1556,7 @@ export function assembleLedger(
   config: Pick<DispatchConfig, 'maxContextTokens' | 'maxTurnsInterval'> & { compactRulesByAgent?: CompactRulesByAgent; minTurnsContextFloor?: number },
   links?: Map<string, SessionLink>,
   botChats?: Map<string, BotChatInfo>,
-  remoteContexts?: Map<string, RemoteContext>
+  remoteEnvironments?: Map<string, string>
 ): LedgerSession[] {
   const findWorkspace = workspaceLookup(workspaces)
   type Identity = {
@@ -1670,13 +1669,13 @@ export function assembleLedger(
     const knownTurns = measurement?.turns ?? aggregate?.turns
     const turns = knownTurns ?? Math.ceil((hist?.messageCount ?? 0) / 2)
     const estimatedTurns = knownTurns === undefined
-    const remoteId = link?.orcaSessionId ?? live?.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live?.paneKey)
     const remoteHost = workspaceObj?.hostId ?? hostId
-    const isRemote = Boolean(remoteHost && remoteHost !== 'local')
-    const remote = isRemote && remoteId ? remoteContexts?.get(hostSessionKey(remoteId, remoteHost)) : undefined
-    const currentContext = isRemote ? remote?.currentContext ?? null : measurement?.currentContext ?? null
-    const windowTokens = isRemote ? remote?.windowTokens ?? null : null
-    const peakContext = isRemote ? Math.max(remote?.currentContext ?? 0, measurement?.peakContext ?? 0) : measurement?.peakContext ?? currentContext
+    const isRemote = Boolean(remoteHost && remoteHost !== 'local') || Boolean(hist?.hostId && hist.hostId !== 'local') || Boolean(live?.hostId && live.hostId !== 'local')
+    // Pure-CLI mode never reads remote sqlite/transcripts over SSH, so remote context tokens stay unknown (null),
+    // and never borrow local measurements that happen to share a session/native id.
+    const currentContext = isRemote ? null : measurement?.currentContext ?? null
+    const windowTokens = null
+    const peakContext = isRemote ? null : measurement?.peakContext ?? currentContext
     const measuredUsage = measurement?.totalTokens !== undefined && measurement.hasRecordedTokenUsage !== false
     const usage = measuredUsage ? measurement : aggregate?.totalTokens !== undefined ? aggregate : undefined
     const histUsage = object(hist)
@@ -1716,11 +1715,14 @@ export function assembleLedger(
     })
 
     const effectiveRule = config.compactRulesByAgent ? getRuleForAgent(config.compactRulesByAgent, agent) : null
-    const compactEval = evaluateCompactNeed(turns, estimatedTurns, currentContext, {
-      ...(effectiveRule ?? config),
-      minTurnsContextFloor: config.minTurnsContextFloor,
-      ...(windowTokens !== null ? { windowTokens } : {})
-    })
+    // Remote sessions with unknown tokens never qualify for context-waterline or turn-count auto-compact.
+    const compactEval = isRemote
+      ? evaluateCompactNeed(0, true, null, { ...(effectiveRule ?? config), hardCapEnabled: false })
+      : evaluateCompactNeed(turns, estimatedTurns, currentContext, {
+        ...(effectiveRule ?? config),
+        minTurnsContextFloor: config.minTurnsContextFloor,
+        ...(windowTokens !== null ? { windowTokens } : {})
+      })
     const depthTier = classifyDepthTier(turns, currentContext, peakContext, compactEval.needsCompact)
 
     const orcaSessionId = link?.orcaSessionId ?? bot?.id ?? live?.orcaSessionId ?? extractOrcaSessionIdFromPaneKey(live?.paneKey)
@@ -1746,7 +1748,7 @@ export function assembleLedger(
       key,
       ruleAgent: compactAgent(agent),
       effectiveRule,
-      waterlineTone: waterlineTone(compactEval.waterlineRatio, compactEval.needsCompact),
+      waterlineTone: isRemote ? 'success' : waterlineTone(compactEval.waterlineRatio, compactEval.needsCompact),
       sessionId,
       orcaSessionId,
       hostId: workspaceObj?.hostId ?? hostId,
@@ -1757,8 +1759,7 @@ export function assembleLedger(
       liveState,
       liveSource: live ? live.liveSource ?? 'host' : bot ? 'bot' : null,
       liveActivityAt: live?.updatedAt ?? 0,
-      transcriptActivityAt: remote?.source === 'transcript' ? remote.updatedAt ?? 0
-        : Math.max(measurement?.lastAgentReplyAt ?? 0, measurement?.activeHopStartedAt ?? 0),
+      transcriptActivityAt: isRemote ? (live?.updatedAt ?? 0) : Math.max(measurement?.lastAgentReplyAt ?? 0, measurement?.activeHopStartedAt ?? 0),
       isActivelyRunning,
       lastAgentReplyAt: measurement?.lastAgentReplyAt ?? 0,
       pendingToolCalls,
@@ -1816,13 +1817,16 @@ export function assembleLedger(
       dominantOccupancy,
       occupancyBreakdown,
       topConsumers,
-      needsCompact: compactEval.needsCompact,
-      compactReason: compactEval.reason,
+      needsCompact: isRemote ? false : compactEval.needsCompact,
+      compactReason: isRemote ? null : compactEval.reason,
       hardCapReached: compactEval.hardCapReached,
       effectiveMaxContext: compactEval.effectiveMaxContext,
       effectiveHardCap: compactEval.effectiveHardCap,
       ...(compactEval.windowTokens !== undefined ? { windowTokens: compactEval.windowTokens } : {}),
-      waterlineRatio: compactEval.waterlineRatio,
+      // Unknown context must not present a numeric ratio as a waterline reading.
+      waterlineRatio: isRemote ? 0 : compactEval.waterlineRatio,
+      ...(isRemote ? { contextUnknown: true } : {}),
+      ...(remoteEnvironments?.get(workspaceObj?.hostId ?? hostId ?? '') ? { environment: remoteEnvironments.get(workspaceObj?.hostId ?? hostId ?? '') } : {}),
       updatedAt: Math.max(hist?.updatedAt ?? 0, measurement?.updatedAt ?? 0, aggregate?.updatedAt ?? 0, live?.updatedAt ?? 0)
     })
   }

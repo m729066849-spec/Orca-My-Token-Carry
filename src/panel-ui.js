@@ -1382,9 +1382,11 @@ function renderContextGaugeSvg(row, uid, settings, isIdle = false) {
     peakCursorHtml = `<line class="cockpit-peak-cursor" x1="${pk1.x}" y1="${pk1.y}" x2="${pk2.x}" y2="${pk2.y}" stroke="#f0f0f0" stroke-width="1.65" stroke-linecap="round"/>`
   }
 
-  const currentLabel = fmtTokens(currentCtx)
+  const hasKnownCurrentCtx = !row?.contextUnknown && Number.isFinite(row?.currentContext)
+  const hasKnownPeakCtx = !row?.contextUnknown && Number.isFinite(row?.peakContext)
+  const currentLabel = hasKnownCurrentCtx ? fmtTokens(currentCtx) : '—'
   const limitLabel = maxCtx > 0 ? `限 ${fmtTokens(maxCtx)}` : '限 —'
-  const peakLabel = `峰 ${fmtTokens(peakCtx)}`
+  const peakLabel = hasKnownPeakCtx ? `峰 ${fmtTokens(peakCtx)}` : '峰 —'
   const oledBorder = activeIdx >= 0 ? activeColor : 'rgba(255,255,255,0.1)'
 
   return `
@@ -3011,6 +3013,9 @@ function syncGuardTicker(rows) {
 }
 
 function getGuardStatusMeta(row) {
+  if (row?.compactStatus === 'context_unknown' || (row?.contextUnknown && row?.currentContext === null)) {
+    return { status: 'context_unknown', label: '水位未知', dotClass: '', pillClass: 'pill-muted', detail: row.compactStatusDetail || '远程上下文水位未知，已跳过水位自动压缩；可手动下发 /compact' }
+  }
   if (row?.effectiveGuardEnabled === false) return { status: 'waterline_ok', label: '已暂停 · 仅监测', dotClass: '', pillClass: 'pill-muted', detail: row.compactStatusDetail || '' }
   if (row?.compactStatus === 'suppressed_no_progress' || row?.compactStatus === 'suppressed_terminal' || row?.compactStatus === 'awaiting_progress') {
     const status = row.compactStatus
@@ -3253,7 +3258,9 @@ function renderGuardTab() {
         : ''
       const channelHtml = item.channel === 'chat'
         ? `${iconSvg('message-square')}<span>Chat</span>`
-        : `${iconSvg('terminal')}<span>CLI</span>`
+        : item.channel === 'remote_terminal'
+          ? `${iconSvg('terminal')}<span>远程 CLI</span>`
+          : `${iconSvg('terminal')}<span>CLI</span>`
       return `
         <div class="log-row ${isRemind ? 'is-remind' : ''}">
           <div class="log-head">

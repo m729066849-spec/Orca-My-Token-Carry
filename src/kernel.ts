@@ -18,6 +18,7 @@ export type KernelBridge = {
   lookupTerminalIdentitySync(terminalId: string, orcaDataDir?: string): TerminalIdentity
   botChatsOpen(orcaSessionId: string, botName: string, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }>
   sendChatMessage(orcaSessionId: string, text: string, signal?: AbortSignal, environment?: string): Promise<{ ok: boolean; detail: string }>
+  sendTerminalMessage(terminalId: string, text: string, signal?: AbortSignal, environment?: string): Promise<{ ok: boolean; detail: string }>
 }
 
 export type TerminalIdentity = { kind: CallerIdentityKind; creatorSessionId?: string }
@@ -248,6 +249,18 @@ export function parseCliJson(output: string): Record<string, unknown> {
   }
 }
 
+function withDeadline<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Orca CLI 投递超时')), ms)
+    timer.unref?.()
+    const onAbort = () => { clearTimeout(timer); reject(new Error('Orca CLI 投递已取消')) }
+    if (signal?.aborted) { clearTimeout(timer); onAbort(); return }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    promise.then(value => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(value) },
+      error => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); reject(error) })
+  })
+}
+
 function cliError(payload: Record<string, unknown>): string | undefined {
   const error = payload.error
   const message = typeof error === 'string' ? error : asRecord(error).message
@@ -417,8 +430,8 @@ export function parseWorktreePsAgents(payload: unknown): WorktreeAgentInfo[] {
       if (!orcaSessionId) continue
       const rawState = typeof agent.state === 'string' ? agent.state : 'done'
       const state = rawState === 'working' || rawState === 'blocked' || rawState === 'waiting' || rawState === 'done' ? rawState : 'done'
-      const terminalId = firstString(agent.terminalId)
-      const kind = agent.kind === 'terminal' || (agent.kind !== 'chat' && terminalId) ? 'terminal' : 'chat'
+      const terminalId = firstString(agent.terminalId) ?? (typeof agent.address === 'string' && agent.address.startsWith('term_') ? agent.address : null)
+      const kind = agent.kind === 'terminal' || (!orcaSessionId && Boolean(terminalId)) || (agent.kind !== 'chat' && terminalId && !String(paneKey ?? '').startsWith('structured-agent-session-')) ? 'terminal' : 'chat'
       const places = Array.isArray(agent.places) ? agent.places : Array.isArray(worktree.places) ? worktree.places : undefined
       const placementCount = places?.length ?? (hostId && hostId !== 'local' && kind === 'chat' ? 0 : undefined)
       output.push({
@@ -931,9 +944,22 @@ export function createKernelBridge(deps: KernelDeps = {}): KernelBridge {
       const cli = resolveOrcaCli()
       const target = orcaSessionId.startsWith('orca_session_id:') ? orcaSessionId : `orca_session_id:${orcaSessionId}`
       try {
-        const payload = await execute(cli, ['agent', 'send', target, text, '--environment', environment, '--json'], 12_000, signal)
+        const payload = await withDeadline(execute(cli, ['agent', 'send', target, text, '--environment', environment, '--json'], 12_000, signal), 15_000, signal)
         if (payload.ok === false) return { ok: false, detail: cliError(payload) ?? 'Orca 未接受压缩指令' }
         return { ok: true, detail: '已提交压缩指令，忙碌时在当前轮结束后执行' }
+      } catch (err) {
+        return { ok: false, detail: err instanceof Error ? err.message : String(err) }
+      }
+    },
+    async sendTerminalMessage(terminalId: string, text: string, signal?: AbortSignal, environment = 'local'): Promise<{ ok: boolean; detail: string }> {
+      const cli = resolveOrcaCli()
+      try {
+        const args = ['terminal', 'send', '--terminal', terminalId, '--text', text, '--enter', '--environment', environment, '--json']
+        const payload = await withDeadline(execute(cli, args, 15_000, signal), 18_000, signal)
+        if (payload.ok === false) return { ok: false, detail: cliError(payload) ?? 'Orca 终端未接受输入' }
+        const send = asRecord(asRecord(payload.result).send)
+        if (send.accepted === false) return { ok: false, detail: '远程终端未接受输入' }
+        return { ok: true, detail: '已通过 Orca CLI 向目标终端下发 /compact' }
       } catch (err) {
         return { ok: false, detail: err instanceof Error ? err.message : String(err) }
       }

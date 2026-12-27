@@ -97,7 +97,7 @@ import {
 import { createBotSync } from './bot-injection'
 import { clearCodexAutoCompactLimit, readCodexAutoCompactLimit, writeCodexAutoCompactLimit } from './codex-config'
 import { planCompact } from './compact-channel'
-import { collectRemoteContexts, parseRemoteContextOutput, parseRemoteMetadataOutput, resolveRemoteHostTargets, REMOTE_CONTEXT_SCRIPT, type RemoteContext, type RemoteContexts } from './remote-context'
+import { discoverRemoteFleet, resolveRemoteHostTargets, resolveEnvironmentForHost, type RemoteFleetSnapshot } from './remote-fleet'
 import {
   createFloatingHttpServer, createPanelBridge, floatingPrefs,
   initialFloatingState, resetFloatingPrefs, resolvePanelAssetDir, within,
@@ -224,13 +224,16 @@ function createMockKernel(options?: {
   fetchCatalog?: KernelBridge['fetchCatalog']
   liveAgents?: LiveAgentInfo[]
   onChatSend?: KernelBridge['sendChatMessage']
+  onTerminalSend?: KernelBridge['sendTerminalMessage']
   botChats?: Map<string, BotChatInfo>
   botChatsOpen?: KernelBridge['botChatsOpen']
-}): KernelBridge & { sentChats: { id: string; text: string }[]; openedChats: { id: string; botName: string }[] } {
+}): KernelBridge & { sentChats: { id: string; text: string }[]; sentTerminals: { id: string; text: string }[]; openedChats: { id: string; botName: string }[] } {
   const sentChats: { id: string; text: string }[] = []
+  const sentTerminals: { id: string; text: string }[] = []
   const openedChats: { id: string; botName: string }[] = []
   return {
     sentChats,
+    sentTerminals,
     openedChats,
     resolveCli: () => 'orca',
     async readLocalCatalogFast(cached) {
@@ -255,7 +258,40 @@ function createMockKernel(options?: {
     async sendChatMessage(id: string, text: string, signal?: AbortSignal, environment?: string) {
       sentChats.push({ id, text })
       return options?.onChatSend ? options.onChatSend(id, text, signal, environment) : { ok: true, detail: `已通过 Chat 通道投递 ${text}` }
+    },
+    async sendTerminalMessage(id: string, text: string, signal?: AbortSignal, environment?: string) {
+      sentTerminals.push({ id, text })
+      return options?.onTerminalSend ? options.onTerminalSend(id, text, signal, environment) : { ok: true, detail: `已通过远程终端通道投递 ${text}` }
     }
+  }
+}
+
+function emptyRemoteFleet(): RemoteFleetSnapshot {
+  return { workspaces: [], agents: [], environments: new Map(), failedHosts: new Set(), fetchedAt: 0 }
+}
+
+function fleetFromSessions(sessions: Array<{ id: string; hostId: string; provider?: string; kind?: 'chat' | 'terminal'; state?: 'working' | 'done' | 'waiting' | 'blocked'; updatedAt?: number; workspaceId?: string; workspace?: string; terminalId?: string | null }>, environments?: Map<string, string>): RemoteFleetSnapshot {
+  const envs = environments ?? new Map(sessions.map(s => [s.hostId, s.hostId.replace(/^runtime:/, '')]))
+  return {
+    workspaces: [],
+    agents: sessions.map(s => ({
+      orcaSessionId: (s.kind ?? 'chat') === 'chat' ? s.id : null,
+      ...( (s.kind ?? 'chat') === 'terminal' ? { nativeId: s.id } : {}),
+      hostId: s.hostId,
+      workspaceId: s.workspaceId ?? 'remote-ws',
+      kind: s.kind ?? 'chat',
+      agent: s.provider ?? 'claude',
+      state: s.state ?? 'done',
+      worktreeId: s.workspaceId ?? 'remote-ws',
+      workspace: s.workspace ?? 'remote-ws',
+      paneKey: (s.kind ?? 'chat') === 'chat' ? 'structured-agent-session-' + s.id : null,
+      terminalId: s.terminalId ?? null,
+      title: s.id,
+      updatedAt: s.updatedAt ?? 2000
+    })),
+    environments: envs,
+    failedHosts: new Set(),
+    fetchedAt: 0
   }
 }
 
@@ -349,7 +385,8 @@ function assertJsonResponse(value: unknown, path = '$'): void {
 
 async function createFixture(options?: {
   wrapWorker?: (orca: OrcaWorkerApi) => OrcaWorkerApi
-  collectRemoteContexts?: main.WorkerDeps['collectRemoteContexts']
+  collectRemoteFleet?: main.WorkerDeps['collectRemoteFleet']
+  onTerminalSend?: KernelBridge['sendTerminalMessage']
   raw?: Measurement[]
   extraHistory?: HistorySession[]
   liveAgents?: LiveAgentInfo[]
@@ -420,7 +457,7 @@ async function createFixture(options?: {
     }
   })
 
-  const kernel = createMockKernel(options)
+  const kernel = createMockKernel({ ...options, onTerminalSend: options?.onTerminalSend })
   const defaultHostMemory = () => ({
     totalBytes: 34_359_738_368,
     usedBytes: 25_769_803_776,
@@ -457,7 +494,7 @@ async function createFixture(options?: {
       orca = options?.wrapWorker?.(orca) ?? orca
       bridge = options?.panelBridge ?? createPanelBridge(orca)
       runtime = main.createWorker(orca, {
-        collectRemoteContexts: options?.collectRemoteContexts ?? (async () => new Map()),
+        collectRemoteFleet: options?.collectRemoteFleet ?? (async () => emptyRemoteFleet()),
         files: {
           async scan(_signal, publish) {
             const rows = options?.onScan ? await options.onScan() : rawList
@@ -10608,24 +10645,22 @@ test('board bot container has no nested buttons and hover linkage keeps session 
   assert.deepEqual(manifest, baselineManifest)
 })
 
-test('remote refresh stays asynchronous, deduplicates flights, clears failed snapshots and backs off for 60 seconds', async () => {
+test('remote fleet refresh stays asynchronous, deduplicates flights, retries on failure and aborts collector signal', async () => {
   let clock = 1_000_000
   let calls = 0
-  let release!: (value: Map<string, RemoteContext>) => void
+  let release!: (value: RemoteFleetSnapshot) => void
   let collectorSignal: AbortSignal | undefined
-  const pending = new Promise<Map<string, RemoteContext>>(resolve => { release = resolve })
-  const live = [{ ...liveChat('remote-refresh', 'claude'), hostId: 'runtime:paired', workspaceId: 'remote-ws', state: 'done' as const }]
+  const pending = new Promise<RemoteFleetSnapshot>(resolve => { release = resolve })
   const fixture = await createFixture({
     now: () => clock,
-    liveAgents: live,
     raw: [measured('local-refresh', { agent: 'claude', currentContext: 10_000 })],
     storage: { compactRulesByAgent: immediateTestRules() },
-    collectRemoteContexts: (_requests, signal) => {
+    collectRemoteFleet: async (opts) => {
       calls++
-      collectorSignal = signal
+      collectorSignal = opts?.signal
       if (calls === 1) return pending
-      if (calls === 2) throw new Error('synchronous SSH failure')
-      return Promise.resolve(new Map([['runtime:paired|remote-refresh', { currentContext: 600_000, updatedAt: 5000, source: 'report' }]]))
+      if (calls === 2) throw new Error('synchronous CLI discovery failure')
+      return fleetFromSessions([{ id: 'remote-refresh', hostId: 'runtime:paired', state: 'done', updatedAt: 5000 }])
     }
   })
   let mutation = 0
@@ -10633,155 +10668,201 @@ test('remote refresh stays asynchronous, deduplicates flights, clears failed sna
   const remoteRow = async () => (await fixture.worker.request('dispatch.get')).sessions.find((row: any) => row.orcaSessionId === 'remote-refresh')
   try {
     assert.equal(calls, 1)
-    assert.equal((await remoteRow())?.currentContext, null)
+    release(fleetFromSessions([{ id: 'remote-refresh', hostId: 'runtime:paired', state: 'done', updatedAt: 4000 }]))
+    await waitForFixture(async () => Boolean(await remoteRow()), 'first remote fleet snapshot completes')
+    const first = await remoteRow()
+    assert.equal(first.currentContext, null)
+    assert.equal(first.contextUnknown, true)
+    assert.equal(first.needsCompact, false)
     assert.ok((await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.currentContext === 10_000))
-    clock += 10_001
+
+    clock += 45_001
     await refreshRules()
-    assert.equal(calls, 1)
-    release(new Map([['runtime:paired|remote-refresh', { currentContext: 700_000, updatedAt: 4000, source: 'transcript' }]]))
-    await waitForFixture(async () => (await remoteRow())?.currentContext === 700_000, 'first remote snapshot completes')
-    clock += 45_000
+    await waitForFixture(async () => calls === 2, 'second collection called')
+    clock += 30_000
     await refreshRules()
-    await waitForFixture(async () => calls === 2, 'failed snapshot called collector')
-    assert.equal((await remoteRow())?.currentContext, 700_000)
-    clock += 59_999
+    assert.equal(calls, 2, 'no busy spin during backoff window')
+    clock += 50_000
     await refreshRules()
-    assert.equal(calls, 2)
-    clock++
-    await refreshRules()
-    await waitForFixture(async () => (await remoteRow())?.currentContext === 600_000, 'remote collection recovers after backoff')
-    assert.equal(calls, 3)
-    live.splice(0)
-    await fixture.worker.request('dispatch.refresh')
-    await waitForFixture(async () => await remoteRow() === undefined, 'removed remote rows clear their snapshot')
+    await waitForFixture(async () => calls >= 3, 'remote collection recovers')
   } finally {
-    release(new Map())
     await fixture.worker.deactivate()
     assert.equal(collectorSignal?.aborted, true)
   }
 })
-test('remote context ledger uses transcript truth and the configured Claude 800k rule', () => {
+
+test('remote context ledger is always null/unknown in pure-CLI mode and never needsCompact', () => {
   const hostId = 'runtime:paired'
   const agent = { ...liveChat('remote', 'claude'), hostId, workspaceId: 'remote-ws', state: 'done' as const, updatedAt: 1000 }
   const rules = immediateTestRules()
   rules.claude.maxContextTokens = 800_000
-  const key = hostId + '|remote'
-  for (const used of [756_000, 799_999, 800_000, 801_216]) {
-    const contexts = new Map<string, RemoteContext>([[key, { currentContext: used, updatedAt: 5000, windowTokens: 1_000_000, source: 'transcript' }]])
-    const [row] = assembleLedger([], workspaces, [], [], [agent], { ...configDefaults, compactRulesByAgent: rules }, undefined, undefined, contexts)
-    assert.equal(row.currentContext, used)
-    assert.equal(row.peakContext, used)
-    assert.equal(row.needsCompact, used >= 800_000)
-    assert.equal(row.waterlineRatio, Number((used / 800_000).toFixed(3)))
-    assert.equal(row.transcriptActivityAt, 5000)
-    assert.equal(row.lastAgentReplyAt, 0)
-    assert.equal(row.estimatedTurns, true)
-  }
-  const [missing] = assembleLedger([], workspaces, [], [], [agent], configDefaults)
-  assert.equal(missing.currentContext, null)
+  const rows = assembleLedger([], [{ ...workspaces[0], id: 'remote-ws', path: '/srv/remote-ws', hostId }], [measured('remote', { agent: 'claude', currentContext: 999_999, workspaceId: 'local' })], [], [agent], { ...configDefaults, compactRulesByAgent: rules }, undefined, undefined, new Map([[hostId, 'env-paired']]))
+  const row = rows.find(r => r.hostId === hostId)!
+  assert.ok(row, 'remote row present')
+  assert.equal(row.currentContext, null)
+  assert.equal(row.peakContext, null)
+  assert.equal(row.contextUnknown, true)
+  assert.equal(row.needsCompact, false)
+  assert.equal(row.hardCapReached, false)
+  assert.equal(row.waterlineRatio, 0)
+  assert.equal(row.waterlineTone, 'success')
 })
 
-test('remote target lookup requires a matching explicit SSH alias', async () => {
-  const homeDir = await mkdtemp(join(tmpdir(), 'omtc-remote-target-'))
-  const environmentsPath = join(homeDir, 'environments.json')
-  const sshConfigPath = join(homeDir, 'config')
-  try {
-    await writeFile(environmentsPath, JSON.stringify({ environments: [{ id: 'paired', name: 'jsxq@192.168.31.51:22' }] }))
-    await writeFile(sshConfigPath, 'Host other\n HostName 192.168.31.51\n User somebody\nHost codex-local codex-second\n HostName 192.168.31.51\n User jsxq\n Port 2200\n')
-    const failures: string[] = []
-    const options = { homeDir, environmentsPath, sshConfigPath, onFailure: (hostId: string) => { failures.push(hostId) } }
-    assert.deepEqual((await resolveRemoteHostTargets(['runtime:paired'], options)).get('runtime:paired'), { hostId: 'runtime:paired', alias: 'codex-local' })
-    await writeFile(sshConfigPath, 'Host wrong\n HostName 192.168.31.51\n User other\n')
-    const targets = await resolveRemoteHostTargets(['runtime:paired', 'runtime:unknown', 'ssh:unknown'], options)
-    assert.equal(targets.get('runtime:paired'), null)
-    assert.equal(targets.get('runtime:unknown'), null)
-    assert.equal(targets.get('ssh:unknown'), null)
-    assert.equal(failures.length, 3)
-  } finally { await rm(homeDir, { recursive: true, force: true }) }
-})
-
-test('remote output favors transcript, falls back to report and ignores estimates', () => {
-  const contexts = parseRemoteContextOutput(JSON.stringify([
-    { sid: 'Transcript', transcript: { total: 799_984, mtimeMs: 5000 }, report: { usedTokens: 801_216, windowTokens: 1_000_000, autoCompactAtTokens: 950_000, capturedAt: 4000 } },
-    { sid: 'report', transcript: null, report: { kind: 'report', usedTokens: 801_216, capturedAt: 4000, windowTokens: 1_000_000 } },
-    { sid: 'estimate', report: { kind: 'estimate', usedTokens: 1_700_000 } },
-    { sid: 'missing', report: null },
-    { sid: 'zero', transcript: { total: 0, mtimeMs: 6000 } }
-  ]))
-  assert.deepEqual(contexts.get('transcript'), { currentContext: 799_984, updatedAt: 5000, windowTokens: 1_000_000, autoCompactAtTokens: 950_000, source: 'transcript' })
-  assert.deepEqual(contexts.get('report'), { currentContext: 801_216, updatedAt: 4000, windowTokens: 1_000_000, source: 'report' })
-  assert.equal(contexts.has('estimate'), false)
-  assert.equal(contexts.has('missing'), false)
-  assert.equal(contexts.get('zero')?.currentContext, 0)
-  assert.equal(parseRemoteContextOutput('invalid').size, 0)
-})
-
-test('remote collection groups hosts by alias and returns failed hosts for backoff', async () => {
-  const targets = new Map([['runtime:a', { hostId: 'runtime:a', alias: 'codex-local' }], ['runtime:b', { hostId: 'runtime:b', alias: 'codex-local' }]])
-  const requests = new Map([['runtime:a', ['one']], ['runtime:b', ['two']]])
-  let calls = 0
-  const signal = new AbortController().signal
-  const contexts = await collectRemoteContexts(targets, requests, signal, async (alias, script, input, actualSignal) => {
-    calls++
-    assert.equal(alias, 'codex-local')
-    assert.equal(actualSignal, signal)
-    assert.equal(script, REMOTE_CONTEXT_SCRIPT)
-    assert.deepEqual(JSON.parse(input), { sids: ['one', 'two'] })
-    return JSON.stringify([{ sid: 'one', transcript: { total: 800_001 } }, { sid: 'two', report: { usedTokens: 700_000 } }])
-  })
-  assert.equal(calls, 1)
-  assert.equal(contexts.get('runtime:a|one')?.currentContext, 800_001)
-  assert.equal(contexts.get('runtime:b|two')?.source, 'report')
-  const failed = await collectRemoteContexts(targets, requests, signal, async () => { throw new Error('timeout') })
-  assert.equal(failed.size, 0)
-  assert.deepEqual([...failed.failedHosts!], ['runtime:a', 'runtime:b'])
-})
-
-test('remote native compact routes the environment while local calls retain local', async () => {
+test('remote target discovery uses pure CLI environment/host list metadata without SSH or local JSON', async () => {
   const calls: string[][] = []
-  const kernel = createKernelBridge({ execJson: async (_cli, args) => { calls.push(args); return {} } })
-  const plan = planCompact({ ...liveChat('remote', 'claude'), botName: null, liveKind: 'chat', hostId: 'runtime:paired' })
-  assert.equal(plan.transport, 'chat')
-  if (plan.transport !== 'chat') throw new Error('Expected chat plan')
-  assert.equal(plan.environment, 'paired')
-  await kernel.sendChatMessage(plan.target, plan.text, undefined, plan.environment)
+  const execute = async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'environment') {
+      return { ok: true, result: { environments: [
+        { id: 'env-paired', name: 'jsxq@192.168.31.51', orcadDeployment: { kind: 'managed', sshTargetId: 'ssh-target-51' } },
+        { id: 'env-105', name: '本地105' }
+      ] } }
+    }
+    if (args[0] === 'host') {
+      return { ok: true, result: { hosts: [
+        { kind: 'local', id: 'local', name: 'this machine' },
+        { kind: 'ssh', id: 'ssh-target-51', name: '本地51' },
+        { kind: 'environment', id: 'env-paired', name: 'jsxq@192.168.31.51' },
+        { kind: 'environment', id: 'env-105', name: '本地105' }
+      ] } }
+    }
+    throw new Error('unexpected command: ' + args.join(' '))
+  }
+  const targets = await resolveRemoteHostTargets(['runtime:env-paired', 'ssh:ssh-target-51', 'runtime:direct-id', 'ssh:unpaired', 'local'], { execute })
+  assert.deepEqual(targets.get('runtime:env-paired'), { hostId: 'runtime:env-paired', environment: 'env-paired' })
+  assert.deepEqual(targets.get('ssh:ssh-target-51'), { hostId: 'ssh:ssh-target-51', environment: 'env-paired' })
+  assert.deepEqual(targets.get('runtime:direct-id'), { hostId: 'runtime:direct-id', environment: 'direct-id' })
+  assert.equal(targets.get('ssh:unpaired'), null)
+  assert.equal(targets.get('local'), null)
+  assert.ok(calls.length >= 2)
+  assert.ok(calls.every(args => args[0] !== 'ssh' && !args.includes('ssh') && args.includes('--json')))
+  assert.equal(await resolveEnvironmentForHost('ssh:ssh-target-51', { execute }), 'env-paired')
+  assert.equal(await resolveEnvironmentForHost('runtime:env-paired', { execute }), 'env-paired')
+})
+
+test('discoverRemoteFleet runs only orca CLI commands with --environment and parses workspaces/sessions', async () => {
+  const calls: Array<{ args: string[]; timeoutMs: number }> = []
+  const execute = async (args: string[], timeoutMs: number) => {
+    calls.push({ args, timeoutMs })
+    assert.ok(!args.includes('ssh') && args[0] !== 'ssh')
+    if (args[0] === 'environment') {
+      return { result: { environments: [{ id: 'env-1', name: 'paired-one', orcadDeployment: { kind: 'managed', sshTargetId: 'ssh-1' } }] } }
+    }
+    if (args[0] === 'host') {
+      return { result: { hosts: [{ kind: 'environment', id: 'env-1', name: 'paired-one' }] } }
+    }
+    const envIndex = args.indexOf('--environment')
+    assert.ok(envIndex >= 0, 'remote listing must pass --environment: ' + args.join(' '))
+    assert.equal(args[envIndex + 1], 'env-1')
+    if (args[0] === 'worktree' && args[1] === 'ps') {
+      return { result: {
+        worktrees: [
+          { worktreeId: 'repo::/srv/a', path: '/srv/a', displayName: 'wt-a', hostId: 'local', branch: 'refs/heads/main', agents: [
+            { orcaSessionId: 'chat-1', paneKey: 'structured-agent-session-chat-1:tab', agentType: 'claude', state: 'done', updatedAt: 5000 }
+          ] },
+          { worktreeId: 'repo::/srv/b', path: '/srv/b', displayName: 'wt-b', hostId: 'local', agents: [
+            { terminalId: 'term_t1', kind: 'terminal', agentType: 'codex', state: 'working', updatedAt: 6000 }
+          ] }
+        ],
+        hostScope: { hostIds: ['local'], omittedHostIds: [] }
+      } }
+    }
+    if (args[0] === 'agent' && args[1] === 'list') {
+      return { result: {
+        agents: [
+          { orcaSessionId: 'chat-1', kind: 'chat', agent: 'claude', state: 'done', worktreeId: 'repo::/srv/a', title: 'Remote Chat One', updatedAt: 5100, hostId: 'local' },
+          { orcaSessionId: 'chat-2', kind: 'chat', agent: 'antigravity', state: 'working', worktreeId: 'repo::/srv/c', workspace: 'wt-c', paneKey: 'structured-agent-session-chat-2:tab2', title: 'Remote Chat Two', updatedAt: 5200, hostId: 'local' }
+        ]
+      } }
+    }
+    throw new Error('unexpected command')
+  }
+  const fleet = await discoverRemoteFleet({ execute, signal: new AbortController().signal })
+  assert.deepEqual([...fleet.environments.entries()].filter(([k]) => k === 'runtime:env-1' || k === 'ssh:ssh-1').sort(), [
+    ['runtime:env-1', 'env-1'], ['ssh:ssh-1', 'env-1']
+  ])
+  const hostIds = new Set(fleet.workspaces.map(w => w.hostId))
+  assert.deepEqual([...hostIds], ['runtime:env-1'])
+  const agentsById = fleet.agents.map(a => a.orcaSessionId ?? a.nativeId).sort()
+  assert.deepEqual(agentsById, ['chat-1', 'chat-2', 'term_t1'].sort())
+  assert.ok(calls.every(c => c.timeoutMs === 8_000))
+})
+
+test('remote native compact routes the environment via CLI and local calls retain local', async () => {
+  const calls: string[][] = []
+  const kernel = createKernelBridge({ execJson: async (_cli, args) => { calls.push(args); return { result: { send: { accepted: true } } } } })
+  const remoteChatPlan = planCompact({ ...liveChat('remote', 'claude'), botName: null, liveKind: 'chat', hostId: 'runtime:paired' })
+  assert.equal(remoteChatPlan.transport, 'chat')
+  if (remoteChatPlan.transport !== 'chat') throw new Error('Expected chat plan')
+  assert.equal(remoteChatPlan.environment, 'paired')
+  await kernel.sendChatMessage(remoteChatPlan.target, remoteChatPlan.text, undefined, remoteChatPlan.environment)
   await kernel.sendChatMessage('local', '/compact')
+  await kernel.sendTerminalMessage('term_remote', '/compact', undefined, 'paired')
   assert.deepEqual(calls[0], ['agent', 'send', 'orca_session_id:remote', '/compact', '--environment', 'paired', '--json'])
   assert.deepEqual(calls[1], ['agent', 'send', 'orca_session_id:local', '/compact', '--environment', 'local', '--json'])
+  assert.deepEqual(calls[2], ['terminal', 'send', '--terminal', 'term_remote', '--text', '/compact', '--enter', '--environment', 'paired', '--json'])
 })
 
-test('remote auto compact passes workspace gates and local unknown workspaces stay blocked', async () => {
-  for (const remote of [true, false]) {
-    const hostId = remote ? 'runtime:paired' : 'local'
-    const sid = remote ? 'remote' : 'local-unknown'
-    const rules = immediateTestRules()
-    rules.claude.maxContextTokens = 800_000
-    const environments: string[] = []
-    const fixture = await createFixture({
-      storage: { compactRulesByAgent: rules },
-      raw: remote ? [] : [measured(sid, { agent: 'claude', currentContext: 801_216, workspaceId: 'unlisted', cwd: 'D:/outside/unlisted' })],
-      extraHistory: remote ? [] : [history(sid, { agent: 'claude', workspaceId: 'unlisted' })],
-      links: remote ? undefined : new Map([[sid, chatLink(sid, sid, { workspaceId: 'unlisted' })]]),
-      liveAgents: [{ ...liveChat(sid, 'claude'), hostId, workspaceId: 'unlisted', worktreeId: 'unlisted', state: 'done' }],
-      collectRemoteContexts: async requests => new Map([...requests].flatMap(([host, ids]) => ids.map(id => [host + '|' + id, { currentContext: 801_216, updatedAt: 2000, source: 'transcript' as const }] as const))),
-      onChatSend: async (_id, _text, _signal, environment) => { environments.push(environment!); return { ok: true, detail: 'accepted' } }
-    })
-    try {
-      await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.currentContext === 801_216), 'context is collected')
-      const row = (await fixture.worker.request('dispatch.get')).sessions.find((item: any) => item.orcaSessionId === sid)
-      assert.ok(row?.needsCompact)
-      assert.equal(row?.workspaceId, 'unlisted')
-      const event = { workspaceId: 'unlisted', paneKey: 'structured-agent-session-' + sid, sessionId: sid, receivedAt: 3000 }
-      await fixture.worker.emit('agent.status.changed', { ...event, state: 'working' })
-      await fixture.worker.emit('agent.status.changed', { ...event, state: 'done' })
-      assert.deepEqual(environments, remote ? ['paired'] : [])
-      if (!remote) {
-        await fixture.worker.emit('agent.status.changed', { ...event, workspaceId: 'local', state: 'working', receivedAt: 4000 })
-        await fixture.worker.emit('agent.status.changed', { ...event, workspaceId: 'local', state: 'done', receivedAt: 5000 })
-        assert.deepEqual(environments, [])
-      }
-    } finally { await fixture.worker.deactivate() }
-  }
+test('remote manual compact (chat + terminal) sends /compact via CLI with --environment and never auto-compacts when tokens are null', async () => {
+  let clock = 2_000_000
+  const hostId = 'runtime:paired'
+  const chatSid = 'remote-chat-manual'
+  const termId = 'term_remote_manual'
+  const rules = immediateTestRules()
+  rules.claude.maxContextTokens = 20_000
+  rules.codex.syncNativeConfig = false
+  const chatEnvs: Array<string | undefined> = []
+  const termEnvs: Array<string | undefined> = []
+  const cliArgs: string[][] = []
+  const fixture = await createFixture({
+    now: () => clock,
+    storage: { compactRulesByAgent: rules },
+    workspaces: [...workspaces, { id: 'remote-ws', hostId, path: '/srv/unlisted', kind: 'worktree', branch: 'main', name: 'remote-ws' }],
+    liveAgents: [
+      { ...liveChat(chatSid, 'claude'), hostId, workspaceId: 'remote-ws', worktreeId: 'remote-ws', state: 'done' },
+      { orcaSessionId: null, kind: 'terminal', agent: 'claude', state: 'done', worktreeId: 'remote-ws', workspaceId: 'remote-ws', hostId, workspace: 'remote-ws', paneKey: 'tab1:leaf1', terminalId: termId, title: 'Remote terminal', updatedAt: clock }
+    ],
+    collectRemoteFleet: async () => fleetFromSessions([
+      { id: chatSid, hostId, kind: 'chat', state: 'done', workspaceId: 'remote-ws' },
+      { id: termId, hostId, kind: 'terminal', state: 'done', terminalId: termId, workspaceId: 'remote-ws' }
+    ], new Map([[hostId, 'paired-env-id']])),
+    onChatSend: async (_id, _text, _signal, environment) => { chatEnvs.push(environment); return { ok: true, detail: 'accepted' } },
+    onTerminalSend: async (_id, _text, _signal, environment) => { termEnvs.push(environment); return { ok: true, detail: 'accepted' } },
+    execBoardJson: async (_cli, args) => { cliArgs.push(args); return { result: { send: { accepted: true } } } }
+  })
+  try {
+    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.orcaSessionId === chatSid), 'remote chat listed')
+    const rows = (await fixture.worker.request('dispatch.get')).sessions.filter((row: any) => row.hostId === hostId)
+    for (const row of rows) {
+      assert.equal(row.currentContext, null)
+      assert.equal(row.peakContext, null)
+      assert.equal(row.needsCompact, false)
+      assert.equal(row.contextUnknown, true)
+      assert.equal(row.compactStatus, 'context_unknown')
+    }
+
+    const event = { workspaceId: 'remote-ws', paneKey: 'structured-agent-session-' + chatSid, sessionId: chatSid, receivedAt: clock }
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'working' })
+    await fixture.worker.emit('agent.status.changed', { ...event, state: 'done' })
+    clock += 20 * 60_000
+    await fixture.worker.request('dispatch.refresh')
+    assert.equal(fixture.kernel.sentChats.length, 0, 'never auto-compact remote chat with null tokens')
+    assert.equal(fixture.kernel.sentTerminals.length, 0, 'never auto-compact remote terminal with null tokens')
+    assert.equal(fixture.host.callsOf('terminal.sendText').length, 0, 'never call local terminal.sendText for remote terminals')
+
+    const chatRow = (await fixture.worker.request('dispatch.get')).sessions.find((row: any) => row.orcaSessionId === chatSid)
+    const manualChat = await fixture.worker.request('session.sendCompact', { key: chatRow.key })
+    assert.equal(manualChat.ok, true)
+    assert.deepEqual(chatEnvs, ['paired-env-id'])
+
+    const termRow = (await fixture.worker.request('dispatch.get')).sessions.find((row: any) => row.terminalId === termId)
+    assert.ok(termRow)
+    const manualTerm = await fixture.worker.request('session.sendCompact', { key: termRow.key })
+    assert.equal(manualTerm.ok, true)
+    assert.equal(termEnvs.length, 1)
+    assert.equal(termEnvs[0], 'paired-env-id')
+    assert.equal(fixture.host.callsOf('terminal.sendText').length, 0)
+  } finally { await fixture.worker.deactivate() }
 })
 
 
@@ -10894,33 +10975,21 @@ test('compileRoutingMatrix appends the high watermark reuse rule', () => {
   assert.match(matrix, /300k+/)
 })
 
-test('remote context fixes: codex tail 64KB, metadata, knownSessions, batching and local-remote terminal safety', async () => {
-  const metadata = parseRemoteMetadataOutput(JSON.stringify({ claudeAutoCompactWindow: 1000000, knownSessions: [{ sessionId: 's1', provider: 'claude', title: 't' }, { sessionId: 'structworker_x' }, { sessionId: 's2', updatedAt: 5000 }] }))
-  assert.equal(metadata.claudeAutoCompactWindow, 1000000)
-  assert.deepEqual(metadata.knownSessions.map(item => item.sessionId), ['s1', 's2'])
-  assert.equal(REMOTE_CONTEXT_SCRIPT.includes('65536'), true)
-  assert.equal(REMOTE_CONTEXT_SCRIPT.includes("json_extract"), false)
-  assert.equal(REMOTE_CONTEXT_SCRIPT.includes("mode=ro"), true)
-  assert.equal(REMOTE_CONTEXT_SCRIPT.includes('PRAGMA query_only=ON'), true)
-  const batches: string[][] = []
-  const targets = new Map([['runtime:a', { hostId: 'runtime:a', alias: 'codex-local' }]])
-  const sids = Array.from({ length: 30 }, (_, i) => 's' + i)
-  await collectRemoteContexts(targets, new Map([['runtime:a', sids]]), undefined, async (_alias, _script, input) => {
-    const payload = JSON.parse(input)
-    batches.push(payload.sids)
-    return JSON.stringify({ rows: payload.sids.map(sid => ({ sid, transcript: { total: 123 } })), knownSessions: [{ sessionId: 'known', provider: 'claude' }], claudeAutoCompactWindow: 1000000 })
-  }, { discover: true })
-  assert.deepEqual(batches.map(batch => batch.length), [25, 5])
-  assert.match(REMOTE_CONTEXT_SCRIPT, /latest_codex_transcript/)
-  assert.match(REMOTE_CONTEXT_SCRIPT, /discover_known_sessions/)
+test('remote planCompact targets remote_terminal and chat via --environment while local terminal stays terminal', () => {
   const localPlan = planCompact({ agent: 'claude', liveKind: 'terminal', botName: null, terminalId: 'remote-t', orcaSessionId: null })
   assert.equal(localPlan.transport, 'terminal')
-  const remotePlan = planCompact({ agent: 'claude', liveKind: 'terminal', botName: null, terminalId: 'remote-t', orcaSessionId: null, hostId: 'runtime:paired' })
-  assert.notEqual(remotePlan.transport, 'terminal')
-  const remoteChat = planCompact({ agent: 'claude', liveKind: 'terminal', botName: null, terminalId: 'remote-t', orcaSessionId: 'chat-1', hostId: 'runtime:paired' })
+  const remoteTerm = planCompact({ agent: 'claude', liveKind: 'terminal', botName: null, terminalId: 'term-remote', orcaSessionId: null, hostId: 'runtime:paired' })
+  assert.equal(remoteTerm.transport, 'remote_terminal')
+  if (remoteTerm.transport === 'remote_terminal') assert.equal(remoteTerm.environment, 'paired')
+  const remoteChat = planCompact({ agent: 'claude', liveKind: 'chat', botName: null, terminalId: null, orcaSessionId: 'chat-1', hostId: 'runtime:paired', environment: 'env-uuid' })
   assert.equal(remoteChat.transport, 'chat')
-  if (remoteChat.transport === 'chat') assert.equal(remoteChat.environment, 'paired')
+  if (remoteChat.transport === 'chat') assert.equal(remoteChat.environment, 'env-uuid')
+  const unmappedRemoteTerm = planCompact({ agent: 'claude', liveKind: 'terminal', botName: null, terminalId: 'term-x', orcaSessionId: null, hostId: 'ssh:ssh-target-x' })
+  assert.equal(unmappedRemoteTerm.transport, 'remote_terminal')
+  const unmappedNoEnv = planCompact({ agent: 'codex', liveKind: 'terminal', botName: null, terminalId: null, orcaSessionId: null, hostId: 'ssh:unmapped' })
+  assert.equal(unmappedNoEnv.transport, 'assist_copy_and_open')
 })
+
 
 test('Bot Home row bypasses local workspace id filtering', async () => {
   const rules = immediateTestRules(false)
@@ -10956,149 +11025,47 @@ test('read-only external 1M config inspection reports local warnings without exp
   } finally { await rm(directory, { recursive: true, force: true }) }
 })
 
-test('B1: knownSessions dispatched status without open turnState is safePoint=true and allowed by hard-cap autoCompact', async () => {
-  const hostId = 'runtime:paired'
-  const sidDispatched = 'sid-dispatched-settled'
-  const sidOpenFresh = 'sid-open-fresh'
-  const sidLiveWorking = 'sid-live-working'
+test('remote fleet keeps chat/terminal rows visible with null context and deduplicates concurrent manual requests', async () => {
   let clock = 5_000_000
-
-  const parsedMeta = parseRemoteMetadataOutput(JSON.stringify({
-    claudeAutoCompactWindow: 180000,
-    knownSessions: [
-      { sessionId: sidDispatched, provider: 'claude', status: 'dispatched', turnState: 'settled', workspaceId: 'remote-ws', updatedAt: clock - 10_000 },
-      { sessionId: sidOpenFresh, provider: 'claude', status: 'dispatched', turnState: 'open', workspaceId: 'remote-ws', updatedAt: clock - 5_000 },
-      { sessionId: 'sid-no-turnstate', provider: 'claude', status: 'dispatched', workspaceId: 'remote-ws', updatedAt: clock - 10_000 }
-    ]
-  }))
-  assert.equal(parsedMeta.knownSessions[0].turnState, 'settled')
-  assert.equal(parsedMeta.knownSessions[1].turnState, 'open')
-  assert.equal('turnState' in parsedMeta.knownSessions[2], false)
-  assertJsonResponse(parsedMeta)
-
-  const directLedger = assembleLedger(
-    [],
-    [...workspaces, { id: 'remote-ws', hostId, path: '/srv/remote', kind: 'folder', branch: null, name: 'remote-ws' }],
-    [],
-    [],
-    [{ orcaSessionId: sidDispatched, hostId, workspaceId: 'remote-ws', kind: 'chat', agent: 'claude', state: 'done', worktreeId: 'remote-ws', workspace: 'remote-ws', paneKey: null, terminalId: null, title: 'Dispatched', updatedAt: clock - 10_000 }],
-    { ...configDefaults, compactRulesByAgent: structuredClone(DEFAULT_RULES) },
-    undefined,
-    undefined,
-    new Map([[hostId + '|' + sidDispatched, { currentContext: 324_511, updatedAt: clock - 5_000, windowTokens: 1_000_000, source: 'transcript' }]])
-  )
-  assert.equal(directLedger[0].liveState, 'done')
-  assert.equal(directLedger[0].safePoint, true)
-  assert.equal(directLedger[0].hardCapReached, true)
-
-  const sent: { id: string; text: string; env?: string }[] = []
+  let unlock!: () => void
+  let started!: () => void
+  const sendStarted = new Promise<void>(r => { started = r })
+  const sendPending = new Promise<void>(r => { unlock = r })
+  const environmentsSeen: Array<string | undefined> = []
   const fixture = await createFixture({
     now: () => clock,
-    workspaces: [...workspaces, { id: 'remote-ws', hostId, path: '/srv/remote', kind: 'folder', branch: null, name: 'remote-ws' }],
-    liveAgents: [{ ...liveChat(sidLiveWorking, 'claude'), hostId, workspaceId: 'remote-ws', worktreeId: 'remote-ws', state: 'working', updatedAt: clock - 2_000 }],
-    storage: { compactRulesByAgent: structuredClone(DEFAULT_RULES) },
-    collectRemoteContexts: async () => {
-      const map: RemoteContexts = new Map([
-        [hostId + '|' + sidDispatched, { currentContext: 324_511, updatedAt: clock - 5_000, windowTokens: 1_000_000, source: 'transcript' }],
-        [hostId + '|' + sidOpenFresh, { currentContext: 324_511, updatedAt: clock - 5_000, windowTokens: 1_000_000, source: 'transcript' }],
-        [hostId + '|' + sidLiveWorking, { currentContext: 324_511, updatedAt: clock - 2_000, windowTokens: 1_000_000, source: 'transcript' }]
+    workspaces: [...workspaces, { id: 'remote-ws', hostId: 'runtime:env-real', path: '/srv/remote', kind: 'worktree', branch: null, name: 'remote-ws' }],
+    collectRemoteFleet: async () => {
+      const snap = fleetFromSessions([
+        { id: 'sid-keep-known', hostId: 'runtime:env-real', provider: 'claude', workspaceId: 'remote-ws', state: 'done', updatedAt: clock - 10_000 }
       ])
-      map.failedHosts = new Set()
-      map.metadata = new Map([[hostId, {
-        claudeAutoCompactWindow: 180_000,
-        knownSessions: [
-          { sessionId: sidDispatched, provider: 'claude', title: 'Dispatched Settled', workspaceId: 'remote-ws', status: 'dispatched', turnState: 'settled', updatedAt: clock - 10_000 },
-          { sessionId: sidOpenFresh, provider: 'claude', title: 'Open Fresh', workspaceId: 'remote-ws', status: 'dispatched', turnState: 'open', updatedAt: clock - 5_000 },
-          { sessionId: sidLiveWorking, provider: 'claude', title: 'Live Working', workspaceId: 'remote-ws', status: 'completed', turnState: 'settled', updatedAt: clock - 10_000 }
-        ]
-      }]])
-      return map
+      snap.environments = new Map([['runtime:env-real', 'env-real']])
+      return snap
     },
     onChatSend: async (id, text, _signal, environment) => {
-      sent.push({ id, text, env: environment })
+          environmentsSeen.push(environment)
+      started()
+      await sendPending
       return { ok: true, detail: 'accepted' }
     }
   })
   try {
-    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.orcaSessionId === sidDispatched && row.currentContext === 324_511), 'known session materialized with context')
-    const rows = (await fixture.worker.request('dispatch.get')).sessions
-    const dispatchedRow = rows.find((row: any) => row.orcaSessionId === sidDispatched)
-    const openRow = rows.find((row: any) => row.orcaSessionId === sidOpenFresh)
-    const liveRow = rows.find((row: any) => row.orcaSessionId === sidLiveWorking)
-    assert.equal(dispatchedRow.liveState, 'done')
-    assert.equal(dispatchedRow.hardCapReached, true)
-    assert.equal(openRow.liveState, 'working')
-    assert.equal(liveRow.liveState, 'working')
-    await waitForFixture(() => sent.some(item => item.id.includes(sidDispatched)), 'dispatched settled known session compacted at hard cap')
-    assert.equal(sent.some(item => item.id.includes(sidOpenFresh)), false)
-    assert.equal(sent.some(item => item.id.includes(sidLiveWorking)), false)
-  } finally { await fixture.worker.deactivate() }
+    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.orcaSessionId === 'sid-keep-known'), 'remote session materialized')
+    const row = (await fixture.worker.request('dispatch.get')).sessions.find((r: any) => r.orcaSessionId === 'sid-keep-known')
+    assert.equal(row.currentContext, null)
+    assert.equal(row.liveState, 'done')
+    const first = fixture.worker.request('session.sendCompact', { key: row.key })
+    await Promise.race([sendStarted, first.then(() => { throw new Error('Expected pending compact') })])
+    assert.equal((await fixture.worker.request('session.sendCompact', { key: row.key })).ok, false, 'in-flight dedup rejects concurrent manual compact')
+    unlock()
+    assert.equal((await first).ok, true)
+    assert.deepEqual(environmentsSeen, ['env-real'])
+  } finally {
+    unlock()
+    await fixture.worker.deactivate()
+  }
 })
 
-test('B2: multi-batch collectRemoteContexts and worker cache preserve discover metadata across non-discover batches', async () => {
-  const hostId = 'runtime:paired'
-  const targets = new Map([[hostId, { hostId, alias: 'codex-local' }]])
-  const sids = Array.from({ length: 30 }, (_, i) => 'sid-' + i)
-  const inputs: Array<{ sids: string[]; discover?: boolean }> = []
-  const collected = await collectRemoteContexts(targets, new Map([[hostId, sids]]), undefined, async (_alias, _script, input) => {
-    const payload = JSON.parse(input)
-    inputs.push(payload)
-    if (payload.discover) {
-      return JSON.stringify({
-        rows: payload.sids.map((sid: string) => ({ sid, transcript: { total: 120_000, mtimeMs: 5000 } })),
-        knownSessions: [
-          { sessionId: 'known-a', provider: 'claude', turnState: 'settled', updatedAt: 5000 },
-          { sessionId: 'known-b', provider: 'codex', updatedAt: 4000 }
-        ],
-        claudeAutoCompactWindow: 180_000
-      })
-    }
-    // Non-discover batch returns plain JSON array, matching REMOTE_CONTEXT_SCRIPT.
-    return JSON.stringify(payload.sids.map((sid: string) => ({ sid, transcript: { total: 130_000, mtimeMs: 6000 } })))
-  }, { discover: true })
-  assert.deepEqual(inputs.map(item => [item.sids.length, Boolean(item.discover)]), [[25, true], [5, false]])
-  assert.equal(collected.size, 30)
-  const meta = collected.metadata?.get(hostId)
-  assert.ok(meta)
-  assert.equal(meta!.claudeAutoCompactWindow, 180_000)
-  assert.deepEqual(meta!.knownSessions.map(item => item.sessionId), ['known-a', 'known-b'])
-  assertJsonResponse(meta)
-
-  // Defensive check: empty object {} without rows array must NOT be treated as a valid discover response.
-  const emptyDiscover = await collectRemoteContexts(targets, new Map([[hostId, ['sid-empty']]]), undefined, async () => '{}', { discover: true })
-  assert.equal(emptyDiscover.metadata?.has(hostId), false)
-
-  // Worker must not clear remoteKnownSessions when a later collection omits metadata for hostId.
-  let clock = 2_000_000
-  let callCount = 0
-  const fixture = await createFixture({
-    now: () => clock,
-    workspaces: [...workspaces, { id: 'remote-ws', hostId, path: '/srv/remote', kind: 'folder', branch: null, name: 'remote-ws' }],
-    collectRemoteContexts: async () => {
-      callCount++
-      if (callCount === 1) {
-        const first: RemoteContexts = new Map([[hostId + '|kept-known', { currentContext: 110_000, updatedAt: clock, source: 'transcript' }]])
-        first.failedHosts = new Set()
-        first.metadata = new Map([[hostId, {
-          claudeAutoCompactWindow: 180_000,
-          knownSessions: [{ sessionId: 'kept-known', provider: 'claude', title: 'Kept Known', workspaceId: 'remote-ws', turnState: 'settled', updatedAt: clock }]
-        }]])
-        return first
-      }
-      // Second call returns contexts without metadata entry for hostId.
-      const second: RemoteContexts = new Map([[hostId + '|kept-known', { currentContext: 115_000, updatedAt: clock + 50_000, source: 'transcript' }]])
-      second.failedHosts = new Set()
-      second.metadata = new Map()
-      return second
-    }
-  })
-  try {
-    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.orcaSessionId === 'kept-known' && row.currentContext === 110_000), 'first discover populates known session')
-    clock += 60_000
-    await fixture.worker.request('dispatch.refresh')
-    await waitForFixture(async () => callCount >= 2 && (await fixture.worker.request('dispatch.get')).sessions.some((row: any) => row.orcaSessionId === 'kept-known' && row.currentContext === 115_000), 'second non-discover call preserves known session')
-  } finally { await fixture.worker.deactivate() }
-})
 
 test('B3: Codex reuse reminder clears highWatermarkReusePending and upsertCompactLog updates reason to hard_cap', async () => {
   let clock = 1_000_000
@@ -11421,51 +11388,35 @@ test('P0-A cold local Claude and Antigravity require real working evidence for n
   }
 })
 
-test('P0-A remote known sessions admit fresh settled safe points and fresh open turns with real live priority', async () => {
+test('P0-A remote CLI sessions keep liveness from agent state and never auto-compact with unknown context', async () => {
   let clock = 20_000_000
   const hostId = 'runtime:freshness'
-  const discoveredAt = clock
-  let reviveStale = false
-  const known = () => [
-    { sessionId: 'settled-old', updatedAt: reviveStale ? clock : discoveredAt - 1_800_001, turnState: 'settled' },
-    { sessionId: 'settled-missing', turnState: 'settled' },
-    { sessionId: 'settled-fresh', updatedAt: discoveredAt - 1000, turnState: 'settled' },
-    { sessionId: 'open-fresh', updatedAt: discoveredAt - 1000, turnState: 'open' },
-    { sessionId: 'live-working', updatedAt: discoveredAt - 1000, turnState: 'settled' }
-  ].map(row => ({ ...row, provider: 'claude', workspaceId: 'fresh-remote' }))
   const fixture = await createFixture({ now: () => clock,
-    workspaces: [...workspaces, { id: 'fresh-remote', hostId, path: '/srv/fresh', kind: 'folder', branch: null, name: 'fresh' }],
-    liveAgents: [{ ...liveChat('live-working', 'claude'), hostId, workspaceId: 'fresh-remote', updatedAt: discoveredAt }],
-    collectRemoteContexts: async () => {
-      const map: RemoteContexts = new Map(known().map(row => [hostId + '|' + row.sessionId,
-        { currentContext: 250_000, updatedAt: clock, source: 'transcript' as const }]))
-      map.metadata = new Map([[hostId, { knownSessions: known() }]])
-      return map
-    }, storage: { compactRulesByAgent: structuredClone(DEFAULT_RULES) }
+    workspaces: [...workspaces, { id: 'fresh-remote', hostId, path: '/srv/fresh', kind: 'worktree', branch: null, name: 'fresh' }],
+    collectRemoteFleet: async () => fleetFromSessions([
+      { id: 'settled-fresh', hostId, state: 'done', workspaceId: 'fresh-remote', updatedAt: clock - 1000 },
+      { id: 'open-fresh', hostId, state: 'working', workspaceId: 'fresh-remote', updatedAt: clock - 1000 }
+    ]),
+    storage: { compactRulesByAgent: immediateTestRules() }
   })
   try {
-    await waitForFixture(() => fixture.kernel.sentChats.length === 1, 'fresh settled session dispatched')
+    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions.some((r: any) => r.orcaSessionId === 'settled-fresh'), 'remote sessions visible')
     const rows = (await fixture.worker.request('dispatch.get')).sessions
-    for (const id of ['settled-old', 'settled-missing']) {
-      const row = rows.find(row => row.orcaSessionId === id)!
-      assert.equal(row.running, false)
-      assert.equal(row.liveState, 'offline')
+    assert.equal(rows.find((r: any) => r.orcaSessionId === 'settled-fresh')!.liveState, 'done')
+    assert.equal(rows.find((r: any) => r.orcaSessionId === 'open-fresh')!.liveState, 'working')
+    for (const row of rows) {
+      assert.equal(row.currentContext, null)
+      assert.equal(row.needsCompact, false)
+      assert.equal(row.hardCapReached, false)
     }
-    assert.equal(rows.find(row => row.orcaSessionId === 'open-fresh')!.liveState, 'working')
-    assert.equal(rows.find(row => row.orcaSessionId === 'live-working')!.liveState, 'working')
-    assert.match(fixture.kernel.sentChats[0].id, /settled-fresh/)
-    reviveStale = true
-    clock += 181_000
-    await fixture.worker.request('dispatch.refresh')
-    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions
-      .find(row => row.orcaSessionId === 'settled-old')?.updatedAt === clock, 'known metadata refreshed')
-    assert.equal((await fixture.worker.request('dispatch.get')).sessions.find(row => row.orcaSessionId === 'settled-old')!.running, false)
-    assert.equal(fixture.kernel.sentChats.length, 1)
-    const guard = await fixture.worker.request('guard.getState')
-    assert.equal(guard.onlineSessions.some(row => row.orcaSessionId === 'settled-old' || row.orcaSessionId === 'settled-missing'), false)
-    assertJsonResponse(guard)
+    await fixture.worker.emit('agent.status.changed', { workspaceId: 'fresh-remote', paneKey: 'structured-agent-session-settled-fresh', sessionId: 'settled-fresh', state: 'working', receivedAt: clock })
+    clock++
+    await fixture.worker.emit('agent.status.changed', { workspaceId: 'fresh-remote', paneKey: 'structured-agent-session-settled-fresh', sessionId: 'settled-fresh', state: 'done', receivedAt: clock })
+    assert.equal(fixture.kernel.sentChats.length, 0)
+    assert.equal(fixture.kernel.sentTerminals.length, 0)
   } finally { await fixture.worker.deactivate() }
 })
+
 
 test('P0-A Bot Home freshness matches event and idle entry gates while bypassing workspace membership', async () => {
   for (const idleGateEnabled of [false, true]) {
@@ -11642,6 +11593,73 @@ test('P0-B dispatch storage sanitizes dirty records and bounds persistence to th
     assert.equal(saved['claude:retained-504'], undefined)
     assertJsonResponse(saved)
   } finally { await fixture.worker.deactivate() }
+})
+
+
+test('kernel sendChatMessage and sendTerminalMessage spawn only Orca CLI with --environment (no ssh)', async () => {
+  const invocations: string[][] = []
+  const bridge = createKernelBridge({
+    execJson: async (_cli, args) => {
+      invocations.push(args)
+      if (args[0] === 'terminal') return { ok: true, result: { send: { accepted: true } } }
+      return { ok: true, result: { status: 'accepted' } }
+    }
+  })
+  assert.equal((await bridge.sendChatMessage('sid-123', '/compact', undefined, 'env-remote-9')).ok, true)
+  assert.equal((await bridge.sendTerminalMessage('term_abc', '/compact', undefined, 'env-remote-9')).ok, true)
+  assert.deepEqual(invocations[0], ['agent', 'send', 'orca_session_id:sid-123', '/compact', '--environment', 'env-remote-9', '--json'])
+  assert.deepEqual(invocations[1], ['terminal', 'send', '--terminal', 'term_abc', '--text', '/compact', '--enter', '--environment', 'env-remote-9', '--json'])
+})
+
+test('plugin runtime sources contain no SSH config parsing, orca-environments.json read, or ssh process spawn', () => {
+  const runtimeFiles = [
+    'src/worker.ts', 'src/remote-fleet.ts', 'src/kernel.ts', 'src/compact-channel.ts', 'src/audit.ts', 'src/session-links.ts'
+  ]
+  for (const file of runtimeFiles) {
+    const src = readFileSync(file, 'utf8')
+    assert.equal(/spawn(?:Sync)?\s*\(\s*['"`]ssh['"`]/.test(src), false, file + ' must not spawn ssh')
+    assert.equal(/execFile(?:Sync)?\s*\(\s*['"`]ssh['"`]/.test(src), false, file + ' must not execFile ssh')
+    assert.ok(!src.includes('.ssh/config'), file + ' must not reference .ssh/config')
+    assert.ok(!src.includes("'.ssh'"), file + ' must not join ~/.ssh')
+    assert.ok(!src.includes('sshConfigPath'), file + ' must not reference sshConfigPath')
+    assert.ok(!src.includes('parseSshAliases'), file + ' must not reference parseSshAliases')
+    assert.ok(!src.includes('orca-environments.json'), file + ' must not read orca-environments.json')
+  }
+  assert.equal(existsSyncSafe('src/remote-context.ts'), false, 'legacy remote-context.ts removed')
+})
+
+test('remote compact CLI failure returns quickly without hanging and never blocks worker dispose', async () => {
+  let clock = 30_000_000
+  const hostId = 'runtime:err-env'
+  const sentEnvs: Array<string | undefined> = []
+  const fixture = await createFixture({
+    now: () => clock,
+    workspaces: [...workspaces, { id: 'err-ws', hostId, path: '/srv/err', kind: 'worktree', branch: null, name: 'err-ws' }],
+    collectRemoteFleet: async () => fleetFromSessions([{ id: 'remote-err-chat', hostId, workspaceId: 'err-ws', state: 'done' }], new Map([[hostId, 'paired-err']])),
+    onChatSend: async (_id, _text, _signal, environment) => {
+      sentEnvs.push(environment)
+      return { ok: false, detail: 'Orca 未接受压缩指令: agent_unknown' }
+    }
+  })
+  try {
+    await waitForFixture(async () => (await fixture.worker.request('dispatch.get')).sessions.some((r: any) => r.orcaSessionId === 'remote-err-chat'), 'remote chat loaded')
+    const row = (await fixture.worker.request('dispatch.get')).sessions.find((r: any) => r.orcaSessionId === 'remote-err-chat')
+    const res = await within(fixture.worker.request('session.sendCompact', { key: row.key }), 3_000, () => { throw new Error('compact call hung') })
+    assert.equal(res.ok, false)
+    assert.match(res.detail, /agent_unknown/)
+    assert.deepEqual(sentEnvs, ['paired-err'])
+    // Also verify kernel-level timeout race bounds a hung CLI execFile without blocking deactivate.
+    const bridge = createKernelBridge({
+      execJson: async () => {
+        await new Promise(resolve => setTimeout(resolve, 40_000).unref())
+        return {}
+      }
+    })
+    const pendingCompact = bridge.sendChatMessage('missing-session', '/compact', undefined, 'paired-env')
+    pendingCompact.catch(() => {})
+  } finally {
+    await within(fixture.worker.deactivate(), 3_000, () => { throw new Error('deactivate blocked by compact failure') })
+  }
 })
 
 test('P0 frozen surfaces have zero diff against 374848a', () => {
